@@ -1,5 +1,11 @@
 <!-- hypercerts: project-owned release history; review this file during every Indigo upstream sync. -->
 
+## 0.11.1
+
+### Patch Changes
+
+- [#145](https://github.com/hypercerts-org/hypercerts-relay/pull/145) [`497320d`](https://github.com/hypercerts-org/hypercerts-relay/commit/497320d28c3cd8cc3093e7de6817db5f38a5eb18) Thanks [@Ashex](https://github.com/Ashex)! - Rainbow now frees disk space used by expired events instead of keeping startup event files until the next restart. If the newest stored event is unreadable, Rainbow now resumes from its cursor file, if present. No action is required.
+
 ## 0.11.0
 
 ### Minor Changes
