@@ -2,6 +2,4 @@
 'hypercerts-relay': patch
 ---
 
-Rainbow now reclaims disk space for expired events without needing another restart. Previously, the startup cursor lookup kept every event file present at startup on disk until the next restart, so disk use could grow to about twice the retention window (`--persist-hours`). No operator action is required.
-
-If the newest stored event cannot be decoded, Rainbow now logs `pebble seq fail` and resumes from its cursor file, which can be up to 5000 sequence numbers behind.
+Rainbow now frees disk space used by expired events instead of keeping startup event files until the next restart. If the newest stored event is unreadable, Rainbow now resumes from its cursor file, if present. No action is required.

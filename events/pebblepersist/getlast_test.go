@@ -77,6 +77,44 @@ func TestGetLastDoesNotPinExpiredTablesAfterGC(t *testing.T) {
 	// Three flushes stay below Pebble's L0 compaction threshold, so the
 	// tables are still present when GetLast runs.
 	const rounds, perRound = 3, 50
+	persistFlushedRounds(t, persistence, rounds, perRound)
+
+	before := persistence.db.Metrics().Total()
+	if before.NumFiles < 2 {
+		t.Fatalf("expected at least 2 sstables before GC, got %d", before.NumFiles)
+	}
+
+	seq, _, evt, err := persistence.GetLast(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if seq != rounds*perRound || evt == nil || evt.RepoCommit == nil || evt.RepoCommit.Seq != seq {
+		t.Fatalf("unexpected last event: seq=%d evt=%v", seq, evt)
+	}
+
+	if err := persistence.GarbageCollect(ctx); err != nil {
+		t.Fatal(err)
+	}
+	waitForExpiredTablesReleased(t, persistence)
+
+	live := persistence.db.Metrics().Total().Size
+	if live >= before.Size {
+		t.Fatalf("GC did not reclaim data: live size %d, before %d", live, before.Size)
+	}
+	if onDisk := tableBytesOnDisk(t, persistence.options.DbPath); onDisk != live {
+		t.Fatalf("sstables on disk (%d bytes) do not match the live size (%d bytes)", onDisk, live)
+	}
+
+	if err := persistence.Shutdown(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// persistFlushedRounds stores events with sequences starting at 1, flushing
+// after each round so that every round produces its own sstable.
+func persistFlushedRounds(t *testing.T, persistence *PebblePersist, rounds, perRound int) {
+	t.Helper()
+	ctx := context.Background()
 	value, err := cid.NewPrefixV1(cid.Raw, mh.SHA2_256).Sum([]byte("test"))
 	if err != nil {
 		t.Fatal(err)
@@ -101,64 +139,42 @@ func TestGetLastDoesNotPinExpiredTablesAfterGC(t *testing.T) {
 			}
 		}
 	}
+}
 
-	before := persistence.db.Metrics().Total()
-	if before.NumFiles < 2 {
-		t.Fatalf("expected at least 2 sstables before GC, got %d", before.NumFiles)
-	}
-
-	seq, _, evt, err := persistence.GetLast(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if seq != rounds*perRound || evt == nil || evt.RepoCommit == nil || evt.RepoCommit.Seq != seq {
-		t.Fatalf("unexpected last event: seq=%d evt=%v", seq, evt)
-	}
-
-	if err := persistence.GarbageCollect(ctx); err != nil {
-		t.Fatal(err)
-	}
-
-	metrics := persistence.db.Metrics()
-	if metrics.Table.ZombieCount != 0 || metrics.Table.ZombieSize != 0 {
-		t.Fatalf("expired tables are still pinned: zombies=%d bytes=%d", metrics.Table.ZombieCount, metrics.Table.ZombieSize)
-	}
-	if live := metrics.Total().Size; live >= before.Size {
-		t.Fatalf("GC did not reclaim data: live size %d, before %d", live, before.Size)
-	}
-
-	// Background compactions and file deletion must settle before comparing
-	// the directory with the live size.
+// waitForExpiredTablesReleased waits until Pebble's background work has settled
+// and no table is pinned. Background jobs such as table statistics collection
+// hold references briefly, whereas a leaked iterator never releases them.
+func waitForExpiredTablesReleased(t *testing.T, persistence *PebblePersist) {
+	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
 	for {
-		metrics = persistence.db.Metrics()
-		if metrics.Compact.NumInProgress == 0 && metrics.Flush.NumInProgress == 0 {
+		metrics := persistence.db.Metrics()
+		if metrics.Compact.NumInProgress == 0 && metrics.Flush.NumInProgress == 0 &&
+			metrics.Table.ZombieCount == 0 && metrics.Table.ZombieSize == 0 {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatal("timed out waiting for Pebble background work")
+			t.Fatalf("expired tables are still pinned or Pebble is still busy: zombies=%d bytes=%d compactions=%d flushes=%d",
+				metrics.Table.ZombieCount, metrics.Table.ZombieSize, metrics.Compact.NumInProgress, metrics.Flush.NumInProgress)
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+	// Obsolete files are deleted asynchronously.
 	persistence.db.TestOnlyWaitForCleaning()
+}
 
-	tables, err := filepath.Glob(filepath.Join(persistence.options.DbPath, "*.sst"))
+func tableBytesOnDisk(t *testing.T, dir string) (total int64) {
+	t.Helper()
+	tables, err := filepath.Glob(filepath.Join(dir, "*.sst"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	var onDisk int64
 	for _, table := range tables {
 		info, err := os.Stat(table)
 		if err != nil {
 			t.Fatal(err)
 		}
-		onDisk += info.Size()
+		total += info.Size()
 	}
-	if live := persistence.db.Metrics().Total().Size; onDisk != live {
-		t.Fatalf("sstables on disk (%d bytes) do not match the live size (%d bytes)", onDisk, live)
-	}
-
-	if err := persistence.Shutdown(ctx); err != nil {
-		t.Fatal(err)
-	}
+	return total
 }
