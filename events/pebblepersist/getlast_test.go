@@ -1,6 +1,3 @@
-// hypercerts: regression tests for GetLast. Leaving its Pebble iterator open
-// pins every sstable present at startup, so GC cannot reclaim expired events
-// until the process restarts.
 package pebblepersist
 
 import (
@@ -14,6 +11,8 @@ import (
 	atproto "github.com/bluesky-social/indigo/api/atproto"
 	"github.com/bluesky-social/indigo/events"
 	lexutil "github.com/bluesky-social/indigo/lex/util"
+	"github.com/ipfs/go-cid"
+	mh "github.com/multiformats/go-multihash"
 )
 
 func openTestPersist(t *testing.T) *PebblePersist {
@@ -78,7 +77,11 @@ func TestGetLastDoesNotPinExpiredTablesAfterGC(t *testing.T) {
 	// Three flushes stay below Pebble's L0 compaction threshold, so the
 	// tables are still present when GetLast runs.
 	const rounds, perRound = 3, 50
-	link := lexutil.LexLink(testCID())
+	value, err := cid.NewPrefixV1(cid.Raw, mh.SHA2_256).Sum([]byte("test"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	link := lexutil.LexLink(value)
 	for i := range rounds * perRound {
 		event := &events.XRPCStreamEvent{
 			RepoCommit: &atproto.SyncSubscribeRepos_Commit{
