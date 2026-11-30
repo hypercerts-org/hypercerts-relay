@@ -166,16 +166,30 @@ func (pp *PebblePersist) SetEventBroadcaster(broadcast func(*events.XRPCStreamEv
 
 var ErrNoLast = errors.New("no last event")
 
+// hypercerts: close the iterator, which otherwise pins every sstable present at
+// startup and keeps expired events on disk after GC. Also report iteration and
+// decode errors.
 func (pp *PebblePersist) GetLast(ctx context.Context) (seq, millis int64, evt *events.XRPCStreamEvent, err error) {
 	iter, err := pp.db.NewIterWithContext(ctx, &pebble.IterOptions{})
 	if err != nil {
 		return 0, 0, nil, err
 	}
-	ok := iter.Last()
-	if !ok {
+	defer func() {
+		if closeErr := iter.Close(); closeErr != nil && err == nil {
+			seq, millis, evt, err = 0, 0, nil, closeErr
+		}
+	}()
+	if !iter.Last() {
+		if iterErr := iter.Error(); iterErr != nil {
+			return 0, 0, nil, iterErr
+		}
 		return 0, 0, nil, ErrNoLast
 	}
 	evt, err = eventFromPebbleIter(iter)
+	if err != nil {
+		return 0, 0, nil, err
+	}
+	// Read the key before Close: Pebble may reuse its buffer afterwards.
 	keyblob := iter.Key()
 	seq = int64(binary.BigEndian.Uint64(keyblob[:8]))
 	millis = int64(binary.BigEndian.Uint64(keyblob[8:16]))
