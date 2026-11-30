@@ -1,6 +1,6 @@
 # Build from the repository root:
 # docker build -f cmd/pdsdiscovery/Dockerfile -t hypercerts-pdsdiscovery .
-ARG VERSION=0.11.0
+ARG VERSION=0.11.1
 ARG COMMIT=unknown
 ARG DATE=unknown
 
