@@ -416,6 +416,12 @@ func (r *retryRunner) tryRepo(ctx context.Context, cand retryCandidate) (string,
 	// than left complete with an unadvanced chain (TECH-1011).
 	if len(unserved) > 0 && r.cfg.SyncStateStore != nil {
 		if err := r.cfg.SyncStateStore.AdvanceReconciledChain(ctx, cand.DID, commit.Rev, commit.Data); err != nil {
+			if errors.Is(err, syncstate.ErrChainPromotionBlocked) {
+				// Return without "complete repo" wording so isLocalRetryError
+				// treats this as a deferred retryable failure until
+				// syncReconciled lifts the promotion block.
+				return host, viaFallback, err
+			}
 			return host, viaFallback, fmt.Errorf("backfill: retry: complete repo: advance reconciled chain: %w", err)
 		}
 	}

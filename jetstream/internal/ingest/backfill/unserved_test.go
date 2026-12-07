@@ -384,3 +384,58 @@ func TestGuardedDialContext_BlocksPrivateAndLoopback(t *testing.T) {
 	_, err := guardedDialContext(t.Context(), "tcp", "127.0.0.1:443")
 	require.ErrorContains(t, err, "blocked address")
 }
+
+func TestRetryRunner_UnservedRecordDeferredWhenPromotionBlocked(t *testing.T) {
+	t.Parallel()
+	st, w, _ := newRetryTestWriter(t)
+	bs := NewStore(st, nil)
+	syncState := syncstate.New(st)
+	ctx := context.Background()
+	did := atmos.DID("did:plc:unservedblockedaaaaaa")
+	complete := buildMultiRecordFixture(t, did, "rec0", "rec1")
+	broken := buildBrokenFixture(t, complete, "app.bsky.feed.post", "rec1")
+
+	srv := newStubServer(t, map[atmos.DID]repoFixture{did: {did: did, car: broken.car}})
+	srv.recordNotFound = map[string]bool{
+		string(did) + "/app.bsky.feed.post/rec1": true,
+	}
+	host := mustURLHost(t, srv.srv.URL)
+	now := time.Date(2026, 6, 23, 12, 0, 0, 0, time.UTC)
+
+	require.NoError(t, bs.OnDiscover(ctx, atmossync.ListReposEntry{DID: did, Active: true}))
+	require.NoError(t, bs.OnFail(ctx, did, host, errors.New("xrpc: HTTP 503: bootstrap unavailable"), 1))
+	require.NoError(t, bs.RecordRetryFailure(ctx, did, host, errors.New("xrpc 503 unavailable"), now.Add(-time.Hour)))
+	syncState.BlockChainPromotion(did)
+
+	r, err := newRetryRunner(RetryConfig{
+		Store:          st,
+		Writer:         w,
+		HTTPClient:     srv.srv.Client(),
+		RelayURL:       srv.srv.URL,
+		Logger:         slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Interval:       time.Hour,
+		Workers:        1,
+		HostWorkers:    1,
+		MaxDelay:       24 * time.Hour,
+		SyncStateStore: syncState,
+		NewHostXRPCClient: func(string) (*xrpc.Client, error) {
+			return &xrpc.Client{Host: srv.srv.URL, HTTPClient: gtClient(srv.srv.Client())}, nil
+		},
+		now: func() time.Time { return now },
+	})
+	require.NoError(t, err)
+	require.NoError(t, r.runPass(ctx))
+
+	rs, err := bs.readRepoStatus(did)
+	require.NoError(t, err)
+	require.Equal(t, StatusFailed, rs.Backfill.Status, "promotion-blocked DID must stay retryable")
+	require.Contains(t, rs.Backfill.LastError, syncstate.ErrChainPromotionBlocked.Error())
+
+	syncState.UnblockChainPromotion(did)
+	now = rs.Backfill.NextAttemptAt.Add(time.Second)
+	require.NoError(t, r.runPass(ctx))
+
+	rs, err = bs.readRepoStatus(did)
+	require.NoError(t, err)
+	require.Equal(t, StatusComplete, rs.Backfill.Status)
+}

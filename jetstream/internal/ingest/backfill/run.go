@@ -414,9 +414,27 @@ func guardedDialContext(ctx context.Context, network, address string) (net.Conn,
 		}
 	}
 	dialer := net.Dialer{KeepAlive: 30 * time.Second}
+	deadline, hasDeadline := ctx.Deadline()
 	var lastErr error
-	for _, addr := range addrs {
-		conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(addr.IP.String(), port))
+	for i, addr := range addrs {
+		dialCtx := ctx
+		var dialCancel context.CancelFunc
+		if hasDeadline {
+			remaining := time.Until(deadline)
+			if remaining <= 0 {
+				if lastErr != nil {
+					return nil, lastErr
+				}
+				return nil, ctx.Err()
+			}
+			if perAddr := remaining / time.Duration(len(addrs)-i); perAddr > 0 {
+				dialCtx, dialCancel = context.WithTimeout(ctx, perAddr)
+			}
+		}
+		conn, err := dialer.DialContext(dialCtx, network, net.JoinHostPort(addr.IP.String(), port))
+		if dialCancel != nil {
+			dialCancel()
+		}
 		if err == nil {
 			return conn, nil
 		}

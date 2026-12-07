@@ -107,7 +107,17 @@ type PebbleStateStore struct {
 	// hypercerts: DIDs whose chain state must not be promoted; see
 	// BlockChainPromotion.
 	blockedChain map[atmos.DID]struct{}
+
+	// hypercerts: repairedFloor records the minimum rev established by
+	// AdvanceReconciledChain for a DID so stale in-flight SaveChain or
+	// PromoteChain calls cannot regress chain state (TECH-1011).
+	repairedFloor map[atmos.DID]string
 }
+
+// hypercerts: ErrChainPromotionBlocked is returned by AdvanceReconciledChain
+// when the DID is promotion-blocked pending syncReconciled; callers must defer
+// completion rather than marking the repair complete (TECH-1011).
+var ErrChainPromotionBlocked = errors.New("syncstate: chain promotion blocked")
 
 type pendingChainState struct {
 	buf []byte
@@ -187,6 +197,7 @@ func newStateStore(s *store.Store, chainCap int) *PebbleStateStore {
 		promotedHosting: make(map[atmos.DID][]byte),
 		promotedIdent:   make(map[atmos.DID]int64),
 		promotedAccount: make(map[atmos.DID]int64),
+		repairedFloor:   make(map[atmos.DID]string),
 	}
 	p.flushCond = sync.NewCond(&p.mu)
 	return p
@@ -254,6 +265,10 @@ func (p *PebbleStateStore) SaveChain(_ context.Context, did atmos.DID, state atm
 		return fmt.Errorf("syncstate: save chain %s: %w", did, err)
 	}
 	p.mu.Lock()
+	if floor, ok := p.repairedFloor[did]; ok && state.Rev < floor {
+		p.mu.Unlock()
+		return nil
+	}
 	p.pendingChain[did] = pendingChainState{buf: append([]byte(nil), buf...), rev: state.Rev}
 	p.mu.Unlock()
 	return nil
@@ -441,6 +456,10 @@ func (p *PebbleStateStore) PromoteChain(did atmos.DID, maxRev string) {
 	if !ok || pending.rev > maxRev {
 		return
 	}
+	if floor, ok := p.repairedFloor[did]; ok && pending.rev < floor {
+		delete(p.pendingChain, did)
+		return
+	}
 	p.promotedChain[did] = pending.buf
 	delete(p.pendingChain, did)
 }
@@ -552,7 +571,7 @@ func (p *PebbleStateStore) AdvanceReconciledChain(ctx context.Context, did atmos
 	}
 
 	if _, blocked := p.blockedChain[did]; blocked {
-		return nil
+		return ErrChainPromotionBlocked
 	}
 	newest, hasNewest, err := p.newestChainRevLocked(did)
 	if err != nil {
@@ -580,6 +599,7 @@ func (p *PebbleStateStore) AdvanceReconciledChain(ctx context.Context, did atmos
 	delete(p.pendingChain, did)
 	delete(p.promotedChain, did)
 	p.committedChain.put(did, buf)
+	p.repairedFloor[did] = rev
 	return nil
 }
 
@@ -762,6 +782,7 @@ func (p *PebbleStateStore) Delete(_ context.Context, did atmos.DID) error {
 	delete(p.capturedIdent, did)
 	delete(p.capturedAccount, did)
 	p.committedChain.delete(did) // hypercerts: TECH-1011, upstream 63415ac
+	delete(p.repairedFloor, did)
 	p.mu.Unlock()
 
 	b := p.s.NewBatch()

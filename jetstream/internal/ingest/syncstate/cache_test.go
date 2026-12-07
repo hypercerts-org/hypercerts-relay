@@ -199,10 +199,11 @@ func TestStateStore_AdvanceReconciledChain(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "3lzzzzzzzzzzzzz", got.Rev)
 
-	// A promotion-blocked DID is left alone; the consumer's own
-	// reconciliation owns that decision.
+	// A promotion-blocked DID returns ErrChainPromotionBlocked and does not
+	// advance; the consumer's own reconciliation owns lifting the block.
 	s.BlockChainPromotion(did)
-	require.NoError(t, s.AdvanceReconciledChain(t.Context(), did, "3lmmmmmmmmmmmmm", newer))
+	err = s.AdvanceReconciledChain(t.Context(), did, "3lmmmmmmmmmmmmm", newer)
+	require.ErrorIs(t, err, ErrChainPromotionBlocked)
 	got, err = s.LoadChain(t.Context(), did)
 	require.NoError(t, err)
 	require.Equal(t, "3lzzzzzzzzzzzzz", got.Rev, "a blocked DID does not advance")
@@ -280,6 +281,37 @@ func TestStateStore_AdvanceReconciledChain_WaitsForInFlightFlush(t *testing.T) {
 	got, err := s.LoadChain(t.Context(), did)
 	require.NoError(t, err)
 	require.Equal(t, "3lzzzzzzzzzzzzz", got.Rev)
+
+	fresh := New(raw)
+	durable, err := fresh.LoadChain(t.Context(), did)
+	require.NoError(t, err)
+	require.Equal(t, "3lzzzzzzzzzzzzz", durable.Rev)
+}
+
+// TestStateStore_RepairedFloorRejectsStaleSaveAndPromote pins that SaveChain
+// and PromoteChain ignore stale revisions below a repaired floor while
+// allowing newer revisions to advance.
+func TestStateStore_RepairedFloorRejectsStaleSaveAndPromote(t *testing.T) {
+	t.Parallel()
+	raw := newTestStore(t)
+	s := New(raw)
+	did := parseDID(t, "did:plc:hhhhhhhhhhhhhhhhhhhhhhhh")
+
+	require.NoError(t, s.AdvanceReconciledChain(t.Context(), did, "3lrepaired00000", fixedCID(t)))
+
+	// Stale SaveChain below the repaired floor is ignored.
+	require.NoError(t, s.SaveChain(t.Context(), did, atmossync.ChainState{Rev: "3laaaaaaaaaaaaa", Data: fixedCID(t)}))
+	s.PromoteChain(did, "3laaaaaaaaaaaaa")
+	require.NoError(t, s.Flush())
+
+	got, err := s.LoadChain(t.Context(), did)
+	require.NoError(t, err)
+	require.Equal(t, "3lrepaired00000", got.Rev)
+
+	// Valid commit newer than the repaired floor still saves and promotes.
+	require.NoError(t, s.SaveChain(t.Context(), did, atmossync.ChainState{Rev: "3lzzzzzzzzzzzzz", Data: fixedCID(t)}))
+	s.PromoteChain(did, "3lzzzzzzzzzzzzz")
+	require.NoError(t, s.Flush())
 
 	fresh := New(raw)
 	durable, err := fresh.LoadChain(t.Context(), did)
