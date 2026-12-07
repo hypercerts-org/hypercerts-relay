@@ -156,14 +156,16 @@ func (o *Orchestrator) runSteadyWorkers(ctx context.Context, c *live.Consumer) e
 	if o.cfg.FailedRepoRetryInterval > 0 {
 		g.Go(func() error {
 			err := backfill.RunFailedRepoRetry(gctx, backfill.RetryConfig{
-				Store:         o.cfg.Store,
-				Writer:        c.Writer(),
-				HTTPClient:    o.cfg.HTTPClient,
-				RelayURL:      o.cfg.RelayURL,
-				Logger:        o.cfg.Logger,
-				Metrics:       o.cfg.BackfillMetrics,
-				DropMetrics:   o.cfg.DropMetrics,
-				NewHostClient: o.cfg.BackfillNewHostClient,
+				Store:             o.cfg.Store,
+				Writer:            c.Writer(),
+				HTTPClient:        o.cfg.HTTPClient,
+				RelayURL:          o.cfg.RelayURL,
+				Logger:            o.cfg.Logger,
+				Metrics:           o.cfg.BackfillMetrics,
+				DropMetrics:       o.cfg.DropMetrics,
+				NewHostClient:     o.cfg.BackfillNewHostClient,
+				NewHostXRPCClient: o.cfg.BackfillNewHostXRPCClient,
+				SyncStateStore:    o.cfg.SyncStateStore,
 				// hypercerts: Steady retry shares the runtime live-verifier directory.
 				Directory:           o.cfg.Directory,
 				Attribution:         o.cfg.Attribution,

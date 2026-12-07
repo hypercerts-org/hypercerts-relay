@@ -24,7 +24,7 @@ func TestManagedHandlerRequiresCompleteConfiguration(t *testing.T) {
 	require.NoError(t, err)
 	for _, handler := range []*SegmentHandler{{writer: writer, attribution: manager, policyGate: policygate.New(policy, writer, "domain")}, {writer: writer, attribution: manager, streamID: "stream"}} {
 		require.ErrorIs(t, handler.HandleRepo(context.Background(), "did:plc:test", nil, nil), ErrManagedPolicyConfig)
-		require.ErrorIs(t, handler.HandleRepoResync(context.Background(), "did:plc:test", nil, nil), ErrManagedPolicyConfig)
+		require.ErrorIs(t, handler.HandleRepoResync(context.Background(), "did:plc:test", nil, nil, nil), ErrManagedPolicyConfig)
 	}
 	_, err = newRetryRunner(RetryConfig{Store: db, Writer: writer, HTTPClient: http.DefaultClient, RelayURL: "https://relay.example", Logger: slog.Default(), Attribution: manager, PolicyGate: policygate.New(policy, writer, "domain")})
 	require.ErrorIs(t, err, ErrManagedPolicyConfig)

@@ -27,6 +27,15 @@ revision above remains the provenance of the import. The exact copied upstream
 paths are in `.hypercerts/jetstream-upstream-paths`. New upstream dependencies or
 paths need an explicit maintainer review and allowlist update.
 
+hypercerts has hand-ported individual upstream Jetstream commits onto the
+recorded base rather than advancing it through the script; the base pointer still
+names the revision the copied closure was taken from, and the ported commits are
+noted where they land: `3f562de` and `3b2e5b2` (per-DID verifier resync budget,
+TECH-1011) and `63415ac` (syncstate committed-chain cache, TECH-1011, with cloned
+cache keys after alluvium `4a1b98d` — not an upstream commit). Ported hunks carry
+`// hypercerts:` markers like every other fork edit; the sync script's conflict
+report and these markers together cover an update.
+
 For an update, create a dated review branch from current `main`, then run:
 
 ```bash

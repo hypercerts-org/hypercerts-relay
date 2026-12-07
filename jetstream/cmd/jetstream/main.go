@@ -300,6 +300,13 @@ func serveCommand() *cli.Command {
 				Sources: cli.EnvVars("JETSTREAM_FAILED_REPO_RETRY_INTERVAL"),
 				Value:   jetstreamd.DefaultFailedRepoRetryInterval,
 			},
+			// hypercerts: Ported from upstream 3b2e5b2 (TECH-1011).
+			&cli.DurationFlag{
+				Name:    "resync-interval",
+				Usage:   "Minimum time between full-repo resyncs of any one DID. Each resync re-archives the whole repo, so this bounds what a repo that keeps failing verification costs. 0 uses the production default.",
+				Sources: cli.EnvVars("JETSTREAM_RESYNC_INTERVAL"),
+				Value:   jetstreamd.DefaultResyncInterval,
+			},
 			&cli.IntFlag{
 				Name:    "failed-repo-retry-workers",
 				Usage:   "Global worker count for steady-state failed-repo retry. 0 uses the production default.",
@@ -546,6 +553,7 @@ func serveOptionsFromCommand(cmd *cli.Command) (jetstreamd.Options, error) {
 		BackfillRepos:                  backfillRepos,
 		SkipMergeDiscovery:             skipMergeDiscovery,
 		FailedRepoRetryInterval:        cmd.Duration("failed-repo-retry-interval"),
+		ResyncInterval:                 cmd.Duration("resync-interval"),
 		FailedRepoRetryWorkers:         cmd.Int("failed-repo-retry-workers"),
 		FailedRepoRetryHostWorkers:     cmd.Int("failed-repo-retry-host-workers"),
 		FailedRepoRetryMaxDelay:        cmd.Duration("failed-repo-retry-max-delay"),

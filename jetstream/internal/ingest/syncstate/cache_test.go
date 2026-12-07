@@ -1,0 +1,233 @@
+package syncstate
+
+import (
+	"errors"
+	"fmt"
+	"testing"
+	"unsafe"
+
+	"github.com/bluesky-social/jetstream/internal/store"
+	"github.com/jcalabro/atmos"
+	atmossync "github.com/jcalabro/atmos/sync"
+	"github.com/stretchr/testify/require"
+)
+
+// commitChain stages, promotes and flushes one chain state for did, the
+// same sequence the live consumer drives through StageFlush/CommitStaged
+// via Flush.
+func commitChain(t *testing.T, s *PebbleStateStore, did atmos.DID, rev string) {
+	t.Helper()
+	require.NoError(t, s.SaveChain(t.Context(), did, atmossync.ChainState{Rev: rev, Data: fixedCID(t)}))
+	s.PromoteChain(did, rev)
+	require.NoError(t, s.Flush())
+}
+
+func loadRev(t *testing.T, s *PebbleStateStore, did atmos.DID) string {
+	t.Helper()
+	got, err := s.LoadChain(t.Context(), did)
+	require.NoError(t, err)
+	if got == nil {
+		return ""
+	}
+	return got.Rev
+}
+
+// A DID's chain state, once this store commits it, loads without a pebble
+// read: deleting the durable key under the store does not change what the
+// same instance returns, while a fresh instance (cache empty) sees the
+// deletion.
+func TestStateStore_LoadChainServesCommitted(t *testing.T) {
+	t.Parallel()
+	raw := newTestStore(t)
+	s := New(raw)
+	did := parseDID(t, "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa")
+
+	require.Empty(t, loadRev(t, s, did))
+	commitChain(t, s, did, "3lrev1")
+	require.Equal(t, "3lrev1", loadRev(t, s, did))
+	commitChain(t, s, did, "3lrev2")
+	require.Equal(t, "3lrev2", loadRev(t, s, did))
+
+	require.NoError(t, raw.Delete(chainKey(did), nil))
+	require.Equal(t, "3lrev2", loadRev(t, s, did), "the committed cache serves the state")
+	fresh := New(raw)
+	require.Empty(t, loadRev(t, fresh, did), "a fresh instance reads pebble")
+}
+
+// A batch that commits a state a later promotion already superseded caches
+// what it committed; the promotion shadows it until its own batch commits.
+func TestStateStore_CommittedCacheUnderLatePromotion(t *testing.T) {
+	t.Parallel()
+	raw := newTestStore(t)
+	s := New(raw)
+	did := parseDID(t, "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb")
+
+	require.NoError(t, s.SaveChain(t.Context(), did, atmossync.ChainState{Rev: "3lrev1", Data: fixedCID(t)}))
+	s.PromoteChain(did, "3lrev1")
+	b := raw.NewBatch()
+	require.NoError(t, s.StageFlush(b))
+	require.NoError(t, s.SaveChain(t.Context(), did, atmossync.ChainState{Rev: "3lrev2", Data: fixedCID(t)}))
+	s.PromoteChain(did, "3lrev2")
+	require.NoError(t, raw.Commit(b, nil))
+	s.CommitStaged()
+
+	require.Equal(t, "3lrev2", loadRev(t, s, did), "the promotion shadows the committed value")
+	require.NoError(t, s.Flush())
+	require.Equal(t, "3lrev2", loadRev(t, s, did))
+}
+
+// A batch that fails caches nothing: the next load still sees the promoted
+// state, and after a successful retry, the committed one.
+func TestStateStore_FailedCommitCachesNothing(t *testing.T) {
+	t.Parallel()
+	fault := &store.KeyPrefixFault{
+		Prefix:  []byte("sync/"),
+		Op:      store.WriteOpBatchCommit,
+		Ordinal: 2,
+		Err:     errors.New("injected"),
+	}
+	faulty, err := store.Open(t.TempDir(), nil, store.WithFaultInjector(fault))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = faulty.Close() })
+	s := New(faulty)
+	did := parseDID(t, "did:plc:cccccccccccccccccccccccc")
+
+	commitChain(t, s, did, "3lrev1")
+	require.NoError(t, s.SaveChain(t.Context(), did, atmossync.ChainState{Rev: "3lrev2", Data: fixedCID(t)}))
+	s.PromoteChain(did, "3lrev2")
+	require.Error(t, s.Flush(), "the injected fault fails the second flush")
+	require.Equal(t, "3lrev2", loadRev(t, s, did), "the promoted state still wins")
+	fresh := New(faulty)
+	require.Equal(t, "3lrev1", loadRev(t, fresh, did), "the failed batch committed nothing")
+	require.NoError(t, s.Flush(), "the fault is spent; the retry commits")
+	require.Equal(t, "3lrev2", loadRev(t, s, did))
+	fresh = New(faulty)
+	require.Equal(t, "3lrev2", loadRev(t, fresh, did))
+}
+
+// Delete drops the cached state with the durable one.
+func TestStateStore_DeleteDropsCommitted(t *testing.T) {
+	t.Parallel()
+	raw := newTestStore(t)
+	s := New(raw)
+	did := parseDID(t, "did:plc:dddddddddddddddddddddddd")
+	commitChain(t, s, did, "3lrev1")
+	require.NoError(t, s.Delete(t.Context(), did))
+	require.Empty(t, loadRev(t, s, did), "a cached state must not outlive Delete")
+	fresh := New(raw)
+	require.Empty(t, loadRev(t, fresh, did))
+}
+
+// The cache is bounded and keeps what was used recently. What it evicted
+// still loads, from pebble.
+func TestStateStore_CommittedCacheBounded(t *testing.T) {
+	t.Parallel()
+	raw := newTestStore(t)
+	s := newStateStore(raw, 8)
+	dids := make([]atmos.DID, 20)
+	for i := range dids {
+		dids[i] = parseDID(t, fmt.Sprintf("did:plc:%024d", i))
+		commitChain(t, s, dids[i], fmt.Sprintf("3lrev%02d", i))
+		if i >= 1 {
+			// dids[0] is used throughout, so it stays.
+			require.Equal(t, "3lrev00", loadRev(t, s, dids[0]))
+		}
+	}
+	require.LessOrEqual(t, len(s.committedChain.cur)+len(s.committedChain.prev), 8)
+	for i, did := range dids {
+		require.Equal(t, fmt.Sprintf("3lrev%02d", i), loadRev(t, s, did), "evicted entries still load")
+	}
+}
+
+// within reports whether p points inside [base, base+len).
+func within(base *byte, len int, p *byte) bool {
+	b, x := uintptr(unsafe.Pointer(base)), uintptr(unsafe.Pointer(p))
+	return x >= b && x < b+uintptr(len)
+}
+
+// recentCache keys are cloned: a DID backed by a large buffer does not pin
+// the buffer through the map's string header (TECH-1011, alluvium 4a1b98d).
+func TestRecentCache_ClonesKeys(t *testing.T) {
+	t.Parallel()
+	pad := make([]byte, 1<<16)
+	backed := string(pad) + "did:plc:eeeeeeeeeeeeeeeeeeeeeeee"
+	did := atmos.DID(backed[len(backed)-30:])
+	full := unsafe.StringData(backed)
+	require.True(t, within(full, len(backed), unsafe.StringData(string(did))),
+		"precondition: key shares the large backing array")
+
+	c := newRecentCache(8)
+	c.put(did, []byte("state"))
+
+	var storedKey atmos.DID
+	for k := range c.cur {
+		storedKey = k
+	}
+	require.False(t, within(full, len(backed), unsafe.StringData(string(storedKey))),
+		"the cache must not retain the input backing array")
+	got, ok := c.get(did)
+	require.True(t, ok)
+	require.Equal(t, []byte("state"), got)
+}
+
+// AdvanceReconciledChain moves chain state to a repaired replacement's
+// commit, ratchet-only, and the advanced state is durable.
+func TestStateStore_AdvanceReconciledChain(t *testing.T) {
+	t.Parallel()
+	raw := newTestStore(t)
+	s := New(raw)
+	did := parseDID(t, "did:plc:ffffffffffffffffffffffff")
+
+	older := fixedCID(t)
+	require.NoError(t, s.AdvanceReconciledChain(t.Context(), did, "3lbase", older))
+	got, err := s.LoadChain(t.Context(), did)
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	require.Equal(t, "3lbase", got.Rev)
+	require.True(t, older.Equal(got.Data))
+	fresh := New(raw)
+	durable, err := fresh.LoadChain(t.Context(), did)
+	require.NoError(t, err)
+	require.Equal(t, "3lbase", durable.Rev, "the advanced state is durable")
+
+	// Ratchet: an older rev never regresses the state.
+	newer := fixedCID(t)
+	require.NoError(t, s.AdvanceReconciledChain(t.Context(), did, "3lzzzzzzzzzzzzz", newer))
+	require.NoError(t, s.AdvanceReconciledChain(t.Context(), did, "3laaaaaaaaaaaa", older))
+	got, err = s.LoadChain(t.Context(), did)
+	require.NoError(t, err)
+	require.Equal(t, "3lzzzzzzzzzzzzz", got.Rev)
+
+	// A promotion-blocked DID is left alone; the consumer's own
+	// reconciliation owns that decision.
+	s.BlockChainPromotion(did)
+	require.NoError(t, s.AdvanceReconciledChain(t.Context(), did, "3lmmmmmmmmmmmmm", newer))
+	got, err = s.LoadChain(t.Context(), did)
+	require.NoError(t, err)
+	require.Equal(t, "3lzzzzzzzzzzzzz", got.Rev, "a blocked DID does not advance")
+	s.UnblockChainPromotion(did)
+
+	// A stale pending entry the verifier staged for an older event is
+	// replaced by the repair.
+	require.NoError(t, s.SaveChain(t.Context(), did, atmossync.ChainState{Rev: "3l0000000000000", Data: fixedCID(t)}))
+	require.NoError(t, s.AdvanceReconciledChain(t.Context(), did, "3lnnnnnnnnnnnnn", newer))
+	got, err = s.LoadChain(t.Context(), did)
+	require.NoError(t, err)
+	require.Equal(t, "3lnnnnnnnnnnnnn", got.Rev, "the repair replaces the stale pending entry")
+
+	// The advance's durable write is scoped to its DID: another DID's
+	// promoted-but-unflushed entry stays out of pebble until the consumer's
+	// own flush commits it.
+	other := parseDID(t, "did:plc:aaaaaaaaaaaaaaaabbbbbbbb")
+	require.NoError(t, s.SaveChain(t.Context(), other, atmossync.ChainState{Rev: "3lotherrev", Data: fixedCID(t)}))
+	s.PromoteChain(other, "3lotherrev")
+	require.NoError(t, s.AdvanceReconciledChain(t.Context(), did, "3looooooooooooo", newer))
+	fresh = New(raw)
+	freshOther, err := fresh.LoadChain(t.Context(), other)
+	require.NoError(t, err)
+	require.Nil(t, freshOther, "the advance must not commit other DIDs' promoted state")
+	require.NoError(t, s.Flush())
+	freshOther, err = fresh.LoadChain(t.Context(), other)
+	require.NoError(t, err)
+	require.Equal(t, "3lotherrev", freshOther.Rev, "the consumer's flush commits it afterwards")
+}

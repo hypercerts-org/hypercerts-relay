@@ -52,6 +52,7 @@ import (
 	"github.com/jcalabro/gt"
 	"github.com/jcalabro/jttp"
 	"golang.org/x/sync/errgroup"
+	"golang.org/x/time/rate"
 )
 
 const selectedAttributionDomain = "selected-stream"
@@ -76,7 +77,8 @@ type Runtime struct {
 	tail           *subscribe.Tail
 	verifier       *atmossync.Verifier
 	// hypercerts: verifyFailures summarises repeated verification failure log lines.
-	verifyFailures *verifyFailureLog
+	verifyFailures  *verifyFailureLog
+	verifierMetrics *obs.VerifierMetrics
 	// recovery books durable jobs for events shed by the verify queue.
 	recovery        *recoveryCoalescer
 	orchestrator    *orchestrator.Orchestrator
@@ -157,6 +159,9 @@ func Build(ctx context.Context, opts Options) (*Runtime, error) {
 	}
 	if opts.FailedRepoRetryMaxDelay < 0 {
 		return nil, fmt.Errorf("serve: --failed-repo-retry-max-delay must be >= 0 (FailedRepoRetryMaxDelay must be >= 0), got %s", opts.FailedRepoRetryMaxDelay)
+	}
+	if opts.ResyncInterval < 0 {
+		return nil, fmt.Errorf("serve: --resync-interval must be >= 0 (ResyncInterval must be >= 0), got %s", opts.ResyncInterval)
 	}
 	if opts.CompactionRewriteWorkers < 0 {
 		return nil, fmt.Errorf("serve: --compaction-rewrite-workers must be >= 0 (CompactionRewriteWorkers must be >= 0), got %d", opts.CompactionRewriteWorkers)
@@ -409,10 +414,22 @@ func Build(ctx context.Context, opts Options) (*Runtime, error) {
 	// logged per commit; the failure metric still counts every one (TECH-883).
 	verifyFailures := newVerifyFailureLog(verifierLogger)
 	rt.verifyFailures = verifyFailures
+	rt.verifierMetrics = verifierMetrics
 	verifier, err := atmossync.NewVerifier(atmossync.VerifierOptions{
 		Directory:  directory,
 		StateStore: stateStore,
 		SyncClient: gt.Some(syncClient),
+		// hypercerts: One full-repo resync per DID per ResyncInterval
+		// (upstream 3f562de + 3b2e5b2, TECH-1011). atmos's default budget
+		// (burst 5, refilling 5 a minute) let one broken repo drive
+		// continuous getRepo downloads of its whole size.
+		ResyncLimit: gt.Some(func() rate.Limit {
+			if opts.UnlimitedResyncs {
+				return rate.Inf
+			}
+			return rate.Every(opts.effectiveResyncInterval())
+		}()),
+		ResyncBurst: gt.Some(1),
 		OnVerificationFailure: gt.Some(func(did atmos.DID, vErr error) {
 			class := obs.Classify(vErr)
 			verifierMetrics.IncFailure(class)
@@ -451,10 +468,18 @@ func Build(ctx context.Context, opts Options) (*Runtime, error) {
 		}
 	}
 	var backfillNewHostClient func(string) (*atmossync.Client, error)
+	// hypercerts: backfillNewHostXRPCClient backs the retry runner's
+	// PDS-confirmed unserved-record check (TECH-1011); the same transport
+	// branches as the getRepo builder, so in-process harnesses stay
+	// socket-free and acceptance builds keep their private-source rules.
+	var backfillNewHostXRPCClient func(string) (*xrpc.Client, error)
 	if opts.HTTPTransport != nil {
 		backfillNewHostClient = func(hostname string) (*atmossync.Client, error) {
 			xc := &xrpc.Client{Host: "http://" + hostname, HTTPClient: xrpcClient.HTTPClient, Retry: gt.Some(xrpc.RetryPolicy{MaxAttempts: gt.Some(1)})}
 			return atmossync.NewClient(atmossync.Options{Client: xc}), nil
+		}
+		backfillNewHostXRPCClient = func(hostname string) (*xrpc.Client, error) {
+			return &xrpc.Client{Host: "http://" + hostname, HTTPClient: xrpcClient.HTTPClient, Retry: gt.Some(xrpc.RetryPolicy{MaxAttempts: gt.Some(1)})}, nil
 		}
 	} else if allowAcceptancePrivateSources {
 		hardened := backfill.NewHostClientBuilder(opts.RelayURL, xrpcClient.HTTPClient.Val())
@@ -464,6 +489,13 @@ func Build(ctx context.Context, opts Options) (*Runtime, error) {
 			}
 			xc := &xrpc.Client{Host: "https://" + hostname, HTTPClient: xrpcClient.HTTPClient, Retry: gt.Some(xrpc.RetryPolicy{MaxAttempts: gt.Some(1)})}
 			return atmossync.NewClient(atmossync.Options{Client: xc}), nil
+		}
+		recordBuilder := backfill.NewHostXRPCClientBuilder(opts.RelayURL, xrpcClient.HTTPClient.Val())
+		backfillNewHostXRPCClient = func(hostname string) (*xrpc.Client, error) {
+			if !isAcceptancePrivateSource(hostname) {
+				return recordBuilder(hostname)
+			}
+			return &xrpc.Client{Host: "https://" + hostname, HTTPClient: xrpcClient.HTTPClient, Retry: gt.Some(xrpc.RetryPolicy{MaxAttempts: gt.Some(1)})}, nil
 		}
 	}
 	// hypercerts: A verify-queue overflow is permanent loss, so a shed DID is
@@ -558,6 +590,7 @@ func Build(ctx context.Context, opts Options) (*Runtime, error) {
 		BackfillMaxHosts:               opts.effectiveBackfillMaxHosts(),
 		BackfillWorkers:                opts.BackfillWorkers,
 		BackfillNewHostClient:          backfillNewHostClient,
+		BackfillNewHostXRPCClient:      backfillNewHostXRPCClient,
 		BackfillBatchSize:              opts.effectiveBackfillBatchSize(),
 		BackfillAsyncFlushWorkers:      opts.BackfillAsyncFlushWorkers,
 		ReadLogRetentionBytes:          int64(opts.effectiveSubscribeReadLogRetentionBytes()),
@@ -1057,6 +1090,15 @@ func (r *Runtime) Run(ctx context.Context) (runErr error) {
 			case err, ok := <-r.verifier.AsyncErrors():
 				if !ok {
 					return nil
+				}
+				// hypercerts: The budget refuses every failure a throttled
+				// DID keeps raising; the verification failure that caused
+				// the resync was already logged, so a throttled resync is
+				// counted, not logged one by one (upstream 3f562de,
+				// TECH-1011).
+				if _, throttled := errors.AsType[*atmossync.ResyncRateLimitedError](err); throttled {
+					r.verifierMetrics.IncResyncThrottled()
+					continue
 				}
 				verifierLogger.Warn("async error", "err", err)
 			}

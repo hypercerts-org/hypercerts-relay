@@ -25,6 +25,7 @@ import (
 	atmossync "github.com/jcalabro/atmos/sync"
 	"github.com/jcalabro/atmos/xrpc"
 	"github.com/jcalabro/gt"
+	"github.com/jcalabro/jttp"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
@@ -335,6 +336,32 @@ func NewHostClientBuilder(relayURL string, httpClient *http.Client) func(string)
 			return atmossync.NewClient(atmossync.Options{Client: xc}), nil
 		}
 		return hardened(hostname)
+	}
+}
+
+// hypercerts: NewHostXRPCClientBuilder returns the direct-PDS xrpc client
+// builder for the PDS-confirmed unserved-record check
+// (com.atproto.repo.getRecord, TECH-1011). It mirrors NewHostClientBuilder's
+// loopback dev-relay exception and keeps jttp's strict SSRF protection and
+// no-proxy policy. The atmos default builder's pinned-address guarded dialer
+// is not replicated here — this builder backs only the bounded
+// record-existence lookups (at most maxUnservedRecordConfirmations per
+// repaired repo), never bulk downloads.
+func NewHostXRPCClientBuilder(relayURL string, httpClient *http.Client) func(string) (*xrpc.Client, error) {
+	relayParsed, _ := url.Parse(relayURL)
+	strict := jttp.New(append(xrpc.BulkDownloadOpts(), jttp.WithStrictSSRFProtection(), jttp.WithNoProxy())...)
+	return func(hostname string) (*xrpc.Client, error) {
+		if relayParsed != nil && relayParsed.Scheme == "http" && hostname == relayParsed.Host && isLoopbackHost(relayParsed.Hostname()) {
+			return &xrpc.Client{Host: "http://" + hostname, HTTPClient: gt.Some(httpClient), Retry: gt.Some(xrpc.RetryPolicy{MaxAttempts: gt.Some(1)})}, nil
+		}
+		if err := atmosbackfill.ValidateHostname(hostname); err != nil {
+			return nil, err
+		}
+		return &xrpc.Client{
+			Host:       "https://" + strings.ToLower(hostname),
+			HTTPClient: gt.Some(strict),
+			Retry:      gt.Some(xrpc.RetryPolicy{MaxAttempts: gt.Some(1)}),
+		}, nil
 	}
 }
 

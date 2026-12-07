@@ -68,7 +68,7 @@ func (h *SegmentHandler) SetCompletionBatcher(b *completionBatcher) { h.completi
 // the complete projection and every attributed append batch.
 func (h *SegmentHandler) HandleRepo(ctx context.Context, did atmos.DID, r *repo.Repo, commit *repo.Commit) error {
 	if h.attribution == nil {
-		return h.handleRepo(ctx, did, r, commit, segment.KindCreate, false, nil)
+		return h.handleRepo(ctx, did, r, commit, segment.KindCreate, false, nil, nil)
 	}
 	if h.policyGate == nil || h.streamID == "" {
 		return ErrManagedPolicyConfig
@@ -84,26 +84,30 @@ func (h *SegmentHandler) HandleRepo(ctx context.Context, did atmos.DID, r *repo.
 		boundary := h.writer.NextSeq()
 		id := string(did) + "/" + commit.Rev
 		metadata := &ingest.AttributionMetadata{StreamID: h.streamID, Policy: fullPolicy, Provenance: attribution.ProvenanceSnapshot, Boundary: attribution.Boundary{Seq: &boundary, SnapshotID: &id}}
-		return h.handleRepo(ctx, did, r, commit, segment.KindCreate, false, metadata)
+		return h.handleRepo(ctx, did, r, commit, segment.KindCreate, false, metadata, nil)
 	})
 }
 
 // HandleRepoResync emits a whole-repo replacement stream for a previously
-// failed repo retry. Managed resync remains under policy admission and uses the
-// captured metadata for every durable append.
-func (h *SegmentHandler) HandleRepoResync(ctx context.Context, did atmos.DID, r *repo.Repo, commit *repo.Commit) error {
+// failed repo retry. Managed resync remains under policy admission and uses
+// the captured metadata for every durable append.
+//
+// hypercerts: the unserved parameter (TECH-1011) holds MST paths
+// (collection/rkey) the serving PDS confirmed absent; the replacement omits
+// them, so reconciliation deletes any stale archived row.
+func (h *SegmentHandler) HandleRepoResync(ctx context.Context, did atmos.DID, r *repo.Repo, commit *repo.Commit, unserved map[string]struct{}) error {
 	if h.attribution != nil {
-		return h.handleManagedResync(ctx, did, r, commit)
+		return h.handleManagedResync(ctx, did, r, commit, unserved)
 	}
 	if !h.policyGate.HasPolicy() {
-		return h.handleRepoResyncCore(ctx, did, r, commit, nil, false, nil)
+		return h.handleRepoResyncCore(ctx, did, r, commit, nil, false, nil, unserved)
 	}
 	return h.policyGate.Admit(ctx, func(policy selection.Policy) error {
-		return h.handleRepoResyncAdmitted(policygate.WithAdmission(ctx, policy), did, r, commit)
+		return h.handleRepoResyncAdmitted(policygate.WithAdmission(ctx, policy), did, r, commit, unserved)
 	})
 }
 
-func (h *SegmentHandler) handleManagedResync(ctx context.Context, did atmos.DID, r *repo.Repo, commit *repo.Commit) error {
+func (h *SegmentHandler) handleManagedResync(ctx context.Context, did atmos.DID, r *repo.Repo, commit *repo.Commit, unserved map[string]struct{}) error {
 	if h.policyGate == nil || h.streamID == "" {
 		return ErrManagedPolicyConfig
 	}
@@ -118,11 +122,11 @@ func (h *SegmentHandler) handleManagedResync(ctx context.Context, did atmos.DID,
 		boundary := h.writer.NextSeq()
 		id := string(did) + "/" + commit.Rev
 		metadata := ingest.AttributionMetadata{StreamID: h.streamID, Policy: fullPolicy, Provenance: attribution.ProvenanceReconciliation, Boundary: attribution.Boundary{Seq: &boundary, SnapshotID: &id}}
-		return h.handleRepoResyncAdmitted(policygate.WithAdmission(ctx, policy), did, r, commit, metadata)
+		return h.handleRepoResyncAdmitted(policygate.WithAdmission(ctx, policy), did, r, commit, unserved, metadata)
 	})
 }
 
-func (h *SegmentHandler) handleRepoResyncAdmitted(ctx context.Context, did atmos.DID, r *repo.Repo, commit *repo.Commit, metadata ...ingest.AttributionMetadata) error {
+func (h *SegmentHandler) handleRepoResyncAdmitted(ctx context.Context, did atmos.DID, r *repo.Repo, commit *repo.Commit, unserved map[string]struct{}, metadata ...ingest.AttributionMetadata) error {
 	policy, ok := policygate.Admission(ctx)
 	if !ok {
 		return errors.New("backfill: scoped retry missing policy admission")
@@ -131,21 +135,24 @@ func (h *SegmentHandler) handleRepoResyncAdmitted(ctx context.Context, did atmos
 		return ErrManagedPolicyConfig
 	}
 	if len(metadata) > 0 {
-		selectedRows, err := h.collectSelectedRows(ctx, did, r, commit, policy.Collections, segment.KindCreateResync)
+		selectedRows, err := h.collectSelectedRows(ctx, did, r, commit, policy.Collections, segment.KindCreateResync, unserved)
 		if err != nil {
 			return err
 		}
 		_, err = h.writer.ReconcileSyncWithMetadata(ctx, string(did), commit.Rev, selectedRows, policy.Collections, metadata[0])
 		return err
 	}
-	return h.handleRepoResyncCore(ctx, did, r, commit, policy.Collections, true, nil)
+	return h.handleRepoResyncCore(ctx, did, r, commit, policy.Collections, true, nil, unserved)
 }
 
-func (h *SegmentHandler) collectSelectedRows(ctx context.Context, did atmos.DID, r *repo.Repo, commit *repo.Commit, collections []string, kind segment.Kind) ([]segment.Event, error) {
+func (h *SegmentHandler) collectSelectedRows(ctx context.Context, did atmos.DID, r *repo.Repo, commit *repo.Commit, collections []string, kind segment.Kind, unserved map[string]struct{}) ([]segment.Event, error) {
 	var rows []segment.Event
 	err := r.Tree.Walk(func(key string, cid cbor.CID) error {
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if _, dropped := unserved[key]; dropped {
+			return nil
 		}
 		collection, rkey, reason := splitRecordPath(key)
 		if reason != "" || collections != nil && !containsCollection(collections, collection) {
@@ -178,7 +185,7 @@ func containsCollection(collections []string, collection string) bool {
 	return false
 }
 
-func (h *SegmentHandler) handleRepoResyncCore(ctx context.Context, did atmos.DID, r *repo.Repo, commit *repo.Commit, admittedCollections []string, managed bool, metadata *ingest.AttributionMetadata) error {
+func (h *SegmentHandler) handleRepoResyncCore(ctx context.Context, did atmos.DID, r *repo.Repo, commit *repo.Commit, admittedCollections []string, managed bool, metadata *ingest.AttributionMetadata, unserved map[string]struct{}) error {
 	needed := managed
 	var err error
 	if !managed {
@@ -192,7 +199,7 @@ func (h *SegmentHandler) handleRepoResyncCore(ctx context.Context, did atmos.DID
 		if managed && collections == nil {
 			collections = []string{}
 		}
-		rows, err := h.collectSelectedRows(ctx, did, r, commit, collections, segment.KindCreateResync)
+		rows, err := h.collectSelectedRows(ctx, did, r, commit, collections, segment.KindCreateResync, unserved)
 		if err != nil {
 			return err
 		}
@@ -213,15 +220,15 @@ func (h *SegmentHandler) handleRepoResyncCore(ctx context.Context, did atmos.DID
 		}
 		return err
 	}
-	return h.handleRepo(ctx, did, r, commit, segment.KindCreateResync, true, metadata)
+	return h.handleRepo(ctx, did, r, commit, segment.KindCreateResync, true, metadata, unserved)
 }
 
-func (h *SegmentHandler) handleRepo(ctx context.Context, did atmos.DID, r *repo.Repo, commit *repo.Commit, materializedKind segment.Kind, prependSync bool, metadata *ingest.AttributionMetadata) error {
+func (h *SegmentHandler) handleRepo(ctx context.Context, did atmos.DID, r *repo.Repo, commit *repo.Commit, materializedKind segment.Kind, prependSync bool, metadata *ingest.AttributionMetadata, unserved map[string]struct{}) error {
 	return obs.Span(ctx, func(ctx context.Context) (retErr error) {
 		trace.SpanFromContext(ctx).SetAttributes(attribute.String("did", string(did)))
 		start := time.Now()
 		defer func() { h.metrics.observeHandleRepo(start, retErr) }()
-		return h.projectRepo(ctx, did, r, commit, materializedKind, prependSync, metadata)
+		return h.projectRepo(ctx, did, r, commit, materializedKind, prependSync, metadata, unserved)
 	})
 }
 
@@ -256,10 +263,13 @@ func attributeReasonDID(reason ingest.DropReason, did atmos.DID) trace.SpanStart
 	return trace.WithAttributes(attribute.String("reason", string(reason)), attribute.String("did", string(did)))
 }
 
-func (h *SegmentHandler) validateRepoMaterializations(ctx context.Context, did atmos.DID, r *repo.Repo, commit *repo.Commit, materializedKind segment.Kind, witnessedAt int64) error {
+func (h *SegmentHandler) validateRepoMaterializations(ctx context.Context, did atmos.DID, r *repo.Repo, commit *repo.Commit, materializedKind segment.Kind, witnessedAt int64, unserved map[string]struct{}) error {
 	return r.Tree.Walk(func(key string, cid cbor.CID) error {
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if _, dropped := unserved[key]; dropped {
+			return nil
 		}
 		collection, rkey, reason := splitRecordPath(key)
 		if reason != "" {
@@ -302,11 +312,17 @@ type repoProjection struct {
 	kind        segment.Kind
 	witnessedAt int64
 	metadata    *ingest.AttributionMetadata
+	// unserved holds MST paths the serving PDS confirmed absent
+	// (TECH-1011); the projection omits them.
+	unserved map[string]struct{}
 }
 
 func (h *SegmentHandler) repoMaterialization(ctx context.Context, projection repoProjection, key string, cid cbor.CID) (*segment.Event, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if _, dropped := projection.unserved[key]; dropped {
+		return nil, nil
 	}
 	collection, rkey, ok := h.validRecordPath(ctx, projection.did, key)
 	if !ok || projection.metadata != nil && !containsCollection(projection.metadata.Policy.Collections, collection) {
@@ -367,18 +383,18 @@ func (h *SegmentHandler) walkRepoBatches(ctx context.Context, projection repoPro
 	})
 }
 
-func (h *SegmentHandler) repoSyncPrefix(ctx context.Context, did atmos.DID, r *repo.Repo, commit *repo.Commit, kind segment.Kind, witnessedAt int64, now time.Time) (segment.Event, error) {
+func (h *SegmentHandler) repoSyncPrefix(ctx context.Context, did atmos.DID, r *repo.Repo, commit *repo.Commit, kind segment.Kind, witnessedAt int64, now time.Time, unserved map[string]struct{}) (segment.Event, error) {
 	ev, err := syncTombstoneEvent(did, commit, witnessedAt, now)
 	if err != nil {
 		return segment.Event{}, err
 	}
-	if err := h.validateRepoMaterializations(ctx, did, r, commit, kind, witnessedAt); err != nil {
+	if err := h.validateRepoMaterializations(ctx, did, r, commit, kind, witnessedAt, unserved); err != nil {
 		return segment.Event{}, err
 	}
 	return ev, nil
 }
 
-func (h *SegmentHandler) projectRepo(ctx context.Context, did atmos.DID, r *repo.Repo, commit *repo.Commit, materializedKind segment.Kind, prependSync bool, metadata *ingest.AttributionMetadata) error {
+func (h *SegmentHandler) projectRepo(ctx context.Context, did atmos.DID, r *repo.Repo, commit *repo.Commit, materializedKind segment.Kind, prependSync bool, metadata *ingest.AttributionMetadata, unserved map[string]struct{}) error {
 	if _, err := atmos.ParseTID(commit.Rev); err != nil {
 		h.dropMetrics.IncDropped(ingest.DropSourceBackfill, ingest.DropReasonInvalidRev)
 		return fmt.Errorf("backfill: did=%s: commit rev is not a valid TID: %w", did, err)
@@ -389,7 +405,7 @@ func (h *SegmentHandler) projectRepo(ctx context.Context, did atmos.DID, r *repo
 	lastSeq := uint64(0)
 	batch := make([]segment.Event, 0, segmentHandlerAppendBatchSize)
 	if prependSync {
-		prefix, err := h.repoSyncPrefix(ctx, did, r, commit, materializedKind, witnessedAt, now)
+		prefix, err := h.repoSyncPrefix(ctx, did, r, commit, materializedKind, witnessedAt, now, unserved)
 		if err != nil {
 			return err
 		}
@@ -406,7 +422,7 @@ func (h *SegmentHandler) projectRepo(ctx context.Context, did atmos.DID, r *repo
 		batch = batch[:0]
 		return nil
 	}
-	if err := h.walkRepoBatches(ctx, repoProjection{did: did, repository: r, commit: commit, kind: materializedKind, witnessedAt: witnessedAt, metadata: metadata}, &batch, flushBatch); err != nil {
+	if err := h.walkRepoBatches(ctx, repoProjection{did: did, repository: r, commit: commit, kind: materializedKind, witnessedAt: witnessedAt, metadata: metadata, unserved: unserved}, &batch, flushBatch); err != nil {
 		return err
 	}
 	if err := flushBatch(); err != nil {

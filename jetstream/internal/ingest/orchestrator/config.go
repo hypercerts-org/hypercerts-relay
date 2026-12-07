@@ -26,6 +26,7 @@ import (
 	"github.com/jcalabro/atmos/identity"
 	"github.com/jcalabro/atmos/streaming"
 	atmossync "github.com/jcalabro/atmos/sync"
+	"github.com/jcalabro/atmos/xrpc"
 )
 
 // PhaseBarrier is a nil-able hook that can pause between orchestrator
@@ -165,6 +166,11 @@ type Config struct {
 	BackfillMaxHosts        int
 	BackfillWorkers         int // retired compatibility input
 	BackfillNewHostClient   func(string) (*atmossync.Client, error)
+
+	// hypercerts: BackfillNewHostXRPCClient forwards to the steady retry
+	// runner's PDS-confirmed unserved-record check (TECH-1011). Nil
+	// leaves the retry default builder in place.
+	BackfillNewHostXRPCClient func(string) (*xrpc.Client, error)
 
 	// BackfillBatchSize controls how many listRepos entries are accumulated
 	// before atmos shuffles and dispatches a bootstrap backfill batch. Zero

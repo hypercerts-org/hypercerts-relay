@@ -264,12 +264,15 @@ func runStrictPowerLossRuntime(t *testing.T, opts strictPowerLossRunOptions) str
 	}
 
 	rt, err := jetstreamd.Build(ctx, jetstreamd.Options{
-		Headless:                       true,
-		DataDir:                        opts.dataDir,
-		StorageFS:                      opts.fs,
-		RelayURL:                       opts.relayURL,
-		PLCURL:                         opts.relayURL,
-		OTelServiceName:                "jetstream-oracle-powerloss",
+		Headless:        true,
+		DataDir:         opts.dataDir,
+		StorageFS:       opts.fs,
+		RelayURL:        opts.relayURL,
+		PLCURL:          opts.relayURL,
+		OTelServiceName: "jetstream-oracle-powerloss",
+		// Oracle traffic resyncs one DID many times within seconds and
+		// expects every resync to run; production leaves this false.
+		UnlimitedResyncs:               true,
 		LogLevel:                       "warn",
 		LogFormat:                      "text",
 		LogOutput:                      testWriter{t: t},

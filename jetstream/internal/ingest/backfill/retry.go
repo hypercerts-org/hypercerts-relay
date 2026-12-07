@@ -15,6 +15,7 @@ import (
 	"github.com/bluesky-social/jetstream/internal/hypercerts/attribution"
 	"github.com/bluesky-social/jetstream/internal/hypercerts/policygate"
 	"github.com/bluesky-social/jetstream/internal/ingest"
+	"github.com/bluesky-social/jetstream/internal/ingest/syncstate"
 	"github.com/bluesky-social/jetstream/internal/store"
 	"github.com/cockroachdb/pebble"
 	"github.com/jcalabro/atmos"
@@ -76,6 +77,20 @@ type RetryConfig struct {
 	// incident).
 	DownloadTimeout time.Duration
 
+	// hypercerts: SyncStateStore, when non-nil, lets a PDS-confirmed
+	// unserved-record repair advance the DID's chain state to the fetched
+	// commit after the repaired rows are durable — the recovery the
+	// verifier can never reach itself, whose resync walk fails on the
+	// same missing blocks (TECH-1011).
+	SyncStateStore *syncstate.PebbleStateStore
+
+	// hypercerts: NewHostXRPCClient, when non-nil, builds the direct-PDS
+	// client for the unserved-record check (com.atproto.repo.getRecord).
+	// It is called at most maxUnservedRecordConfirmations times per
+	// repaired repo. Nil disables the repair: incomplete CARs keep the
+	// ordinary transient-failure classification (TECH-1011).
+	NewHostXRPCClient func(string) (*xrpc.Client, error)
+
 	now            func() time.Time
 	jitter         jitterFunc
 	eligibleStatus func(Status) bool
@@ -102,6 +117,9 @@ type retryRunner struct {
 	hostParked  map[string]time.Time
 	clientMu    sync.Mutex
 	hostClients map[string]*atmossync.Client
+	// xrpcHostClients caches the unserved-record check clients per host,
+	// mirroring hostClients (TECH-1011).
+	xrpcHostClients map[string]*xrpc.Client
 }
 
 func RunFailedRepoRetry(ctx context.Context, cfg RetryConfig) error {
@@ -183,13 +201,14 @@ func newRetryRunner(cfg RetryConfig) (*retryRunner, error) {
 	handler.streamID = cfg.AttributionStreamID
 	handler.SetDropMetrics(cfg.DropMetrics)
 	return &retryRunner{
-		cfg:         cfg,
-		syncClient:  atmossync.NewClient(atmossync.Options{Client: xc}),
-		handler:     handler,
-		store:       st,
-		hostLimit:   make(map[string]chan struct{}),
-		hostParked:  make(map[string]time.Time),
-		hostClients: make(map[string]*atmossync.Client),
+		cfg:             cfg,
+		syncClient:      atmossync.NewClient(atmossync.Options{Client: xc}),
+		handler:         handler,
+		store:           st,
+		hostLimit:       make(map[string]chan struct{}),
+		hostParked:      make(map[string]time.Time),
+		hostClients:     make(map[string]*atmossync.Client),
+		xrpcHostClients: make(map[string]*xrpc.Client),
 	}, nil
 }
 
@@ -361,11 +380,11 @@ func (r *retryRunner) processCandidate(ctx context.Context, cand retryCandidate)
 }
 
 func (r *retryRunner) tryRepo(ctx context.Context, cand retryCandidate) (string, bool, error) {
-	rp, commit, host, viaFallback, err := r.download(ctx, cand)
+	rp, commit, host, viaFallback, unserved, err := r.download(ctx, cand)
 	if err != nil {
 		return host, viaFallback, err
 	}
-	if err := r.handler.HandleRepoResync(ctx, cand.DID, rp, commit); err != nil {
+	if err := r.handler.HandleRepoResync(ctx, cand.DID, rp, commit, unserved); err != nil {
 		return host, viaFallback, err
 	}
 	if err := r.cfg.Writer.DrainDurability(ctx); err != nil {
@@ -392,6 +411,17 @@ func (r *retryRunner) tryRepo(ctx context.Context, cand retryCandidate) (string,
 	if err := r.store.OnComplete(ctx, cand.DID, completionHost, commit); err != nil {
 		return host, viaFallback, fmt.Errorf("backfill: retry: complete repo: %w", err)
 	}
+	// hypercerts: a repaired replacement is the repo view the verifier can
+	// never reach itself: its resync walk fails on the same missing blocks
+	// inside atmos. The repair rows are durable (OnComplete above), so the
+	// DID's chain state may now advance to the fetched commit; its next
+	// live commit verifies against that state instead of chain-breaking
+	// into a throttled resync loop forever (TECH-1011).
+	if len(unserved) > 0 && r.cfg.SyncStateStore != nil {
+		if err := r.cfg.SyncStateStore.AdvanceReconciledChain(ctx, cand.DID, commit.Rev, commit.Data); err != nil {
+			return host, viaFallback, fmt.Errorf("backfill: retry: complete repo: advance reconciled chain: %w", err)
+		}
+	}
 	return host, viaFallback, nil
 }
 
@@ -405,7 +435,14 @@ func (r *retryRunner) tryRepo(ctx context.Context, cand retryCandidate) (string,
 // records it as an ordinary retry failure with backoff, same as any
 // transport error. Mirrors atmos backfill.Engine.download, which the
 // retry runner bypasses.
-func (r *retryRunner) download(ctx context.Context, cand retryCandidate) (*atmosrepo.Repo, *atmosrepo.Commit, string, bool, error) {
+//
+// hypercerts: completeness is checked here rather than via
+// LoadCompleteFromCAR so a CAR whose MST references record blocks the
+// stream omits can take the PDS-confirmed unserved-record repair path
+// (TECH-1011) instead of failing the completeness check at every retry
+// interval forever. Truncation-shaped failures keep their transient
+// classification; see incompleteCARError.
+func (r *retryRunner) download(ctx context.Context, cand retryCandidate) (*atmosrepo.Repo, *atmosrepo.Commit, string, bool, map[string]struct{}, error) {
 	dlCtx := ctx
 	if r.cfg.DownloadTimeout > 0 {
 		var cancel context.CancelFunc
@@ -433,32 +470,51 @@ func (r *retryRunner) download(ctx context.Context, cand retryCandidate) (*atmos
 		body, host, err = r.syncClient.GetRepoStreamHost(dlCtx, cand.DID, "")
 	}
 	if err != nil {
-		return nil, nil, host, viaFallback, r.classifyDownloadErr(dlCtx, ctx, err)
+		return nil, nil, host, viaFallback, nil, r.classifyDownloadErr(dlCtx, ctx, err)
 	}
 	defer func() { _ = body.Close() }()
 
-	// LoadCompleteFromCAR (not LoadFromCAR) verifies the downloaded full repo
-	// is structurally complete. A getRepo CAR truncated exactly on a block
-	// boundary parses cleanly but omits referenced blocks; LoadCompleteFromCAR
-	// surfaces that as a transient (io.ErrUnexpectedEOF) error so this retry
-	// pass re-defers the DID rather than completing it on a partial repo.
-	rp, commit, err := atmosrepo.LoadCompleteFromCAR(bufio.NewReader(body))
+	// hypercerts: LoadFromCAR (not LoadCompleteFromCAR) plus the
+	// missingRecordPaths scan below. LoadCompleteFromCAR failed the
+	// whole download on any missing block, so a PDS serving a repo
+	// whose MST references records it cannot serve re-downloaded at
+	// every interval without ever converging (TECH-1011).
+	rp, commit, err := atmosrepo.LoadFromCAR(bufio.NewReader(body))
 	if err != nil {
-		return nil, nil, host, viaFallback, r.classifyDownloadErr(dlCtx, ctx, err)
+		return nil, nil, host, viaFallback, nil, r.classifyDownloadErr(dlCtx, ctx, err)
 	}
 	// The retry path routes directly to untrusted PDSes and bypasses the
 	// atmos engine (which performs this same check): a CAR whose commit
 	// identifies a different DID must not be resynced under cand.DID.
 	if rp.DID != cand.DID {
-		return nil, nil, host, viaFallback, fmt.Errorf("backfill: retry: getRepo DID mismatch: requested %s, CAR commit is %s", cand.DID, rp.DID)
+		return nil, nil, host, viaFallback, nil, fmt.Errorf("backfill: retry: getRepo DID mismatch: requested %s, CAR commit is %s", cand.DID, rp.DID)
 	}
 	// hypercerts: verify after complete-CAR and requested-DID checks, before
 	// retry resync materialization. A verification retry refreshes a stale
 	// cached signing key after rotation.
 	if err := verifyCompleteCommit(dlCtx, r.cfg.Directory, cand.DID, commit); err != nil {
-		return nil, nil, host, viaFallback, fmt.Errorf("backfill: retry: verify commit: %w", err)
+		return nil, nil, host, viaFallback, nil, fmt.Errorf("backfill: retry: verify commit: %w", err)
 	}
-	return rp, commit, host, viaFallback, nil
+	// hypercerts: PDS-confirmed unserved-record repair (TECH-1011). A
+	// missing interior MST node or store failure keeps the truncation
+	// classification; confirmed-absent records are dropped from the
+	// replacement so it converges.
+	missing, scanErr := missingRecordPaths(rp)
+	if scanErr != nil {
+		return nil, nil, host, viaFallback, nil, r.classifyDownloadErr(dlCtx, ctx, incompleteCARError(scanErr))
+	}
+	var unserved map[string]struct{}
+	if len(missing) > 0 {
+		recordClient, clientErr := r.recordClientForHost(host)
+		if clientErr != nil {
+			return nil, nil, host, viaFallback, nil, clientErr
+		}
+		unserved, err = r.resolveUnserved(ctx, cand.DID, missing, pdsRecordExists(recordClient))
+		if err != nil {
+			return nil, nil, host, viaFallback, nil, err
+		}
+	}
+	return rp, commit, host, viaFallback, unserved, nil
 }
 
 func (r *retryRunner) clientForHost(host string) (*atmossync.Client, error) {
@@ -478,6 +534,29 @@ func (r *retryRunner) clientForHost(host string) (*atmossync.Client, error) {
 		return nil, fmt.Errorf("backfill: retry: build PDS client %s: returned nil client", host)
 	}
 	r.hostClients[host] = client
+	return client, nil
+}
+
+// recordClientForHost builds or returns the cached direct-PDS xrpc client
+// for the unserved-record check. Unknown buckets have no host to ask; the
+// repair fails and the ordinary retry classification applies.
+func (r *retryRunner) recordClientForHost(host string) (*xrpc.Client, error) {
+	if host == "" || host == failedRepoRetryUnknownHost {
+		return nil, fmt.Errorf("backfill: retry: no known PDS host for unserved-record check")
+	}
+	r.clientMu.Lock()
+	defer r.clientMu.Unlock()
+	if client := r.xrpcHostClients[host]; client != nil {
+		return client, nil
+	}
+	client, err := r.cfg.NewHostXRPCClient(host)
+	if err != nil {
+		return nil, fmt.Errorf("backfill: retry: build PDS record client %s: %w", host, err)
+	}
+	if client == nil {
+		return nil, fmt.Errorf("backfill: retry: build PDS record client %s: returned nil client", host)
+	}
+	r.xrpcHostClients[host] = client
 	return client, nil
 }
 
@@ -592,7 +671,11 @@ func isLocalRetryError(err error) bool {
 	return strings.Contains(msg, "ingest:") ||
 		strings.Contains(msg, "append batch") ||
 		strings.Contains(msg, "drain durable repo rows") ||
-		strings.Contains(msg, "complete repo")
+		strings.Contains(msg, "complete repo") ||
+		// hypercerts: a chain-state advance after durable ingestion is a
+		// local failure; re-recording it as an upstream failure would
+		// re-ingest a completed repo (TECH-1011).
+		strings.Contains(msg, "advance reconciled chain")
 }
 
 func (cfg *RetryConfig) applyRetryDefaults() {
@@ -617,5 +700,7 @@ func (cfg *RetryConfig) applyRetryDefaults() {
 	if cfg.NewHostClient == nil {
 		cfg.NewHostClient = NewHostClientBuilder(cfg.RelayURL, cfg.HTTPClient)
 	}
-
+	if cfg.NewHostXRPCClient == nil {
+		cfg.NewHostXRPCClient = NewHostXRPCClientBuilder(cfg.RelayURL, cfg.HTTPClient)
+	}
 }

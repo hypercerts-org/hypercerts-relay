@@ -183,14 +183,16 @@ func (o *Orchestrator) closeMergeDestinationAfter(ctx context.Context, dst *inge
 // account tombstones replayed from live_segments.
 func (o *Orchestrator) runMergePendingRepoRetry(ctx context.Context, dst *ingest.Writer) error {
 	err := backfill.RunPendingRepoRetryPass(ctx, backfill.RetryConfig{
-		Store:         o.cfg.Store,
-		Writer:        dst,
-		HTTPClient:    o.cfg.HTTPClient,
-		RelayURL:      o.cfg.RelayURL,
-		Logger:        o.cfg.Logger,
-		Metrics:       o.cfg.BackfillMetrics,
-		DropMetrics:   o.cfg.DropMetrics,
-		NewHostClient: o.cfg.BackfillNewHostClient,
+		Store:             o.cfg.Store,
+		Writer:            dst,
+		HTTPClient:        o.cfg.HTTPClient,
+		RelayURL:          o.cfg.RelayURL,
+		Logger:            o.cfg.Logger,
+		Metrics:           o.cfg.BackfillMetrics,
+		DropMetrics:       o.cfg.DropMetrics,
+		NewHostClient:     o.cfg.BackfillNewHostClient,
+		NewHostXRPCClient: o.cfg.BackfillNewHostXRPCClient,
+		SyncStateStore:    o.cfg.SyncStateStore,
 		// hypercerts: Merge recovery retry shares the runtime live-verifier directory.
 		Directory:           o.cfg.Directory,
 		Attribution:         o.cfg.Attribution,
