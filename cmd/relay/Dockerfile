@@ -16,7 +16,7 @@ RUN go build -tags timetzdata \
 # hypercerts: Compile the shared bootstrap without adding a module dependency.
 RUN CGO_ENABLED=0 go build -trimpath -o /container-entrypoint ./jetstream/cmd/container-entrypoint/main.go
 
-FROM alpine:3.24
+FROM alpine:3.25
 ARG VERSION
 ARG COMMIT
 ARG DATE
