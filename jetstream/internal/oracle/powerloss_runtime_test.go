@@ -270,8 +270,8 @@ func runStrictPowerLossRuntime(t *testing.T, opts strictPowerLossRunOptions) str
 		RelayURL:        opts.relayURL,
 		PLCURL:          opts.relayURL,
 		OTelServiceName: "jetstream-oracle-powerloss",
-		// Oracle traffic resyncs one DID many times within seconds and
-		// expects every resync to run; production leaves this false.
+		// hypercerts: Oracle traffic resyncs one DID many times within seconds and
+		// expects every resync to run; production leaves this false (TECH-1011).
 		UnlimitedResyncs:               true,
 		LogLevel:                       "warn",
 		LogFormat:                      "text",

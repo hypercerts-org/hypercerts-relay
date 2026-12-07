@@ -220,8 +220,8 @@ type Options struct {
 	OnSteadyStateWriter func(*ingest.Writer)
 }
 
-// effectiveResyncInterval resolves Options.ResyncInterval: zero is the
-// production default; a negative value never reaches here (Build rejects it).
+// hypercerts: effectiveResyncInterval resolves Options.ResyncInterval (TECH-1011):
+// zero is the production default; a negative value never reaches here (Build rejects it).
 func (o Options) effectiveResyncInterval() time.Duration {
 	if o.ResyncInterval > 0 {
 		return o.ResyncInterval

@@ -73,6 +73,13 @@ func pdsRecordExists(c *xrpc.Client) recordExistsFunc {
 		if errors.As(err, &xErr) && xErr.Name == comatproto.ErrRepoGetRecord_RecordNotFound {
 			return false, nil
 		}
+		if !xrpc.IsRateLimited(err) && (isRepoNotFoundError(err) || isRepoUnavailableError(err)) {
+			// A getRecord confirmation error is not authoritative repo state;
+			// strip terminal repo-state XRPC classification so RecordRetryFailure
+			// keeps the DID retryable instead of marking an unrepaired repo
+			// complete or unavailable.
+			return false, errors.New(err.Error())
+		}
 		return false, err
 	}
 }

@@ -408,19 +408,19 @@ func (r *retryRunner) tryRepo(ctx context.Context, cand retryCandidate) (string,
 			}
 		}
 	}
-	if err := r.store.OnComplete(ctx, cand.DID, completionHost, commit); err != nil {
-		return host, viaFallback, fmt.Errorf("backfill: retry: complete repo: %w", err)
-	}
 	// hypercerts: a repaired replacement is the repo view the verifier can
 	// never reach itself: its resync walk fails on the same missing blocks
-	// inside atmos. The repair rows are durable (OnComplete above), so the
-	// DID's chain state may now advance to the fetched commit; its next
-	// live commit verifies against that state instead of chain-breaking
-	// into a throttled resync loop forever (TECH-1011).
+	// inside atmos. The repair rows are durable (DrainDurability above), so
+	// advance the DID's chain state before OnComplete marks it StatusComplete:
+	// if the advance fails, the DID stays StatusFailed and is retried rather
+	// than left complete with an unadvanced chain (TECH-1011).
 	if len(unserved) > 0 && r.cfg.SyncStateStore != nil {
 		if err := r.cfg.SyncStateStore.AdvanceReconciledChain(ctx, cand.DID, commit.Rev, commit.Data); err != nil {
 			return host, viaFallback, fmt.Errorf("backfill: retry: complete repo: advance reconciled chain: %w", err)
 		}
+	}
+	if err := r.store.OnComplete(ctx, cand.DID, completionHost, commit); err != nil {
+		return host, viaFallback, fmt.Errorf("backfill: retry: complete repo: %w", err)
 	}
 	return host, viaFallback, nil
 }
@@ -509,9 +509,9 @@ func (r *retryRunner) download(ctx context.Context, cand retryCandidate) (*atmos
 		if clientErr != nil {
 			return nil, nil, host, viaFallback, nil, clientErr
 		}
-		unserved, err = r.resolveUnserved(ctx, cand.DID, missing, pdsRecordExists(recordClient))
+		unserved, err = r.resolveUnserved(dlCtx, cand.DID, missing, pdsRecordExists(recordClient))
 		if err != nil {
-			return nil, nil, host, viaFallback, nil, err
+			return nil, nil, host, viaFallback, nil, r.classifyDownloadErr(dlCtx, ctx, err)
 		}
 	}
 	return rp, commit, host, viaFallback, unserved, nil

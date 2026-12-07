@@ -368,8 +368,8 @@ func TestOracleRestartChild(t *testing.T) {
 		RelayURL:        relayURL,
 		PLCURL:          relayURL,
 		OTelServiceName: "jetstream-oracle-restart",
-		// Oracle traffic resyncs one DID many times within seconds and
-		// expects every resync to run; production leaves this false.
+		// hypercerts: Oracle traffic resyncs one DID many times within seconds and
+		// expects every resync to run; production leaves this false (TECH-1011).
 		UnlimitedResyncs:               true,
 		LogLevel:                       "warn",
 		LogFormat:                      "text",

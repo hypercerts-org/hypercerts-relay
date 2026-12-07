@@ -65,7 +65,7 @@ type PebbleStateStore struct {
 	promotedChain   map[atmos.DID][]byte
 	promotedHosting map[atmos.DID][]byte
 
-	// committedChain holds chain states this store has committed to
+	// hypercerts: committedChain holds chain states this store has committed to
 	// pebble, which are exactly what pebble holds for those DIDs:
 	// nothing else writes sync/chain/ keys, and a failed batch commit
 	// leaves both the promoted entries and this cache untouched
@@ -78,6 +78,7 @@ type PebbleStateStore struct {
 	// event buffer the DID string was sliced from (TECH-1011, upstream
 	// 63415ac + alluvium 4a1b98d).
 	committedChain recentCache
+	flushCond      *sync.Cond
 
 	// promotedIdent is the per-DID applied #identity seq ratchet
 	// (#234). Unlike chain/hosting it is jetstream-owned, not verifier
@@ -113,6 +114,8 @@ type pendingChainState struct {
 	rev string
 }
 
+// hypercerts: committedChainCap and recentCache back PebbleStateStore.committedChain
+// (TECH-1011, upstream 63415ac + alluvium 4a1b98d).
 // committedChainCap bounds PebbleStateStore.committedChain. An entry is
 // a cloned DID key (24 bytes) plus a chain-state buffer, so the cache
 // stays well under 100 MB at the cap; halves rotate as generations.
@@ -175,9 +178,9 @@ func New(s *store.Store) *PebbleStateStore {
 }
 
 func newStateStore(s *store.Store, chainCap int) *PebbleStateStore {
-	return &PebbleStateStore{
+	p := &PebbleStateStore{
 		s:               s,
-		committedChain:  newRecentCache(chainCap),
+		committedChain:  newRecentCache(chainCap), // hypercerts: TECH-1011, upstream 63415ac
 		pendingChain:    make(map[atmos.DID]pendingChainState),
 		pendingHosting:  make(map[atmos.DID]pendingHostingState),
 		promotedChain:   make(map[atmos.DID][]byte),
@@ -185,6 +188,8 @@ func newStateStore(s *store.Store, chainCap int) *PebbleStateStore {
 		promotedIdent:   make(map[atmos.DID]int64),
 		promotedAccount: make(map[atmos.DID]int64),
 	}
+	p.flushCond = sync.NewCond(&p.mu)
+	return p
 }
 
 func chainKey(did atmos.DID) []byte {
@@ -210,7 +215,7 @@ func (p *PebbleStateStore) LoadChain(_ context.Context, did atmos.DID) (*atmossy
 		buf = append([]byte(nil), pending.buf...)
 	} else if promoted, ok := p.promotedChain[did]; ok {
 		buf = append([]byte(nil), promoted...)
-	} else if committed, ok := p.committedChain.get(did); ok {
+	} else if committed, ok := p.committedChain.get(did); ok { // hypercerts: TECH-1011, upstream 63415ac
 		buf = append([]byte(nil), committed...)
 	}
 	_, blocked := p.blockedChain[did]
@@ -513,51 +518,56 @@ func (p *PebbleStateStore) UnblockChainPromotion(did atmos.DID) {
 // commit verify against the repaired state instead of chain-breaking into
 // a resync loop forever (TECH-1011, alluvium c103e90's recovery half).
 //
-// Ratchet-only: a rev at or below the currently loaded state is ignored,
-// so a stale repair can never regress chain state. A stale pending entry
-// the verifier staged for an older event is replaced; its promotion
-// attempt then finds nothing to promote. A promotion-blocked DID is left
-// alone: its block is the consumer's reconciliation decision, lifted by
-// syncReconciled, not by this path. Callers must invoke it only after the
-// repaired rows are durable — the retry runner does, after OnComplete.
+// Ratchet-only: a rev at or below the newest pending, promoted, or
+// committed state is ignored, so a stale repair can never regress chain
+// state. A stale pending entry the verifier staged for an older event
+// is replaced; its promotion attempt then finds nothing to promote. A
+// promotion-blocked DID is left alone: its block is the consumer's
+// reconciliation decision, lifted by syncReconciled, not by this path.
+// Callers must invoke it only after the repaired rows are durable — the
+// retry runner does, after DrainDurability and before OnComplete.
 func (p *PebbleStateStore) AdvanceReconciledChain(ctx context.Context, did atmos.DID, rev string, data cbor.CID) error {
-	cur, err := p.LoadChain(ctx, did)
-	if err != nil {
-		return fmt.Errorf("syncstate: advance reconciled chain %s: %w", did, err)
-	}
-	if cur != nil && rev <= cur.Rev {
-		return nil
-	}
 	buf, err := encodeChainState(atmossync.ChainState{Rev: rev, Data: data})
 	if err != nil {
 		return fmt.Errorf("syncstate: advance reconciled chain %s: %w", did, err)
 	}
 
 	p.mu.Lock()
-	_, blocked := p.blockedChain[did]
-	if !blocked {
-		if pend, ok := p.pendingChain[did]; ok && pend.rev > rev {
-			// A verifier event staged newer state in the read window; it
-			// keeps the ratchet.
-			p.mu.Unlock()
-			return nil
+	defer p.mu.Unlock()
+	stop := context.AfterFunc(ctx, func() {
+		p.mu.Lock()
+		p.flushCond.Broadcast()
+		p.mu.Unlock()
+	})
+	defer stop()
+
+	for {
+		if _, inFlight := p.capturedChain[did]; !inFlight {
+			break
 		}
-		delete(p.pendingChain, did)
-		p.promotedChain[did] = append([]byte(nil), buf...)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		p.flushCond.Wait()
 	}
-	p.mu.Unlock()
-	if blocked {
+
+	if _, blocked := p.blockedChain[did]; blocked {
+		return nil
+	}
+	newest, hasNewest, err := p.newestChainRevLocked(did)
+	if err != nil {
+		return fmt.Errorf("syncstate: advance reconciled chain %s: %w", did, err)
+	}
+	if hasNewest && rev <= newest {
 		return nil
 	}
 
 	// hypercerts: The durable write is scoped to this DID's own key in its
-	// own batch. Flush must not run from the retry goroutine: it would
-	// capture and commit EVERY DID's promoted state here, racing the live
-	// consumer's StageFlush/CommitStaged window (an older staged consumer
-	// batch could re-write newer values backwards after this commit) and
-	// committing entries whose event rows the consumer has not fsynced yet.
-	// This path's own rows are durable before the caller advances chain
-	// state; every other DID stays under the consumer's flush discipline.
+	// own batch, synchronized with StageFlush/CommitStaged via mu and
+	// flushCond so an in-flight consumer batch can never roll it back
+	// after commit. Flush must not run from the retry goroutine: it would
+	// commit other DIDs' entries whose event rows the consumer has not
+	// fsynced yet.
 	b := p.s.NewBatch()
 	defer func() { _ = b.Close() }()
 	if err := b.Set(chainKey(did), buf, nil); err != nil {
@@ -567,16 +577,53 @@ func (p *PebbleStateStore) AdvanceReconciledChain(ctx context.Context, did atmos
 		return fmt.Errorf("syncstate: advance reconciled chain %s: %w", did, err)
 	}
 
-	// The durable value is cached; a promotion that landed meanwhile keeps
-	// shadowing it until its own batch commits (the CommitStaged
-	// discipline).
-	p.mu.Lock()
-	if curPromoted, ok := p.promotedChain[did]; ok && bytes.Equal(curPromoted, buf) {
-		delete(p.promotedChain, did)
-	}
+	delete(p.pendingChain, did)
+	delete(p.promotedChain, did)
 	p.committedChain.put(did, buf)
-	p.mu.Unlock()
 	return nil
+}
+
+func (p *PebbleStateStore) newestChainRevLocked(did atmos.DID) (string, bool, error) {
+	var newest string
+	var has bool
+	consider := func(rev string) {
+		if !has || rev > newest {
+			newest = rev
+			has = true
+		}
+	}
+	if pend, ok := p.pendingChain[did]; ok {
+		consider(pend.rev)
+	}
+	if promoted, ok := p.promotedChain[did]; ok {
+		st, err := decodeChainState(promoted)
+		if err != nil {
+			return "", false, err
+		}
+		consider(st.Rev)
+	}
+	if committed, ok := p.committedChain.get(did); ok {
+		st, err := decodeChainState(committed)
+		if err != nil {
+			return "", false, err
+		}
+		consider(st.Rev)
+		return newest, has, nil
+	}
+	val, closer, err := p.s.Get(chainKey(did))
+	if errors.Is(err, store.ErrNotFound) {
+		return newest, has, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	st, err := decodeChainState(val)
+	_ = closer.Close()
+	if err != nil {
+		return "", false, err
+	}
+	consider(st.Rev)
+	return newest, has, nil
 }
 
 // PromoteHosting marks the pending hosting entry for did as flushable
@@ -671,6 +718,7 @@ func (p *PebbleStateStore) CommitStaged() {
 	p.capturedHosting = nil
 	p.capturedIdent = nil
 	p.capturedAccount = nil
+	p.flushCond.Broadcast()
 }
 
 // Flush commits promoted state by itself, outside the consumer's
@@ -713,7 +761,7 @@ func (p *PebbleStateStore) Delete(_ context.Context, did atmos.DID) error {
 	delete(p.capturedHosting, did)
 	delete(p.capturedIdent, did)
 	delete(p.capturedAccount, did)
-	p.committedChain.delete(did)
+	p.committedChain.delete(did) // hypercerts: TECH-1011, upstream 63415ac
 	p.mu.Unlock()
 
 	b := p.s.NewBatch()

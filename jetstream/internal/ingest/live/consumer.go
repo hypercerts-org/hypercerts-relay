@@ -30,6 +30,7 @@ import (
 	"github.com/cockroachdb/pebble"
 	"github.com/jcalabro/atmos"
 	"github.com/jcalabro/atmos/streaming"
+	atmossync "github.com/jcalabro/atmos/sync"
 	"github.com/jcalabro/gt"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
@@ -677,6 +678,14 @@ func (c *Consumer) noteStreamError(ctx context.Context, err error) {
 			"queue_len", de.QueueLen,
 			"additional_drops_suppressed", de.AdditionalDropsSuppressed,
 		)
+		return
+	}
+	if _, throttled := errors.AsType[*atmossync.ResyncRateLimitedError](err); throttled {
+		// hypercerts: streaming.Client also reads verifier.AsyncErrors(), so a
+		// throttled resync may surface here instead of the runtime drain (TECH-1011).
+		if c.cfg.OnResyncThrottled != nil {
+			c.cfg.OnResyncThrottled()
+		}
 		return
 	}
 	c.cfg.Metrics.incDecodeErrors()

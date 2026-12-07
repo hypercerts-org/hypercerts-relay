@@ -7,6 +7,9 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"testing"
 	"time"
@@ -22,6 +25,7 @@ import (
 	atmosrepo "github.com/jcalabro/atmos/repo"
 	atmossync "github.com/jcalabro/atmos/sync"
 	"github.com/jcalabro/atmos/xrpc"
+	"github.com/jcalabro/gt"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
@@ -317,4 +321,66 @@ func TestRetryRunner_UnservedRecordUnreachableChecker(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEqual(t, StatusComplete, rs.Backfill.Status)
 	require.Contains(t, rs.Backfill.LastError, "record API unreachable")
+}
+
+func TestPDSRecordExists_NonTerminalRepoErrors(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name      string
+		status    int
+		errName   string
+		rateLimit bool
+	}{
+		{name: "RepoNotFound", status: http.StatusBadRequest, errName: "RepoNotFound"},
+		{name: "RepoDeactivated", status: http.StatusBadRequest, errName: "RepoDeactivated"},
+		{name: "RepoSuspended", status: http.StatusBadRequest, errName: "RepoSuspended"},
+		{name: "RepoTakendown", status: http.StatusBadRequest, errName: "RepoTakendown"},
+		{name: "RateLimited", status: http.StatusTooManyRequests, errName: "RateLimitExceeded", rateLimit: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tc.status)
+				_, _ = fmt.Fprintf(w, `{"error":%q,"message":"confirmation error"}`, tc.errName)
+			}))
+			defer srv.Close()
+
+			xc := &xrpc.Client{Host: srv.URL, HTTPClient: gtClient(srv.Client())}
+			_, err := pdsRecordExists(xc)(t.Context(), "did:plc:unservedtestaaaaaaaaa", "app.bsky.feed.post", "rec1")
+			require.Error(t, err)
+			require.False(t, isRepoNotFoundError(err), "getRecord error must not be classified as terminal RepoNotFound")
+			require.False(t, isRepoUnavailableError(err), "getRecord error must not be classified as terminal RepoUnavailable")
+			require.Equal(t, tc.rateLimit, xrpc.IsRateLimited(err))
+		})
+	}
+}
+
+func gtClient(c *http.Client) gt.Option[*http.Client] {
+	return gt.Some(c)
+}
+
+func TestGuardedDialContext_BlocksPrivateAndLoopback(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		ip      string
+		blocked bool
+	}{
+		{ip: "127.0.0.1", blocked: true},
+		{ip: "::1", blocked: true},
+		{ip: "10.0.0.1", blocked: true},
+		{ip: "169.254.169.254", blocked: true},
+		{ip: "100.64.0.1", blocked: true},
+		{ip: "198.18.0.1", blocked: true},
+		{ip: "0.0.0.0", blocked: true},
+		{ip: "255.255.255.255", blocked: true},
+		{ip: "93.184.216.34", blocked: false},
+	} {
+		parsed := net.ParseIP(tc.ip)
+		require.NotNil(t, parsed)
+		require.Equal(t, tc.blocked, blockedDialIP(parsed), tc.ip)
+	}
+	require.True(t, blockedDialIP(nil))
+
+	_, err := guardedDialContext(t.Context(), "tcp", "127.0.0.1:443")
+	require.ErrorContains(t, err, "blocked address")
 }

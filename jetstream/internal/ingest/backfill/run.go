@@ -342,14 +342,16 @@ func NewHostClientBuilder(relayURL string, httpClient *http.Client) func(string)
 // hypercerts: NewHostXRPCClientBuilder returns the direct-PDS xrpc client
 // builder for the PDS-confirmed unserved-record check
 // (com.atproto.repo.getRecord, TECH-1011). It mirrors NewHostClientBuilder's
-// loopback dev-relay exception and keeps jttp's strict SSRF protection and
-// no-proxy policy. The atmos default builder's pinned-address guarded dialer
-// is not replicated here — this builder backs only the bounded
-// record-existence lookups (at most maxUnservedRecordConfirmations per
-// repaired repo), never bulk downloads.
+// loopback dev-relay exception and keeps jttp's strict SSRF protection,
+// no-proxy policy, and a pinned-address guarded dialer (matching atmos's
+// default host client builder) to close DNS-rebinding TOCTOU.
 func NewHostXRPCClientBuilder(relayURL string, httpClient *http.Client) func(string) (*xrpc.Client, error) {
 	relayParsed, _ := url.Parse(relayURL)
-	strict := jttp.New(append(xrpc.BulkDownloadOpts(), jttp.WithStrictSSRFProtection(), jttp.WithNoProxy())...)
+	strict := jttp.New(append(xrpc.BulkDownloadOpts(),
+		jttp.WithStrictSSRFProtection(),
+		jttp.WithNoProxy(),
+		jttp.WithDialContext(guardedDialContext),
+	)...)
 	return func(hostname string) (*xrpc.Client, error) {
 		if relayParsed != nil && relayParsed.Scheme == "http" && hostname == relayParsed.Host && isLoopbackHost(relayParsed.Hostname()) {
 			return &xrpc.Client{Host: "http://" + hostname, HTTPClient: gt.Some(httpClient), Retry: gt.Some(xrpc.RetryPolicy{MaxAttempts: gt.Some(1)})}, nil
@@ -363,6 +365,64 @@ func NewHostXRPCClientBuilder(relayURL string, httpClient *http.Client) func(str
 			Retry:      gt.Some(xrpc.RetryPolicy{MaxAttempts: gt.Some(1)}),
 		}, nil
 	}
+}
+
+func blockedDialIP(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	if ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsMulticast() ||
+		ip.IsUnspecified() || ip.IsPrivate() {
+		return true
+	}
+	if ip4 := ip.To4(); ip4 != nil {
+		if ip4[0] == 0 || ip4.Equal(net.IPv4bcast) {
+			return true
+		}
+		if ip4[0] == 100 && ip4[1]&0xc0 == 0x40 { // 100.64.0.0/10
+			return true
+		}
+		if ip4[0] == 198 && ip4[1]&0xfe == 18 { // 198.18.0.0/15
+			return true
+		}
+	}
+	return false
+}
+
+func guardedDialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	host, port, err := net.SplitHostPort(address)
+	if err != nil {
+		return nil, err
+	}
+	var addrs []net.IPAddr
+	if ip := net.ParseIP(host); ip != nil {
+		addrs = []net.IPAddr{{IP: ip}}
+	} else {
+		addrs, err = net.DefaultResolver.LookupIPAddr(ctx, host)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if len(addrs) == 0 {
+		return nil, fmt.Errorf("backfill: resolve %s: no addresses", host)
+	}
+	for _, addr := range addrs {
+		if blockedDialIP(addr.IP) {
+			return nil, fmt.Errorf("backfill: refusing to dial %s: resolves to blocked address %s", host, addr.IP)
+		}
+	}
+	dialer := net.Dialer{KeepAlive: 30 * time.Second}
+	var lastErr error
+	for _, addr := range addrs {
+		conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(addr.IP.String(), port))
+		if err == nil {
+			return conn, nil
+		}
+		lastErr = err
+	}
+	return nil, lastErr
 }
 
 func isLoopbackHost(host string) bool {

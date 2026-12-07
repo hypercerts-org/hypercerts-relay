@@ -553,7 +553,7 @@ func serveOptionsFromCommand(cmd *cli.Command) (jetstreamd.Options, error) {
 		BackfillRepos:                  backfillRepos,
 		SkipMergeDiscovery:             skipMergeDiscovery,
 		FailedRepoRetryInterval:        cmd.Duration("failed-repo-retry-interval"),
-		ResyncInterval:                 cmd.Duration("resync-interval"),
+		ResyncInterval:                 cmd.Duration("resync-interval"), // hypercerts: TECH-1011
 		FailedRepoRetryWorkers:         cmd.Int("failed-repo-retry-workers"),
 		FailedRepoRetryHostWorkers:     cmd.Int("failed-repo-retry-host-workers"),
 		FailedRepoRetryMaxDelay:        cmd.Duration("failed-repo-retry-max-delay"),

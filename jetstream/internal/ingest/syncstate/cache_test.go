@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+	"time"
 	"unsafe"
 
 	"github.com/bluesky-social/jetstream/internal/store"
@@ -207,11 +208,22 @@ func TestStateStore_AdvanceReconciledChain(t *testing.T) {
 	require.Equal(t, "3lzzzzzzzzzzzzz", got.Rev, "a blocked DID does not advance")
 	s.UnblockChainPromotion(did)
 
-	// A stale pending entry the verifier staged for an older event is
-	// replaced by the repair.
+	// A stale pending entry older than an already-committed revision
+	// must not let a repair older than the committed revision regress
+	// durable or cached committed state.
 	require.NoError(t, s.SaveChain(t.Context(), did, atmossync.ChainState{Rev: "3l0000000000000", Data: fixedCID(t)}))
 	require.NoError(t, s.AdvanceReconciledChain(t.Context(), did, "3lnnnnnnnnnnnnn", newer))
-	got, err = s.LoadChain(t.Context(), did)
+	fresh = New(raw)
+	durable, err = fresh.LoadChain(t.Context(), did)
+	require.NoError(t, err)
+	require.Equal(t, "3lzzzzzzzzzzzzz", durable.Rev, "newer committed revision must remain when pending is stale")
+
+	// A stale pending entry on a DID with no newer committed state is
+	// replaced by a newer repair.
+	stalePendingDID := parseDID(t, "did:plc:eeeeeeeeeeeeeeeeeeeeeeee")
+	require.NoError(t, s.SaveChain(t.Context(), stalePendingDID, atmossync.ChainState{Rev: "3l0000000000000", Data: fixedCID(t)}))
+	require.NoError(t, s.AdvanceReconciledChain(t.Context(), stalePendingDID, "3lnnnnnnnnnnnnn", newer))
+	got, err = s.LoadChain(t.Context(), stalePendingDID)
 	require.NoError(t, err)
 	require.Equal(t, "3lnnnnnnnnnnnnn", got.Rev, "the repair replaces the stale pending entry")
 
@@ -221,7 +233,7 @@ func TestStateStore_AdvanceReconciledChain(t *testing.T) {
 	other := parseDID(t, "did:plc:aaaaaaaaaaaaaaaabbbbbbbb")
 	require.NoError(t, s.SaveChain(t.Context(), other, atmossync.ChainState{Rev: "3lotherrev", Data: fixedCID(t)}))
 	s.PromoteChain(other, "3lotherrev")
-	require.NoError(t, s.AdvanceReconciledChain(t.Context(), did, "3looooooooooooo", newer))
+	require.NoError(t, s.AdvanceReconciledChain(t.Context(), did, "3m0000000000000", newer))
 	fresh = New(raw)
 	freshOther, err := fresh.LoadChain(t.Context(), other)
 	require.NoError(t, err)
@@ -230,4 +242,47 @@ func TestStateStore_AdvanceReconciledChain(t *testing.T) {
 	freshOther, err = fresh.LoadChain(t.Context(), other)
 	require.NoError(t, err)
 	require.Equal(t, "3lotherrev", freshOther.Rev, "the consumer's flush commits it afterwards")
+}
+
+// TestStateStore_AdvanceReconciledChain_WaitsForInFlightFlush pins that an
+// in-flight consumer batch staged before a repair cannot roll back the repaired
+// revision in pebble or in the cache.
+func TestStateStore_AdvanceReconciledChain_WaitsForInFlightFlush(t *testing.T) {
+	t.Parallel()
+	raw := newTestStore(t)
+	s := New(raw)
+	did := parseDID(t, "did:plc:gggggggggggggggggggggggg")
+
+	require.NoError(t, s.SaveChain(t.Context(), did, atmossync.ChainState{Rev: "3laaaaaaaaaaaaa", Data: fixedCID(t)}))
+	s.PromoteChain(did, "3laaaaaaaaaaaaa")
+
+	b := raw.NewBatch()
+	defer func() { _ = b.Close() }()
+	require.NoError(t, s.StageFlush(b))
+
+	done := make(chan error, 1)
+	go func() {
+		done <- s.AdvanceReconciledChain(t.Context(), did, "3lzzzzzzzzzzzzz", fixedCID(t))
+	}()
+
+	// Give the goroutine a moment to block on the in-flight flush, then
+	// commit the older consumer batch and complete CommitStaged.
+	select {
+	case err := <-done:
+		t.Fatalf("AdvanceReconciledChain returned before CommitStaged: %v", err)
+	case <-time.After(20 * time.Millisecond):
+	}
+	require.NoError(t, raw.Commit(b, store.SyncWrites))
+	s.CommitStaged()
+
+	require.NoError(t, <-done)
+
+	got, err := s.LoadChain(t.Context(), did)
+	require.NoError(t, err)
+	require.Equal(t, "3lzzzzzzzzzzzzz", got.Rev)
+
+	fresh := New(raw)
+	durable, err := fresh.LoadChain(t.Context(), did)
+	require.NoError(t, err)
+	require.Equal(t, "3lzzzzzzzzzzzzz", durable.Rev)
 }

@@ -237,8 +237,8 @@ func testOracleDefaultLifecycle(t *testing.T) {
 		RelayURL:        simURL,
 		PLCURL:          simURL,
 		OTelServiceName: "jetstream-oracle",
-		// Oracle traffic resyncs one DID many times within seconds and
-		// expects every resync to run; production leaves this false.
+		// hypercerts: Oracle traffic resyncs one DID many times within seconds and
+		// expects every resync to run; production leaves this false (TECH-1011).
 		UnlimitedResyncs:   true,
 		LogLevel:           "warn",
 		LogFormat:          "text",

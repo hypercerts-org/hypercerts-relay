@@ -473,13 +473,19 @@ func Build(ctx context.Context, opts Options) (*Runtime, error) {
 	// branches as the getRepo builder, so in-process harnesses stay
 	// socket-free and acceptance builds keep their private-source rules.
 	var backfillNewHostXRPCClient func(string) (*xrpc.Client, error)
+	newDirectXRPCClient := func(scheme, hostname string) *xrpc.Client {
+		return &xrpc.Client{
+			Host:       scheme + "://" + hostname,
+			HTTPClient: xrpcClient.HTTPClient,
+			Retry:      gt.Some(xrpc.RetryPolicy{MaxAttempts: gt.Some(1)}),
+		}
+	}
 	if opts.HTTPTransport != nil {
 		backfillNewHostClient = func(hostname string) (*atmossync.Client, error) {
-			xc := &xrpc.Client{Host: "http://" + hostname, HTTPClient: xrpcClient.HTTPClient, Retry: gt.Some(xrpc.RetryPolicy{MaxAttempts: gt.Some(1)})}
-			return atmossync.NewClient(atmossync.Options{Client: xc}), nil
+			return atmossync.NewClient(atmossync.Options{Client: newDirectXRPCClient("http", hostname)}), nil
 		}
 		backfillNewHostXRPCClient = func(hostname string) (*xrpc.Client, error) {
-			return &xrpc.Client{Host: "http://" + hostname, HTTPClient: xrpcClient.HTTPClient, Retry: gt.Some(xrpc.RetryPolicy{MaxAttempts: gt.Some(1)})}, nil
+			return newDirectXRPCClient("http", hostname), nil
 		}
 	} else if allowAcceptancePrivateSources {
 		hardened := backfill.NewHostClientBuilder(opts.RelayURL, xrpcClient.HTTPClient.Val())
@@ -487,15 +493,14 @@ func Build(ctx context.Context, opts Options) (*Runtime, error) {
 			if !isAcceptancePrivateSource(hostname) {
 				return hardened(hostname)
 			}
-			xc := &xrpc.Client{Host: "https://" + hostname, HTTPClient: xrpcClient.HTTPClient, Retry: gt.Some(xrpc.RetryPolicy{MaxAttempts: gt.Some(1)})}
-			return atmossync.NewClient(atmossync.Options{Client: xc}), nil
+			return atmossync.NewClient(atmossync.Options{Client: newDirectXRPCClient("https", hostname)}), nil
 		}
 		recordBuilder := backfill.NewHostXRPCClientBuilder(opts.RelayURL, xrpcClient.HTTPClient.Val())
 		backfillNewHostXRPCClient = func(hostname string) (*xrpc.Client, error) {
 			if !isAcceptancePrivateSource(hostname) {
 				return recordBuilder(hostname)
 			}
-			return &xrpc.Client{Host: "https://" + hostname, HTTPClient: xrpcClient.HTTPClient, Retry: gt.Some(xrpc.RetryPolicy{MaxAttempts: gt.Some(1)})}, nil
+			return newDirectXRPCClient("https", hostname), nil
 		}
 	}
 	// hypercerts: A verify-queue overflow is permanent loss, so a shed DID is
@@ -578,6 +583,7 @@ func Build(ctx context.Context, opts Options) (*Runtime, error) {
 		Metrics:                        orchestrator.NewMetrics(metrics.Registry, tombstones),
 		IngestMetrics:                  ingest.NewMetrics(metrics.Registry),
 		LiveMetrics:                    liveMetrics,
+		OnResyncThrottled:              verifierMetrics.IncResyncThrottled, // hypercerts: TECH-1011
 		DropMetrics:                    ingest.NewDropMetrics(metrics.Registry),
 		BackfillMetrics:                backfillMetrics,
 		SegmentMetrics:                 segmentMetrics,

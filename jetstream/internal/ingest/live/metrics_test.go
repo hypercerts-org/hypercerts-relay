@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/jcalabro/atmos/streaming"
+	atmossync "github.com/jcalabro/atmos/sync"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
@@ -77,10 +78,18 @@ func TestNewMetrics_RegistersAllSeries(t *testing.T) {
 func TestNoteStreamError_ClassifiesStreamErrors(t *testing.T) {
 	t.Parallel()
 	metrics := NewMetrics(prometheus.NewRegistry())
+	var throttledCount int
 	c := &Consumer{
-		cfg:    Config{Metrics: metrics},
+		cfg: Config{
+			Metrics:           metrics,
+			OnResyncThrottled: func() { throttledCount++ },
+		},
 		logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
+
+	c.noteStreamError(t.Context(), &atmossync.ResyncRateLimitedError{DID: "did:plc:throttled1111111111111"})
+	c.noteStreamError(t.Context(), fmt.Errorf("wrapped: %w", &atmossync.ResyncRateLimitedError{DID: "did:plc:throttled2222222222222"}))
+	require.Equal(t, 2, throttledCount, "ResyncRateLimitedError must invoke OnResyncThrottled instead of decode_errors_total")
 
 	c.noteStreamError(t.Context(), &streaming.GapError{Expected: 10, Got: 15})
 	c.noteStreamError(t.Context(), &streaming.GapError{Expected: 20, Got: 21})
