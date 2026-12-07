@@ -1083,32 +1083,8 @@ func (r *Runtime) Run(ctx context.Context) (runErr error) {
 	}))
 
 	verifierLogger := r.processLogger.With(slog.String("component", "verifier"))
-	// Verifier async-error drain. Verification failures are
-	// diagnostic, not fatal -- they typically reflect adversarial or
-	// malformed PDS input, which is invalid user data, not a
-	// jetstream bug. We warn-log and the OnVerificationFailure hook
-	// fires for operator visibility, but never crash.
 	g.Go(r.goroutineRoot("verifier_async_errors", func() error {
-		for {
-			select {
-			case <-gctx.Done():
-				return nil
-			case err, ok := <-r.verifier.AsyncErrors():
-				if !ok {
-					return nil
-				}
-				// hypercerts: The budget refuses every failure a throttled
-				// DID keeps raising; the verification failure that caused
-				// the resync was already logged, so a throttled resync is
-				// counted, not logged one by one (upstream 3f562de,
-				// TECH-1011).
-				if _, throttled := errors.AsType[*atmossync.ResyncRateLimitedError](err); throttled {
-					r.verifierMetrics.IncResyncThrottled()
-					continue
-				}
-				verifierLogger.Warn("async error", "err", err)
-			}
-		}
+		return r.drainVerifierAsyncErrors(gctx, verifierLogger)
 	}))
 
 	// Graceful shutdown surfaces as context.Canceled from the errgroup: the
@@ -1120,6 +1096,33 @@ func (r *Runtime) Run(ctx context.Context) (runErr error) {
 		runErr = nil
 	}
 	return runErr
+}
+
+// drainVerifierAsyncErrors drains verifier.AsyncErrors until ctx is cancelled
+// or the channel closes. Verification failures are diagnostic, not fatal --
+// they typically reflect adversarial or malformed PDS input, not a jetstream
+// bug.
+func (r *Runtime) drainVerifierAsyncErrors(ctx context.Context, verifierLogger *slog.Logger) error {
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case err, ok := <-r.verifier.AsyncErrors():
+			if !ok {
+				return nil
+			}
+			// hypercerts: The budget refuses every failure a throttled
+			// DID keeps raising; the verification failure that caused
+			// the resync was already logged, so a throttled resync is
+			// counted, not logged one by one (upstream 3f562de,
+			// TECH-1011).
+			if _, throttled := errors.AsType[*atmossync.ResyncRateLimitedError](err); throttled {
+				r.verifierMetrics.IncResyncThrottled()
+				continue
+			}
+			verifierLogger.Warn("async error", "err", err)
+		}
+	}
 }
 
 func (r *Runtime) goroutineRoot(name string, fn func() error) func() error {

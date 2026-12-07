@@ -354,7 +354,7 @@ func NewHostXRPCClientBuilder(relayURL string, httpClient *http.Client) func(str
 	)...)
 	return func(hostname string) (*xrpc.Client, error) {
 		if relayParsed != nil && relayParsed.Scheme == "http" && hostname == relayParsed.Host && isLoopbackHost(relayParsed.Hostname()) {
-			return &xrpc.Client{Host: "http://" + hostname, HTTPClient: gt.Some(httpClient), Retry: gt.Some(xrpc.RetryPolicy{MaxAttempts: gt.Some(1)})}, nil
+			return &xrpc.Client{Host: (&url.URL{Scheme: relayParsed.Scheme, Host: hostname}).String(), HTTPClient: gt.Some(httpClient), Retry: gt.Some(xrpc.RetryPolicy{MaxAttempts: gt.Some(1)})}, nil
 		}
 		if err := atmosbackfill.ValidateHostname(hostname); err != nil {
 			return nil, err

@@ -140,10 +140,10 @@ func TestStateStore_CommittedCacheBounded(t *testing.T) {
 	}
 }
 
-// within reports whether p points inside [base, base+len).
-func within(base *byte, len int, p *byte) bool {
+// within reports whether p points inside [base, base+n).
+func within(base *byte, n int, p *byte) bool {
 	b, x := uintptr(unsafe.Pointer(base)), uintptr(unsafe.Pointer(p))
-	return x >= b && x < b+uintptr(len)
+	return x >= b && x < b+uintptr(n)
 }
 
 // recentCache keys are cloned: a DID backed by a large buffer does not pin
