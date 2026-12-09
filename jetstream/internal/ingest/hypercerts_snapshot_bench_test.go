@@ -93,9 +93,12 @@ func newSnapshotBenchWriter(b *testing.B, archiveRows int, segmentBytes int64) *
 }
 
 // BenchmarkWriterReconcileSnapshot measures the real serial section of one
-// direct-PDS repository reconciliation: a full archive scan, a one-record
-// replacement append, and the synced snapshot boundary. Each iteration
-// reconciles a newer revision of one repository, so every iteration writes.
+// direct-PDS repository reconciliation: a bloom-pruned archive scan (sealed
+// segments by selected blocks, the active segment in full), a one-record
+// replacement append, and the synced snapshot boundary. The target DID is
+// absent from the seeded archive, which is the best case for pruning. Each
+// iteration reconciles a newer revision of one repository, so every iteration
+// writes.
 // Set BENCH_DIR to a disk-backed directory to include real fsync cost.
 func BenchmarkWriterReconcileSnapshot(b *testing.B) {
 	for _, shape := range []struct {
@@ -140,9 +143,10 @@ func BenchmarkWriterReconcileSnapshot(b *testing.B) {
 				}
 			}
 			b.StopTimer()
-			// Each iteration appends one replacement row that later iterations
-			// also scan, so iteration i scans archiveRows+i rows. Divide by the
-			// cumulative rows scanned rather than the seeded size.
+			// Each iteration appends one replacement row, so iteration i
+			// reconciles against archiveRows+i archived rows. Normalize by
+			// that cumulative archive size, not by rows decoded: sealed
+			// segments are pruned by DID blooms, so decoded rows are fewer.
 			n := float64(b.N)
 			scanned := float64(archiveRows)*n + n*(n-1)/2
 			b.ReportMetric(float64(b.Elapsed().Nanoseconds())/scanned, "ns/archive-row")

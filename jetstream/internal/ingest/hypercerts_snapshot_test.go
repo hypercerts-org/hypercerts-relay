@@ -297,3 +297,39 @@ func TestPlanReplacementDuplicateRecordIsSentinel(t *testing.T) {
 	_, err := s.planReplacement(snap)
 	require.ErrorIs(t, err, ErrSyncRecordMismatch)
 }
+
+// The other snapshot tests reconcile against the active segment only. A sealed
+// segment is read through its DID blooms, so the target's rows in non-adjacent
+// blocks must all still be found.
+func TestReconcileSnapshotFindsRowsInBloomSelectedSealedBlocks(t *testing.T) {
+	const (
+		did        = "did:plc:sealedtarget"
+		collection = "app.bsky.feed.post"
+		revOld     = "3l3qo2vutsw2b"
+		revSnap    = "3l3qo2vutsw2c"
+	)
+	w := newTestWriter(t, Config{MaxEventsPerBlock: 1})
+	for _, ev := range []segment.Event{
+		{Kind: segment.KindCreate, DID: did, Collection: collection, Rkey: "removed", Rev: revOld},
+		{Kind: segment.KindCreate, DID: "did:plc:noise", Collection: collection, Rkey: "noise", Rev: revOld},
+		{Kind: segment.KindCreate, DID: did, Collection: collection, Rkey: "removed2", Rev: revOld},
+	} {
+		require.NoError(t, w.Append(t.Context(), &ev))
+	}
+	require.NoError(t, w.ForceRotate(t.Context()))
+
+	r, err := segment.Open(segment.ReaderConfig{Path: filepath.Join(w.cfg.SegmentsDir, SegmentFilename(0))})
+	require.NoError(t, err, "fixture must be a sealed segment")
+	selected, err := r.BlocksContainingDID(did)
+	require.NoError(t, r.Close())
+	require.NoError(t, err)
+	// Premise guard: pruning skips block 1, and the selection is not a prefix of
+	// the block list, so reading the wrong blocks cannot pass by accident.
+	require.Equal(t, []int{0, 2}, selected)
+
+	before := w.NextSeq()
+	require.NoError(t, w.ReconcileSnapshot(t.Context(), Snapshot{DID: did, Rev: revSnap, Collections: []string{collection}, Records: []segment.Event{
+		{Kind: segment.KindCreateResync, DID: did, Collection: collection, Rkey: "present", Rev: revSnap},
+	}}))
+	require.Equal(t, before+3, w.NextSeq(), "one replacement for present, plus a delete for each of removed (block 0) and removed2 (block 2)")
+}

@@ -190,14 +190,21 @@ func (w *Writer) scanSnapshotArchive(ctx context.Context, snapshot Snapshot) (*s
 		return nil
 	}
 	for _, file := range files {
-		if err := w.walkSnapshotSegment(file.Path, visit); err != nil {
+		if err := w.walkSnapshotSegment(file.Path, snapshot.DID, visit); err != nil {
 			return nil, fmt.Errorf("snapshot archive scan: %w", err)
 		}
 	}
 	return state, nil
 }
 
-func (w *Writer) walkSnapshotSegment(path string, visit func([]segment.Event) error) (err error) {
+// walkSnapshotSegment visits only the blocks of a sealed segment whose DID
+// blooms may contain did. observe ignores every other DID, and blooms have no
+// false negatives, so a skipped block cannot hold a row the reconcile needs;
+// a false positive only costs one extra decode. BlocksContainingDID returns
+// every block when the blooms cannot be loaded, so it never prunes blindly.
+// A repository with no archived rows decodes no sealed blocks beyond false
+// positives. Active segments have no blooms yet and are still walked in full.
+func (w *Writer) walkSnapshotSegment(path, did string, visit func([]segment.Event) error) (err error) {
 	r, err := segment.Open(segment.ReaderConfig{Path: path, FS: w.cfg.FS})
 	if errors.Is(err, segment.ErrActiveSegment) {
 		return segment.WalkActiveFS(w.cfg.FS, path, visit)
@@ -210,7 +217,11 @@ func (w *Writer) walkSnapshotSegment(path string, visit func([]segment.Event) er
 			err = closeErr
 		}
 	}()
-	for i := range r.Blocks() {
+	blocks, err := r.BlocksContainingDID(did)
+	if err != nil {
+		return err
+	}
+	for _, i := range blocks {
 		rows, err := r.DecodeBlock(i)
 		if err != nil {
 			return err
