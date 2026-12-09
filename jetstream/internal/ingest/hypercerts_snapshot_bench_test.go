@@ -104,17 +104,26 @@ func BenchmarkWriterReconcileSnapshot(b *testing.B) {
 	for _, shape := range []struct {
 		archiveRows  int
 		segmentBytes int64
+		sealAll      bool
 	}{
 		// A near-empty archive isolates the fixed flush and boundary cost.
-		{1_000, 64 << 20},
-		{100_000, 64 << 20},
-		{1_000_000, 64 << 20},
+		{1_000, 64 << 20, false},
+		{100_000, 64 << 20, false},
+		{1_000_000, 64 << 20, false},
 		// Smaller segments: the same rows sealed into many more files.
-		{1_000_000, 8 << 20},
+		{1_000_000, 8 << 20, false},
+		// Every archived row sealed: isolates bloom-pruning cost from the
+		// full read of a large active segment.
+		{1_000_000, 8 << 20, true},
 	} {
 		archiveRows := shape.archiveRows
-		b.Run(fmt.Sprintf("archiveRows=%d/segmentBytes=%d", archiveRows, shape.segmentBytes), func(b *testing.B) {
+		b.Run(fmt.Sprintf("archiveRows=%d/segmentBytes=%d/sealAll=%t", archiveRows, shape.segmentBytes, shape.sealAll), func(b *testing.B) {
 			w := newSnapshotBenchWriter(b, archiveRows, shape.segmentBytes)
+			if shape.sealAll {
+				if err := w.ForceRotate(context.Background()); err != nil {
+					b.Fatal(err)
+				}
+			}
 			files, err := SegmentFilesFS(w.cfg.FS, w.cfg.SegmentsDir)
 			if err != nil {
 				b.Fatal(err)

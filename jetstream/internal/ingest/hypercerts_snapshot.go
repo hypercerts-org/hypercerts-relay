@@ -190,6 +190,11 @@ func (w *Writer) scanSnapshotArchive(ctx context.Context, snapshot Snapshot) (*s
 		return nil
 	}
 	for _, file := range files {
+		// Checked here as well as in visit: a segment whose blooms miss the DID
+		// never calls visit, so cancellation would otherwise open every file.
+		if err := ctx.Err(); err != nil {
+			return nil, fmt.Errorf("snapshot archive scan: %w", err)
+		}
 		if err := w.walkSnapshotSegment(file.Path, snapshot.DID, visit); err != nil {
 			return nil, fmt.Errorf("snapshot archive scan: %w", err)
 		}
@@ -204,8 +209,10 @@ func (w *Writer) scanSnapshotArchive(ctx context.Context, snapshot Snapshot) (*s
 // every block when the blooms cannot be loaded, so it never prunes blindly.
 // A repository with no archived rows decodes no sealed blocks beyond false
 // positives. Active segments have no blooms yet and are still walked in full.
+// The footer checksum is skipped, as on the other hot read paths: hashing every
+// sealed footer on each reconcile would cost more than the bloom check itself.
 func (w *Writer) walkSnapshotSegment(path, did string, visit func([]segment.Event) error) (err error) {
-	r, err := segment.Open(segment.ReaderConfig{Path: path, FS: w.cfg.FS})
+	r, err := segment.Open(segment.ReaderConfig{Path: path, FS: w.cfg.FS, SkipChecksum: true})
 	if errors.Is(err, segment.ErrActiveSegment) {
 		return segment.WalkActiveFS(w.cfg.FS, path, visit)
 	}

@@ -327,9 +327,38 @@ func TestReconcileSnapshotFindsRowsInBloomSelectedSealedBlocks(t *testing.T) {
 	// the block list, so reading the wrong blocks cannot pass by accident.
 	require.Equal(t, []int{0, 2}, selected)
 
-	before := w.NextSeq()
 	require.NoError(t, w.ReconcileSnapshot(t.Context(), Snapshot{DID: did, Rev: revSnap, Collections: []string{collection}, Records: []segment.Event{
 		{Kind: segment.KindCreateResync, DID: did, Collection: collection, Rkey: "present", Rev: revSnap},
 	}}))
-	require.Equal(t, before+3, w.NextSeq(), "one replacement for present, plus a delete for each of removed (block 0) and removed2 (block 2)")
+	require.NoError(t, w.Flush(t.Context()))
+	type emitted struct {
+		kind segment.Kind
+		rkey string
+	}
+	var got []emitted
+	require.NoError(t, segment.WalkActive(filepath.Join(w.cfg.SegmentsDir, SegmentFilename(1)), func(rows []segment.Event) error {
+		for _, row := range rows {
+			got = append(got, emitted{row.Kind, row.Rkey})
+		}
+		return nil
+	}))
+	// removed is only in block 0 and removed2 only in block 2.
+	require.Equal(t, []emitted{{segment.KindUpdate, "present"}, {segment.KindDelete, "removed"}, {segment.KindDelete, "removed2"}}, got)
+}
+
+// Account state is read from the archive too, so an inactive account recorded
+// only in a sealed segment must still block the snapshot.
+func TestReconcileSnapshotSeesInactiveAccountInSealedSegment(t *testing.T) {
+	const did = "did:plc:sealedaccount"
+	w := newTestWriter(t, Config{})
+	payload, err := (&comatproto.SyncSubscribeRepos_Account{DID: did, Active: false, Status: gt.Some("deleted")}).MarshalCBOR()
+	require.NoError(t, err)
+	require.NoError(t, w.Append(t.Context(), &segment.Event{Kind: segment.KindAccount, DID: did, Payload: payload}))
+	require.NoError(t, w.ForceRotate(t.Context()))
+
+	rev := "3l3qo2vutsw2c"
+	err = w.ReconcileSnapshot(t.Context(), Snapshot{DID: did, Rev: rev, Collections: []string{"app.bsky.feed.post"}, Records: []segment.Event{
+		{Kind: segment.KindCreateResync, DID: did, Collection: "app.bsky.feed.post", Rkey: "post", Rev: rev},
+	}})
+	require.ErrorIs(t, err, ErrAccountUnavailable)
 }
