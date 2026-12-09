@@ -13,7 +13,7 @@
     "release": "node scripts/release.mjs"
   },
   "devDependencies": {
-    "@changesets/changelog-github": "1.0.1",
+    "@changesets/changelog-github": "2.0.1",
     "@changesets/cli": "3.0.3"
   }
 }
