@@ -191,6 +191,9 @@ func (o *Orchestrator) runMergePendingRepoRetry(ctx context.Context, dst *ingest
 		Metrics:       o.cfg.BackfillMetrics,
 		DropMetrics:   o.cfg.DropMetrics,
 		NewHostClient: o.cfg.BackfillNewHostClient,
+		// hypercerts: Unserved-record confirmation client and chain-advance store (TECH-1011).
+		NewHostXRPCClient: o.cfg.BackfillNewHostXRPCClient,
+		SyncStateStore:    o.cfg.SyncStateStore,
 		// hypercerts: Merge recovery retry shares the runtime live-verifier directory.
 		Directory:           o.cfg.Directory,
 		Attribution:         o.cfg.Attribution,

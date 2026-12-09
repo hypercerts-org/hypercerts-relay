@@ -88,6 +88,7 @@ func (o *Orchestrator) runSteadyState(ctx context.Context) error {
 			OnUpstreamEventSeen:   o.cfg.LiveMetrics.NoteLastSeenUpstreamEvent,
 			OnAfterSeal:           o.cfg.IngestOnAfterSeal,
 			OnUpstreamLoss:        o.cfg.OnUpstreamLoss,
+			OnResyncThrottled:     o.cfg.OnResyncThrottled, // hypercerts: TECH-1011
 			TimestampStamper:      o.cfg.TimestampStamper,
 			ReconnectBackoff:      o.cfg.LiveReconnectBackoff,
 			Dial:                  o.cfg.LiveDial,
@@ -164,6 +165,9 @@ func (o *Orchestrator) runSteadyWorkers(ctx context.Context, c *live.Consumer) e
 				Metrics:       o.cfg.BackfillMetrics,
 				DropMetrics:   o.cfg.DropMetrics,
 				NewHostClient: o.cfg.BackfillNewHostClient,
+				// hypercerts: Unserved-record confirmation client and chain-advance store (TECH-1011).
+				NewHostXRPCClient: o.cfg.BackfillNewHostXRPCClient,
+				SyncStateStore:    o.cfg.SyncStateStore,
 				// hypercerts: Steady retry shares the runtime live-verifier directory.
 				Directory:           o.cfg.Directory,
 				Attribution:         o.cfg.Attribution,

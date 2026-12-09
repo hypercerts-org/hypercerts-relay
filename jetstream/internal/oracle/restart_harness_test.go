@@ -362,12 +362,15 @@ func TestOracleRestartChild(t *testing.T) {
 	cutoverGate := newCutoverDeliveryGate(relayURL, 30*time.Second)
 
 	rt, err := jetstreamd.Build(ctx, jetstreamd.Options{
-		PublicAddr:                     "127.0.0.1:0",
-		DebugAddr:                      "127.0.0.1:0",
-		DataDir:                        dataDir,
-		RelayURL:                       relayURL,
-		PLCURL:                         relayURL,
-		OTelServiceName:                "jetstream-oracle-restart",
+		PublicAddr:      "127.0.0.1:0",
+		DebugAddr:       "127.0.0.1:0",
+		DataDir:         dataDir,
+		RelayURL:        relayURL,
+		PLCURL:          relayURL,
+		OTelServiceName: "jetstream-oracle-restart",
+		// hypercerts: Oracle traffic resyncs one DID many times within seconds and
+		// expects every resync to run; production leaves this false (TECH-1011).
+		UnlimitedResyncs:               true,
 		LogLevel:                       "warn",
 		LogFormat:                      "text",
 		LogOutput:                      testWriter{t: t},

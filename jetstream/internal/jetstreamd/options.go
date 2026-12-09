@@ -31,6 +31,12 @@ const (
 	DefaultFailedRepoRetryWorkers     = backfill.DefaultFailedRepoRetryWorkers
 	DefaultFailedRepoRetryHostWorkers = backfill.DefaultFailedRepoRetryHostWorkers
 	DefaultFailedRepoRetryMaxDelay    = backfill.DefaultFailedRepoRetryMaxDelay
+	// hypercerts: Ported from upstream 3f562de + 3b2e5b2 (TECH-1011):
+	// DefaultResyncInterval is how often the verifier may full-repo resync
+	// any one DID; see Options.ResyncInterval. Each resync re-archives
+	// every record in the repo, so a repo that keeps failing verification
+	// must not draw a resync per failure.
+	DefaultResyncInterval = 10 * time.Minute
 	// hypercerts: Live ingestion verify sizing and read pacing (TECH-883).
 	DefaultLiveVerifyParallelism = live.DefaultVerifyParallelism
 	DefaultLiveUpstreamReadRate  = live.DefaultUpstreamReadRate
@@ -106,6 +112,17 @@ type Options struct {
 	FailedRepoRetryWorkers         int
 	FailedRepoRetryHostWorkers     int
 	FailedRepoRetryMaxDelay        time.Duration
+	// hypercerts: Ported from upstream 3b2e5b2 (TECH-1011).
+	// ResyncInterval is how often the verifier may full-repo resync any
+	// one DID. Zero is DefaultResyncInterval; negative is rejected at
+	// Build.
+	ResyncInterval time.Duration
+
+	// hypercerts: UnlimitedResyncs lifts the verifier's per-DID resync
+	// budget (ResyncInterval). Production leaves it false; oracle traffic
+	// resyncs one DID many times within seconds and expects every resync
+	// to run. Matches upstream 3f562de (TECH-1011).
+	UnlimitedResyncs bool
 
 	// DisableRepoActionRateLimits disables the per-source-IP limiter for
 	// expensive operator-triggered repo actions on the status UI.
@@ -201,6 +218,15 @@ type Options struct {
 	OnSteadyStateEvent     func(*segment.Event)
 	// hypercerts: Integration fixtures can seal a real archive boundary deterministically.
 	OnSteadyStateWriter func(*ingest.Writer)
+}
+
+// hypercerts: effectiveResyncInterval resolves Options.ResyncInterval (TECH-1011):
+// zero is the production default; a negative value never reaches here (Build rejects it).
+func (o Options) effectiveResyncInterval() time.Duration {
+	if o.ResyncInterval > 0 {
+		return o.ResyncInterval
+	}
+	return DefaultResyncInterval
 }
 
 func (o Options) effectiveBackfillGlobalDownloads() int {
