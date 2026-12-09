@@ -390,10 +390,13 @@ func (r *retryRunner) tryRepo(ctx context.Context, cand retryCandidate) (string,
 		return host, viaFallback, syncstate.ErrChainPromotionBlocked
 	}
 	if err := r.handler.HandleRepoResync(ctx, cand.DID, rp, commit, unserved); err != nil {
+		if isLocalHandlerError(err) {
+			return host, viaFallback, localRetryError{err: err}
+		}
 		return host, viaFallback, err
 	}
 	if err := r.cfg.Writer.DrainDurability(ctx); err != nil {
-		return host, viaFallback, fmt.Errorf("backfill: retry: drain durable repo rows: %w", err)
+		return host, viaFallback, localRetryError{err: fmt.Errorf("backfill: retry: drain durable repo rows: %w", err)}
 	}
 	completionHost := cand.PDS
 	if completionHost == "" || viaFallback {
@@ -405,11 +408,10 @@ func (r *retryRunner) tryRepo(ctx context.Context, cand retryCandidate) (string,
 		// Repair the routing stamp so future passes go direct to the host
 		// that actually serves this repo instead of re-walking the fallback.
 		if bucket, ok := hostBucketFromAuthority(completionHost); ok {
-			// "complete repo" keeps this inside isLocalRetryError: a local
-			// metadata-write failure after durable ingestion must abort the
-			// pass, not be recorded as an upstream failure and re-ingested.
+			// Local metadata-write failure after durable ingestion must abort
+			// the pass, not be recorded as an upstream failure and re-ingested.
 			if err := r.store.updateRepoHostActive(cand.DID, bucket, true); err != nil {
-				return host, viaFallback, fmt.Errorf("backfill: retry: complete repo: restamp PDS: %w", err)
+				return host, viaFallback, localRetryError{err: fmt.Errorf("backfill: retry: complete repo: restamp PDS: %w", err)}
 			}
 		}
 	}
@@ -422,26 +424,26 @@ func (r *retryRunner) tryRepo(ctx context.Context, cand retryCandidate) (string,
 	if len(unserved) > 0 && r.cfg.SyncStateStore != nil {
 		if err := r.cfg.SyncStateStore.AdvanceReconciledChain(ctx, cand.DID, commit.Rev, commit.Data); err != nil {
 			if errors.Is(err, syncstate.ErrChainPromotionBlocked) {
-				// Return without "complete repo" wording so isLocalRetryError
-				// treats this as a deferred retryable failure until
-				// syncReconciled lifts the promotion block.
+				// Return unwrapped so isLocalRetryError treats this as a
+				// deferred retryable failure until syncReconciled lifts the
+				// promotion block.
 				return host, viaFallback, err
 			}
-			return host, viaFallback, fmt.Errorf("backfill: retry: complete repo: advance reconciled chain: %w", err)
+			return host, viaFallback, localRetryError{err: fmt.Errorf("backfill: retry: complete repo: advance reconciled chain: %w", err)}
 		}
 	}
+	if err := r.store.OnComplete(ctx, cand.DID, completionHost, commit); err != nil {
+		return host, viaFallback, localRetryError{err: fmt.Errorf("backfill: retry: complete repo: %w", err)}
+	}
 	// hypercerts: count and log dropped unserved records only once the
-	// repaired replacement is durable and chain-advanced so deferred or failed
-	// attempts never double-count drops (TECH-1011).
+	// repaired replacement is durable, chain-advanced, and marked complete so
+	// deferred or failed attempts never double-count drops (TECH-1011).
 	if len(unserved) > 0 {
 		r.cfg.DropMetrics.AddDropped(ingest.DropSourceBackfill, ingest.DropReasonRecordUnserved, len(unserved))
 		r.cfg.Logger.InfoContext(ctx, "dropped PDS-confirmed unserved records from repo replacement",
 			"did", string(cand.DID),
 			"count", len(unserved),
 		)
-	}
-	if err := r.store.OnComplete(ctx, cand.DID, completionHost, commit); err != nil {
-		return host, viaFallback, fmt.Errorf("backfill: retry: complete repo: %w", err)
 	}
 	return host, viaFallback, nil
 }
@@ -690,19 +692,25 @@ func isRetryFailureRecordableStatus(st Status) bool {
 	return st == StatusFailed || st == StatusPending
 }
 
-func isLocalRetryError(err error) bool {
+// hypercerts: localRetryError marks local writer, durability, chain-advance,
+// and metadata failures in tryRepo so untrusted upstream error text from
+// getRepo or getRecord can never abort RunFailedRepoRetry (TECH-1011).
+type localRetryError struct{ err error }
+
+func (e localRetryError) Error() string { return e.err.Error() }
+func (e localRetryError) Unwrap() error { return e.err }
+
+func isLocalHandlerError(err error) bool {
 	if err == nil {
 		return false
 	}
 	msg := err.Error()
-	return strings.Contains(msg, "ingest:") ||
-		strings.Contains(msg, "append batch") ||
-		strings.Contains(msg, "drain durable repo rows") ||
-		strings.Contains(msg, "complete repo") ||
-		// hypercerts: a chain-state advance after durable ingestion is a
-		// local failure; re-recording it as an upstream failure would
-		// re-ingest a completed repo (TECH-1011).
-		strings.Contains(msg, "advance reconciled chain")
+	return strings.Contains(msg, "ingest:") || strings.Contains(msg, "append batch")
+}
+
+func isLocalRetryError(err error) bool {
+	var local localRetryError
+	return errors.As(err, &local)
 }
 
 func (cfg *RetryConfig) applyRetryDefaults() {

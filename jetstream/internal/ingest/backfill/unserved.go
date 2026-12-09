@@ -80,7 +80,16 @@ func pdsRecordExists(c *xrpc.Client) recordExistsFunc {
 		if errors.As(err, &xErr) && xErr.Name == comatproto.ErrRepoGetRecord_RecordNotFound {
 			return false, nil
 		}
-		if !xrpc.IsRateLimited(err) && (isRepoNotFoundError(err) || isRepoUnavailableError(err)) {
+		if isRepoNotFoundError(err) || isRepoUnavailableError(err) {
+			if xrpc.IsRateLimited(err) && xErr != nil {
+				// Keep 429 rate-limit classification and Retry-After metadata
+				// for host parking, while stripping any repo-state error name
+				// so RecordRetryFailure never treats a rate-limited getRecord
+				// response as terminal repo state.
+				sanitized := *xErr
+				sanitized.Name = "RateLimitExceeded"
+				return false, &sanitized
+			}
 			// A getRecord confirmation error is not authoritative repo state;
 			// strip terminal repo-state XRPC classification so RecordRetryFailure
 			// keeps the DID retryable instead of marking an unrepaired repo

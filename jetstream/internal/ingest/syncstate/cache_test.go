@@ -1,6 +1,7 @@
 package syncstate
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"testing"
@@ -375,9 +376,11 @@ func TestStateStore_AdvanceReconciledChain_UnblocksOnAbortStaged(t *testing.T) {
 	defer func() { _ = b.Close() }()
 	require.NoError(t, s.StageFlush(b))
 
+	advanceCtx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		done <- s.AdvanceReconciledChain(t.Context(), did, "3lzzzzzzzzzzzzz", fixedCID(t))
+		done <- s.AdvanceReconciledChain(advanceCtx, did, "3lzzzzzzzzzzzzz", fixedCID(t))
 	}()
 
 	select {
@@ -388,7 +391,12 @@ func TestStateStore_AdvanceReconciledChain_UnblocksOnAbortStaged(t *testing.T) {
 
 	// Simulate commit failure of b: AbortStaged clears capturedChain and wakes waiters.
 	s.AbortStaged()
-	require.NoError(t, <-done)
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("AdvanceReconciledChain did not wake after AbortStaged")
+	}
 
 	durable, err := New(raw).LoadChain(t.Context(), did)
 	require.NoError(t, err)

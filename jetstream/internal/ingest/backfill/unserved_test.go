@@ -338,6 +338,8 @@ func TestPDSRecordExists_NonTerminalRepoErrors(t *testing.T) {
 		{name: "RepoSuspended", status: http.StatusBadRequest, errName: "RepoSuspended"},
 		{name: "RepoTakendown", status: http.StatusBadRequest, errName: "RepoTakendown"},
 		{name: "RateLimited", status: http.StatusTooManyRequests, errName: "RateLimitExceeded", rateLimit: true},
+		{name: "RateLimitedRepoNotFound", status: http.StatusTooManyRequests, errName: "RepoNotFound", rateLimit: true},
+		{name: "RateLimitedRepoSuspended", status: http.StatusTooManyRequests, errName: "RepoSuspended", rateLimit: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -469,4 +471,54 @@ func TestRecordClientForHost_NormalizesDefaultPortAndCase(t *testing.T) {
 	c2, err := r.recordClientForHost("pds.example.com")
 	require.NoError(t, err)
 	require.Same(t, c1, c2, "normalized authority must share the cached host client")
+}
+
+// TestRetryRunner_UpstreamTextMatchingLocalErrorStaysRetryable pins that an
+// upstream getRecord error whose message happens to contain local-error
+// substrings stays on the per-DID retry schedule instead of aborting the runner.
+func TestRetryRunner_UpstreamTextMatchingLocalErrorStaysRetryable(t *testing.T) {
+	t.Parallel()
+	st, w, _ := newRetryTestWriter(t)
+	bs := NewStore(st, nil)
+	ctx := context.Background()
+	did := atmos.DID("did:plc:unservedlocaltxtaaaaaaa")
+	complete := buildMultiRecordFixture(t, did, "rec0", "rec1")
+	broken := buildBrokenFixture(t, complete, "app.bsky.feed.post", "rec1")
+
+	carSrv := newStubServer(t, map[atmos.DID]repoFixture{did: {did: did, car: broken.car}})
+	recordSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"error":"InternalServerError","message":"ingest: complete repo: advance reconciled chain"}`))
+	}))
+	defer recordSrv.Close()
+
+	host := mustURLHost(t, carSrv.srv.URL)
+	now := time.Date(2026, 6, 23, 12, 0, 0, 0, time.UTC)
+	require.NoError(t, bs.OnDiscover(ctx, atmossync.ListReposEntry{DID: did, Active: true}))
+	require.NoError(t, bs.OnFail(ctx, did, host, errors.New("xrpc: HTTP 503: bootstrap unavailable"), 1))
+	require.NoError(t, bs.RecordRetryFailure(ctx, did, host, errors.New("xrpc 503 unavailable"), now.Add(-time.Hour)))
+
+	r, err := newRetryRunner(RetryConfig{
+		Store:       st,
+		Writer:      w,
+		HTTPClient:  carSrv.srv.Client(),
+		RelayURL:    carSrv.srv.URL,
+		Logger:      slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Interval:    time.Hour,
+		Workers:     1,
+		HostWorkers: 1,
+		MaxDelay:    24 * time.Hour,
+		NewHostXRPCClient: func(string) (*xrpc.Client, error) {
+			return &xrpc.Client{Host: recordSrv.URL, HTTPClient: gtClient(recordSrv.Client())}, nil
+		},
+		now: func() time.Time { return now },
+	})
+	require.NoError(t, err)
+	require.NoError(t, r.runPass(ctx), "upstream diagnostic text must never abort RunFailedRepoRetry")
+
+	rs, err := bs.readRepoStatus(did)
+	require.NoError(t, err)
+	require.Equal(t, StatusFailed, rs.Backfill.Status)
+	require.Contains(t, rs.Backfill.LastError, "advance reconciled chain")
 }

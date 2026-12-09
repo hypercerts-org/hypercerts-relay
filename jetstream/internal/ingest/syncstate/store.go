@@ -629,6 +629,15 @@ func (p *PebbleStateStore) AdvanceReconciledChain(ctx context.Context, did atmos
 		return fmt.Errorf("syncstate: advance reconciled chain %s: %w", did, err)
 	}
 	if hasDurable && rev <= durableRev {
+		p.mu.Lock()
+		_, blocked := p.blockedChain[did]
+		delete(p.advancingChain, did)
+		p.flushCond.Broadcast()
+		released = true
+		p.mu.Unlock()
+		if blocked {
+			return ErrChainPromotionBlocked
+		}
 		return nil
 	}
 
@@ -660,10 +669,14 @@ func (p *PebbleStateStore) AdvanceReconciledChain(ctx context.Context, did atmos
 	if cur, ok := p.repairedFloor[did]; !ok || rev > cur {
 		p.repairedFloor[did] = rev
 	}
+	_, blocked := p.blockedChain[did]
 	delete(p.advancingChain, did)
 	p.flushCond.Broadcast()
 	released = true
 	p.mu.Unlock()
+	if blocked {
+		return ErrChainPromotionBlocked
+	}
 	return nil
 }
 
