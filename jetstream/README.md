@@ -32,8 +32,9 @@ recorded base rather than advancing it through the script; the base pointer stil
 names the revision the copied closure was taken from, and the ported commits are
 noted where they land: `3f562de` and `3b2e5b2` (per-DID verifier resync budget,
 TECH-1011) and `63415ac` (syncstate committed-chain cache, TECH-1011, with cloned
-cache keys after alluvium `4a1b98d` — not an upstream commit). Ported hunks carry
-`// hypercerts:` markers; `scripts/jetstream-upstream.py` reports marked
+cache keys after alluvium `4a1b98d` — not an upstream commit), plus missing-block
+repo repair for the failed-repo retry path after alluvium `c103e90`. Ported hunks
+carry `// hypercerts:` markers; `scripts/jetstream-upstream.py` reports marked
 *files* (not individual hunks), and a clean three-way apply does not by
 itself prove every port was preserved, so manual review of ported changes
 remains required during an update.
@@ -118,6 +119,19 @@ Later failures in that minute are counted and reported in one `verification
 failures repeated` line with the count and the last error. A resyncing account
 reports a failure for every commit it buffers. The
 `jetstream_verifier_failures_total` metric still counts every failure.
+
+Failed-repo retries also repair repositories whose `getRepo` CAR omits up to 32
+record blocks that the serving PDS confirms absent (`RecordNotFound` from
+`com.atproto.repo.getRecord`): those records are omitted from the replacement
+(counted in `jetstream_ingest_dropped_events_total{source="backfill",reason="record_unserved"}`),
+reconciliation removes stale archived rows, and the DID's chain state advances to
+the fetched commit. Repos missing interior MST nodes, more than 32 record blocks,
+or records the PDS still serves remain retryable. Known base limitation:
+`atmos v0.3.6` owns the live verifier resync walk internally without a
+resync-apply hook, so a repo that loses a record block only during live ingestion
+stays bounded to one download per `--resync-interval` rather than auto-repaired;
+direct-PDS backfill jobs (`internal/hypercerts/jobs/pds.go`) likewise retain
+strict completeness checks.
 
 ## Hypercerts policy work
 

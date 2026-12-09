@@ -17,14 +17,21 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
 
-	"github.com/bluesky-social/jetstream/internal/ingest"
 	"github.com/jcalabro/atmos"
 	"github.com/jcalabro/atmos/api/comatproto"
+	atmosbackfill "github.com/jcalabro/atmos/backfill"
 	"github.com/jcalabro/atmos/cbor"
 	"github.com/jcalabro/atmos/mst"
 	atmosrepo "github.com/jcalabro/atmos/repo"
 	"github.com/jcalabro/atmos/xrpc"
+	"github.com/jcalabro/gt"
+	"github.com/jcalabro/jttp"
 )
 
 // maxUnservedRecordConfirmations bounds how many missing record paths one
@@ -90,8 +97,9 @@ func pdsRecordExists(c *xrpc.Client) recordExistsFunc {
 // not safe: too many missing paths, an MST node missing (unrepairable), a
 // record the PDS still serves (its block omission is an upstream fault this
 // must not paper over), or a failed confirmation (transient — the ordinary
-// retry classification applies). Counts one record_unserved drop per
-// confirmed path so the repair stays visible to operators.
+// retry classification applies). Drop metrics and operator logging happen in
+// tryRepo once the repaired replacement is durable and chain-advanced so
+// deferred or failed attempts never double-count drops.
 func (r *retryRunner) resolveUnserved(ctx context.Context, did atmos.DID, missing []string, exists recordExistsFunc) (map[string]struct{}, error) {
 	if len(missing) > maxUnservedRecordConfirmations {
 		r.cfg.Logger.WarnContext(ctx, "getRepo served too many missing record blocks to repair",
@@ -119,12 +127,111 @@ func (r *retryRunner) resolveUnserved(ctx context.Context, did atmos.DID, missin
 		}
 		unserved[key] = struct{}{}
 	}
-	r.cfg.DropMetrics.AddDropped(ingest.DropSourceBackfill, ingest.DropReasonRecordUnserved, len(unserved))
-	r.cfg.Logger.InfoContext(ctx, "dropped PDS-confirmed unserved records from repo replacement",
-		"did", string(did),
-		"count", len(unserved),
-	)
 	return unserved, nil
+}
+
+// NewHostXRPCClientBuilder returns the direct-PDS xrpc client builder for the
+// PDS-confirmed unserved-record check (com.atproto.repo.getRecord, TECH-1011).
+// It mirrors NewHostClientBuilder's loopback dev-relay exception and keeps
+// jttp's strict SSRF protection, no-proxy policy, and a pinned-address guarded
+// dialer (matching atmos's default host client builder) to close DNS-rebinding
+// TOCTOU.
+func NewHostXRPCClientBuilder(relayURL string, httpClient *http.Client) func(string) (*xrpc.Client, error) {
+	relayParsed, _ := url.Parse(relayURL)
+	strict := jttp.New(append(xrpc.BulkDownloadOpts(),
+		jttp.WithStrictSSRFProtection(),
+		jttp.WithNoProxy(),
+		jttp.WithDialContext(guardedDialContext),
+	)...)
+	return func(hostname string) (*xrpc.Client, error) {
+		if relayParsed != nil && relayParsed.Scheme == "http" && strings.EqualFold(hostname, relayParsed.Host) && isLoopbackHost(relayParsed.Hostname()) {
+			return &xrpc.Client{Host: (&url.URL{Scheme: relayParsed.Scheme, Host: hostname}).String(), HTTPClient: gt.Some(httpClient), Retry: gt.Some(xrpc.RetryPolicy{MaxAttempts: gt.Some(1)})}, nil
+		}
+		if err := atmosbackfill.ValidateHostname(hostname); err != nil {
+			return nil, err
+		}
+		return &xrpc.Client{
+			Host:       "https://" + strings.ToLower(hostname),
+			HTTPClient: gt.Some(strict),
+			Retry:      gt.Some(xrpc.RetryPolicy{MaxAttempts: gt.Some(1)}),
+		}, nil
+	}
+}
+
+func blockedDialIP(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	if ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsMulticast() ||
+		ip.IsUnspecified() || ip.IsPrivate() {
+		return true
+	}
+	if ip4 := ip.To4(); ip4 != nil {
+		if ip4[0] == 0 || ip4.Equal(net.IPv4bcast) {
+			return true
+		}
+		if ip4[0] == 100 && ip4[1]&0xc0 == 0x40 { // 100.64.0.0/10
+			return true
+		}
+		if ip4[0] == 198 && ip4[1]&0xfe == 18 { // 198.18.0.0/15
+			return true
+		}
+	}
+	return false
+}
+
+func guardedDialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	host, port, err := net.SplitHostPort(address)
+	if err != nil {
+		return nil, err
+	}
+	var addrs []net.IPAddr
+	if ip := net.ParseIP(host); ip != nil {
+		addrs = []net.IPAddr{{IP: ip}}
+	} else {
+		addrs, err = net.DefaultResolver.LookupIPAddr(ctx, host)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if len(addrs) == 0 {
+		return nil, fmt.Errorf("backfill: resolve %s: no addresses", host)
+	}
+	for _, addr := range addrs {
+		if blockedDialIP(addr.IP) {
+			return nil, fmt.Errorf("backfill: refusing to dial %s: resolves to blocked address %s", host, addr.IP)
+		}
+	}
+	dialer := net.Dialer{KeepAlive: 30 * time.Second}
+	deadline, hasDeadline := ctx.Deadline()
+	var lastErr error
+	for i, addr := range addrs {
+		dialCtx := ctx
+		var dialCancel context.CancelFunc
+		if hasDeadline {
+			remaining := time.Until(deadline)
+			if remaining <= 0 {
+				if lastErr != nil {
+					return nil, lastErr
+				}
+				return nil, ctx.Err()
+			}
+			if perAddr := remaining / time.Duration(len(addrs)-i); perAddr > 0 {
+				dialCtx, dialCancel = context.WithTimeout(ctx, perAddr)
+			}
+		}
+		conn, err := dialer.DialContext(dialCtx, network, net.JoinHostPort(addr.IP.String(), port))
+		if dialCancel != nil {
+			dialCancel()
+		}
+		if err == nil {
+			return conn, nil
+		}
+		lastErr = err
+	}
+	return nil, lastErr
 }
 
 // incompleteCARError shapes a completeness failure the repair cannot handle

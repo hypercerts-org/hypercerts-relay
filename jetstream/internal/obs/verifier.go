@@ -10,7 +10,8 @@ import (
 // A nil *VerifierMetrics is a valid zero-value: every method is a
 // no-op so tests can skip metric registration entirely.
 type VerifierMetrics struct {
-	Failures         *prometheus.CounterVec
+	Failures *prometheus.CounterVec
+	// hypercerts: TECH-1011, upstream 3f562de.
 	ResyncsThrottled prometheus.Counter
 }
 
@@ -46,7 +47,7 @@ func (m *VerifierMetrics) IncFailure(kind string) {
 	}
 }
 
-// IncResyncThrottled increments the throttled-resync counter. nil-safe.
+// hypercerts: IncResyncThrottled increments the throttled-resync counter. nil-safe (TECH-1011, upstream 3f562de).
 func (m *VerifierMetrics) IncResyncThrottled() {
 	if m != nil {
 		m.ResyncsThrottled.Inc()

@@ -77,7 +77,8 @@ type Runtime struct {
 	tail           *subscribe.Tail
 	verifier       *atmossync.Verifier
 	// hypercerts: verifyFailures summarises repeated verification failure log lines.
-	verifyFailures  *verifyFailureLog
+	verifyFailures *verifyFailureLog
+	// hypercerts: verifierMetrics exposes verifier failure and throttled-resync counters (TECH-1011).
 	verifierMetrics *obs.VerifierMetrics
 	// recovery books durable jobs for events shed by the verify queue.
 	recovery        *recoveryCoalescer
@@ -160,6 +161,7 @@ func Build(ctx context.Context, opts Options) (*Runtime, error) {
 	if opts.FailedRepoRetryMaxDelay < 0 {
 		return nil, fmt.Errorf("serve: --failed-repo-retry-max-delay must be >= 0 (FailedRepoRetryMaxDelay must be >= 0), got %s", opts.FailedRepoRetryMaxDelay)
 	}
+	// hypercerts: reject negative ResyncInterval at Build (TECH-1011, upstream 3b2e5b2).
 	if opts.ResyncInterval < 0 {
 		return nil, fmt.Errorf("serve: --resync-interval must be >= 0 (ResyncInterval must be >= 0), got %s", opts.ResyncInterval)
 	}
@@ -596,7 +598,7 @@ func Build(ctx context.Context, opts Options) (*Runtime, error) {
 		BackfillMaxHosts:               opts.effectiveBackfillMaxHosts(),
 		BackfillWorkers:                opts.BackfillWorkers,
 		BackfillNewHostClient:          backfillNewHostClient,
-		BackfillNewHostXRPCClient:      backfillNewHostXRPCClient,
+		BackfillNewHostXRPCClient:      backfillNewHostXRPCClient, // hypercerts: TECH-1011
 		BackfillBatchSize:              opts.effectiveBackfillBatchSize(),
 		BackfillAsyncFlushWorkers:      opts.BackfillAsyncFlushWorkers,
 		ReadLogRetentionBytes:          int64(opts.effectiveSubscribeReadLogRetentionBytes()),
@@ -1098,10 +1100,10 @@ func (r *Runtime) Run(ctx context.Context) (runErr error) {
 	return runErr
 }
 
-// drainVerifierAsyncErrors drains verifier.AsyncErrors until ctx is cancelled
-// or the channel closes. Verification failures are diagnostic, not fatal --
-// they typically reflect adversarial or malformed PDS input, not a jetstream
-// bug.
+// hypercerts: drainVerifierAsyncErrors extracts the verifier async-error loop
+// so ResyncRateLimitedError handling is unit-testable (TECH-1011, upstream 3f562de).
+// Verification failures are diagnostic, not fatal -- they typically reflect
+// adversarial or malformed PDS input, not a jetstream bug.
 func (r *Runtime) drainVerifierAsyncErrors(ctx context.Context, verifierLogger *slog.Logger) error {
 	for {
 		select {

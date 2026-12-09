@@ -78,7 +78,15 @@ type PebbleStateStore struct {
 	// event buffer the DID string was sliced from (TECH-1011, upstream
 	// 63415ac + alluvium 4a1b98d).
 	committedChain recentCache
-	flushCond      *sync.Cond
+	// hypercerts: flushCond coordinates AdvanceReconciledChain with in-flight
+	// StageFlush/CommitStaged/AbortStaged windows and concurrent advances for
+	// the same DID (TECH-1011).
+	flushCond *sync.Cond
+	// hypercerts: advancingChain tracks DIDs currently executing an
+	// out-of-lock durable AdvanceReconciledChain read/commit so StageFlush
+	// skips them instead of racing their batch and no global mutex is held
+	// across Pebble disk I/O (TECH-1011).
+	advancingChain map[atmos.DID]struct{}
 
 	// promotedIdent is the per-DID applied #identity seq ratchet
 	// (#234). Unlike chain/hosting it is jetstream-owned, not verifier
@@ -197,9 +205,10 @@ func newStateStore(s *store.Store, chainCap int) *PebbleStateStore {
 		promotedHosting: make(map[atmos.DID][]byte),
 		promotedIdent:   make(map[atmos.DID]int64),
 		promotedAccount: make(map[atmos.DID]int64),
-		repairedFloor:   make(map[atmos.DID]string),
+		advancingChain:  make(map[atmos.DID]struct{}), // hypercerts: TECH-1011
+		repairedFloor:   make(map[atmos.DID]string),   // hypercerts: TECH-1011
 	}
-	p.flushCond = sync.NewCond(&p.mu)
+	p.flushCond = sync.NewCond(&p.mu) // hypercerts: TECH-1011
 	return p
 }
 
@@ -265,6 +274,7 @@ func (p *PebbleStateStore) SaveChain(_ context.Context, did atmos.DID, state atm
 		return fmt.Errorf("syncstate: save chain %s: %w", did, err)
 	}
 	p.mu.Lock()
+	// hypercerts: ignore stale SaveChain below a repaired floor (TECH-1011).
 	if floor, ok := p.repairedFloor[did]; ok && state.Rev < floor {
 		p.mu.Unlock()
 		return nil
@@ -456,6 +466,7 @@ func (p *PebbleStateStore) PromoteChain(did atmos.DID, maxRev string) {
 	if !ok || pending.rev > maxRev {
 		return
 	}
+	// hypercerts: drop stale pending entries below a repaired floor (TECH-1011).
 	if floor, ok := p.repairedFloor[did]; ok && pending.rev < floor {
 		delete(p.pendingChain, did)
 		return
@@ -528,7 +539,16 @@ func (p *PebbleStateStore) UnblockChainPromotion(did atmos.DID) {
 	p.mu.Unlock()
 }
 
-// hypercerts: AdvanceReconciledChain moves a DID's chain state to a
+// hypercerts: IsChainPromotionBlocked reports whether did is currently
+// promotion-blocked pending syncReconciled (TECH-1011).
+func (p *PebbleStateStore) IsChainPromotionBlocked(did atmos.DID) bool {
+	p.mu.Lock()
+	_, blocked := p.blockedChain[did]
+	p.mu.Unlock()
+	return blocked
+}
+
+// hypercerts: AdvanceReconciledChain moves a DID's durable chain state to a
 // repaired full-repo replacement the verifier can never reach itself: the
 // PDS's getRepo CAR omits record blocks its own MST references, so the
 // verifier's resync walk fails forever, while the fork-owned retry runner
@@ -537,14 +557,18 @@ func (p *PebbleStateStore) UnblockChainPromotion(did atmos.DID) {
 // commit verify against the repaired state instead of chain-breaking into
 // a resync loop forever (TECH-1011, alluvium c103e90's recovery half).
 //
-// Ratchet-only: a rev at or below the newest pending, promoted, or
-// committed state is ignored, so a stale repair can never regress chain
-// state. A stale pending entry the verifier staged for an older event
-// is replaced; its promotion attempt then finds nothing to promote. A
-// promotion-blocked DID is left alone: its block is the consumer's
-// reconciliation decision, lifted by syncReconciled, not by this path.
-// Callers must invoke it only after the repaired rows are durable — the
-// retry runner does, after DrainDurability and before OnComplete.
+// Ratchet-only against durable state: a rev at or below the durable committed
+// state (or an existing repairedFloor) is ignored, so a stale repair can never
+// regress durable chain state. Unpromoted pending or promoted entries newer
+// than rev do NOT suppress the durable commit (otherwise a crash or dropped
+// pending event would leave durable state stale) and are preserved in memory;
+// older pending/promoted entries (<= rev) are removed. A promotion-blocked DID
+// returns ErrChainPromotionBlocked without advancing: its block is the
+// consumer's reconciliation decision, lifted by syncReconciled, not by this
+// path. Pebble I/O runs outside p.mu while advancingChain[did] prevents
+// StageFlush from racing the same DID. Callers must invoke it only after the
+// repaired rows are durable — the retry runner does, after DrainDurability and
+// before OnComplete.
 func (p *PebbleStateStore) AdvanceReconciledChain(ctx context.Context, did atmos.DID, rev string, data cbor.CID) error {
 	buf, err := encodeChainState(atmossync.ChainState{Rev: rev, Data: data})
 	if err != nil {
@@ -552,7 +576,6 @@ func (p *PebbleStateStore) AdvanceReconciledChain(ctx context.Context, did atmos
 	}
 
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	stop := context.AfterFunc(ctx, func() {
 		p.mu.Lock()
 		p.flushCond.Broadcast()
@@ -561,32 +584,60 @@ func (p *PebbleStateStore) AdvanceReconciledChain(ctx context.Context, did atmos
 	defer stop()
 
 	for {
-		if _, inFlight := p.capturedChain[did]; !inFlight {
+		_, inFlightFlush := p.capturedChain[did]
+		_, inFlightAdvance := p.advancingChain[did]
+		if !inFlightFlush && !inFlightAdvance {
 			break
 		}
 		if ctx.Err() != nil {
+			p.mu.Unlock()
 			return ctx.Err()
 		}
 		p.flushCond.Wait()
 	}
 
 	if _, blocked := p.blockedChain[did]; blocked {
+		p.mu.Unlock()
 		return ErrChainPromotionBlocked
 	}
-	newest, hasNewest, err := p.newestChainRevLocked(did)
+	if p.advancingChain == nil {
+		p.advancingChain = make(map[atmos.DID]struct{})
+	}
+	p.advancingChain[did] = struct{}{}
+	committedBuf, hasCommitted := p.committedChain.get(did)
+	if hasCommitted {
+		committedBuf = append([]byte(nil), committedBuf...)
+	}
+	floor, hasFloor := p.repairedFloor[did]
+	p.mu.Unlock()
+
+	releaseAdvance := func() {
+		p.mu.Lock()
+		delete(p.advancingChain, did)
+		p.flushCond.Broadcast()
+		p.mu.Unlock()
+	}
+	released := false
+	defer func() {
+		if !released {
+			releaseAdvance()
+		}
+	}()
+
+	durableRev, hasDurable, err := p.durableChainRev(did, committedBuf, hasCommitted, floor, hasFloor)
 	if err != nil {
 		return fmt.Errorf("syncstate: advance reconciled chain %s: %w", did, err)
 	}
-	if hasNewest && rev <= newest {
+	if hasDurable && rev <= durableRev {
 		return nil
 	}
 
 	// hypercerts: The durable write is scoped to this DID's own key in its
-	// own batch, synchronized with StageFlush/CommitStaged via mu and
-	// flushCond so an in-flight consumer batch can never roll it back
-	// after commit. Flush must not run from the retry goroutine: it would
-	// commit other DIDs' entries whose event rows the consumer has not
-	// fsynced yet.
+	// own batch and runs outside p.mu so live LoadChain/SaveChain/PromoteChain
+	// never stall on Pebble fsync. advancingChain[did] keeps StageFlush from
+	// staging an older promoted value for this DID concurrently. Flush must
+	// not run from the retry goroutine: it would commit other DIDs' entries
+	// whose event rows the consumer has not fsynced yet (TECH-1011).
 	b := p.s.NewBatch()
 	defer func() { _ = b.Close() }()
 	if err := b.Set(chainKey(did), buf, nil); err != nil {
@@ -596,14 +647,30 @@ func (p *PebbleStateStore) AdvanceReconciledChain(ctx context.Context, did atmos
 		return fmt.Errorf("syncstate: advance reconciled chain %s: %w", did, err)
 	}
 
-	delete(p.pendingChain, did)
-	delete(p.promotedChain, did)
+	p.mu.Lock()
+	if pend, ok := p.pendingChain[did]; ok && pend.rev <= rev {
+		delete(p.pendingChain, did)
+	}
+	if promoted, ok := p.promotedChain[did]; ok {
+		if st, decErr := decodeChainState(promoted); decErr != nil || st.Rev <= rev {
+			delete(p.promotedChain, did)
+		}
+	}
 	p.committedChain.put(did, buf)
-	p.repairedFloor[did] = rev
+	if cur, ok := p.repairedFloor[did]; !ok || rev > cur {
+		p.repairedFloor[did] = rev
+	}
+	delete(p.advancingChain, did)
+	p.flushCond.Broadcast()
+	released = true
+	p.mu.Unlock()
 	return nil
 }
 
-func (p *PebbleStateStore) newestChainRevLocked(did atmos.DID) (string, bool, error) {
+// hypercerts: durableChainRev reads the highest durable chain revision for did
+// from committedChain (or Pebble when uncached) and repairedFloor, without
+// holding p.mu across disk I/O (TECH-1011).
+func (p *PebbleStateStore) durableChainRev(did atmos.DID, committedBuf []byte, hasCommitted bool, floor string, hasFloor bool) (string, bool, error) {
 	var newest string
 	var has bool
 	consider := func(rev string) {
@@ -612,18 +679,11 @@ func (p *PebbleStateStore) newestChainRevLocked(did atmos.DID) (string, bool, er
 			has = true
 		}
 	}
-	if pend, ok := p.pendingChain[did]; ok {
-		consider(pend.rev)
+	if hasFloor {
+		consider(floor)
 	}
-	if promoted, ok := p.promotedChain[did]; ok {
-		st, err := decodeChainState(promoted)
-		if err != nil {
-			return "", false, err
-		}
-		consider(st.Rev)
-	}
-	if committed, ok := p.committedChain.get(did); ok {
-		st, err := decodeChainState(committed)
+	if hasCommitted {
+		st, err := decodeChainState(committedBuf)
 		if err != nil {
 			return "", false, err
 		}
@@ -675,25 +735,35 @@ func (p *PebbleStateStore) StageFlush(b *pebble.Batch) error {
 	p.capturedIdent = make(map[atmos.DID]int64, len(p.promotedIdent))
 	p.capturedAccount = make(map[atmos.DID]int64, len(p.promotedAccount))
 	for did, val := range p.promotedChain {
+		// hypercerts: defer DIDs with an in-flight AdvanceReconciledChain to the
+		// next flush batch so an older promoted value cannot race and overwrite
+		// the repair commit (TECH-1011).
+		if _, advancing := p.advancingChain[did]; advancing {
+			continue
+		}
 		if err := b.Set(chainKey(did), val, nil); err != nil {
+			p.clearCapturedLocked() // hypercerts: TECH-1011
 			return fmt.Errorf("syncstate: stage chain %s: %w", did, err)
 		}
 		p.capturedChain[did] = val
 	}
 	for did, val := range p.promotedHosting {
 		if err := b.Set(hostKey(did), val, nil); err != nil {
+			p.clearCapturedLocked() // hypercerts: TECH-1011
 			return fmt.Errorf("syncstate: stage hosting %s: %w", did, err)
 		}
 		p.capturedHosting[did] = val
 	}
 	for did, seq := range p.promotedIdent {
 		if err := b.Set(identKey(did), encodeIdentitySeq(seq), nil); err != nil {
+			p.clearCapturedLocked() // hypercerts: TECH-1011
 			return fmt.Errorf("syncstate: stage identity seq %s: %w", did, err)
 		}
 		p.capturedIdent[did] = seq
 	}
 	for did, seq := range p.promotedAccount {
 		if err := b.Set(acctKey(did), encodeIdentitySeq(seq), nil); err != nil {
+			p.clearCapturedLocked() // hypercerts: TECH-1011
 			return fmt.Errorf("syncstate: stage account seq %s: %w", did, err)
 		}
 		p.capturedAccount[did] = seq
@@ -734,11 +804,26 @@ func (p *PebbleStateStore) CommitStaged() {
 			delete(p.promotedAccount, did)
 		}
 	}
+	p.clearCapturedLocked()
+}
+
+// hypercerts: clearCapturedLocked drops captured flush maps and wakes any
+// AdvanceReconciledChain waiters. Caller must hold p.mu (TECH-1011).
+func (p *PebbleStateStore) clearCapturedLocked() {
 	p.capturedChain = nil
 	p.capturedHosting = nil
 	p.capturedIdent = nil
 	p.capturedAccount = nil
 	p.flushCond.Broadcast()
+}
+
+// hypercerts: AbortStaged clears the captured-flush snapshot after a staged
+// batch fails to commit, leaving promoted entries intact for the next flush
+// and waking any AdvanceReconciledChain waiters (TECH-1011).
+func (p *PebbleStateStore) AbortStaged() {
+	p.mu.Lock()
+	p.clearCapturedLocked()
+	p.mu.Unlock()
 }
 
 // Flush commits promoted state by itself, outside the consumer's
@@ -754,6 +839,7 @@ func (p *PebbleStateStore) Flush() error {
 		return err
 	}
 	if err := p.s.Commit(b, store.SyncWrites); err != nil {
+		p.AbortStaged() // hypercerts: TECH-1011
 		return fmt.Errorf("syncstate: flush: %w", err)
 	}
 	p.CommitStaged()
@@ -782,7 +868,7 @@ func (p *PebbleStateStore) Delete(_ context.Context, did atmos.DID) error {
 	delete(p.capturedIdent, did)
 	delete(p.capturedAccount, did)
 	p.committedChain.delete(did) // hypercerts: TECH-1011, upstream 63415ac
-	delete(p.repairedFloor, did)
+	delete(p.repairedFloor, did) // hypercerts: TECH-1011
 	p.mu.Unlock()
 
 	b := p.s.NewBatch()

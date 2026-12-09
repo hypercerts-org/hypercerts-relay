@@ -151,6 +151,7 @@ func (h *SegmentHandler) collectSelectedRows(ctx context.Context, did atmos.DID,
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		// hypercerts: omit PDS-confirmed unserved records (TECH-1011).
 		if _, dropped := unserved[key]; dropped {
 			return nil
 		}
@@ -268,6 +269,7 @@ func (h *SegmentHandler) validateRepoMaterializations(ctx context.Context, proje
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		// hypercerts: omit PDS-confirmed unserved records (TECH-1011).
 		if _, dropped := projection.unserved[key]; dropped {
 			return nil
 		}
@@ -312,7 +314,7 @@ type repoProjection struct {
 	kind        segment.Kind
 	witnessedAt int64
 	metadata    *ingest.AttributionMetadata
-	// unserved holds MST paths the serving PDS confirmed absent
+	// hypercerts: unserved holds MST paths the serving PDS confirmed absent
 	// (TECH-1011); the projection omits them.
 	unserved map[string]struct{}
 }
@@ -321,6 +323,7 @@ func (h *SegmentHandler) repoMaterialization(ctx context.Context, projection rep
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	// hypercerts: omit PDS-confirmed unserved records (TECH-1011).
 	if _, dropped := projection.unserved[key]; dropped {
 		return nil, nil
 	}

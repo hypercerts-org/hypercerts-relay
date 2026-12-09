@@ -118,9 +118,7 @@ func TestMissingRecordPaths(t *testing.T) {
 func TestResolveUnserved_ConfirmedAbsent(t *testing.T) {
 	t.Parallel()
 
-	reg := prometheus.NewRegistry()
-	dropMetrics := ingest.NewDropMetrics(reg)
-	r := &retryRunner{cfg: RetryConfig{Logger: slog.New(slog.NewTextHandler(io.Discard, nil)), DropMetrics: dropMetrics}}
+	r := &retryRunner{cfg: RetryConfig{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}}
 
 	missing := []string{"app.bsky.feed.post/rec1", "app.bsky.feed.post/rec2"}
 	unserved, err := r.resolveUnserved(context.Background(), "did:plc:unservedconfaaaaaaaaaa", missing,
@@ -128,7 +126,7 @@ func TestResolveUnserved_ConfirmedAbsent(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, unserved, 2)
 	require.Contains(t, unserved, "app.bsky.feed.post/rec1")
-	require.Equal(t, 2.0, testutil.ToFloat64(dropMetrics.Counter(ingest.DropSourceBackfill, ingest.DropReasonRecordUnserved)))
+	require.Contains(t, unserved, "app.bsky.feed.post/rec2")
 }
 
 // A record the PDS still serves must not be dropped: the CAR's omission is
@@ -201,12 +199,15 @@ func TestRetryRunner_UnservedRecordRepairCompletes(t *testing.T) {
 	require.NoError(t, bs.OnFail(ctx, did, host, errors.New("xrpc: HTTP 503: bootstrap unavailable"), 1))
 	require.NoError(t, bs.RecordRetryFailure(ctx, did, host, errors.New("xrpc 503 unavailable"), now.Add(-time.Hour)))
 
+	reg := prometheus.NewRegistry()
+	dropMetrics := ingest.NewDropMetrics(reg)
 	r, err := newRetryRunner(RetryConfig{
 		Store:          st,
 		Writer:         w,
 		HTTPClient:     srv.srv.Client(),
 		RelayURL:       srv.srv.URL,
 		Logger:         slog.New(slog.NewTextHandler(io.Discard, nil)),
+		DropMetrics:    dropMetrics,
 		SyncStateStore: stateStore,
 		Interval:       time.Hour,
 		Workers:        1,
@@ -219,6 +220,7 @@ func TestRetryRunner_UnservedRecordRepairCompletes(t *testing.T) {
 
 	require.Equal(t, int64(1), srv.getRepoHit.Load(), "the repaired replacement completes on the first pass")
 	require.Equal(t, int64(1), srv.getRecordHit.Load())
+	require.Equal(t, 1.0, testutil.ToFloat64(dropMetrics.Counter(ingest.DropSourceBackfill, ingest.DropReasonRecordUnserved)))
 
 	events := collectActiveEvents(t, filepath.Join(segmentsDir, ingest.SegmentFilename(0)))
 	require.Len(t, events, 2, "sync marker plus the one served record")
@@ -387,7 +389,7 @@ func TestGuardedDialContext_BlocksPrivateAndLoopback(t *testing.T) {
 
 func TestRetryRunner_UnservedRecordDeferredWhenPromotionBlocked(t *testing.T) {
 	t.Parallel()
-	st, w, _ := newRetryTestWriter(t)
+	st, w, segmentsDir := newRetryTestWriter(t)
 	bs := NewStore(st, nil)
 	syncState := syncstate.New(st)
 	ctx := context.Background()
@@ -407,12 +409,15 @@ func TestRetryRunner_UnservedRecordDeferredWhenPromotionBlocked(t *testing.T) {
 	require.NoError(t, bs.RecordRetryFailure(ctx, did, host, errors.New("xrpc 503 unavailable"), now.Add(-time.Hour)))
 	syncState.BlockChainPromotion(did)
 
+	reg := prometheus.NewRegistry()
+	dropMetrics := ingest.NewDropMetrics(reg)
 	r, err := newRetryRunner(RetryConfig{
 		Store:          st,
 		Writer:         w,
 		HTTPClient:     srv.srv.Client(),
 		RelayURL:       srv.srv.URL,
 		Logger:         slog.New(slog.NewTextHandler(io.Discard, nil)),
+		DropMetrics:    dropMetrics,
 		Interval:       time.Hour,
 		Workers:        1,
 		HostWorkers:    1,
@@ -424,12 +429,16 @@ func TestRetryRunner_UnservedRecordDeferredWhenPromotionBlocked(t *testing.T) {
 		now: func() time.Time { return now },
 	})
 	require.NoError(t, err)
+	seqBefore := w.NextSeq()
 	require.NoError(t, r.runPass(ctx))
 
 	rs, err := bs.readRepoStatus(did)
 	require.NoError(t, err)
 	require.Equal(t, StatusFailed, rs.Backfill.Status, "promotion-blocked DID must stay retryable")
 	require.Contains(t, rs.Backfill.LastError, syncstate.ErrChainPromotionBlocked.Error())
+	require.Equal(t, seqBefore, w.NextSeq(), "blocked retry must not append duplicate replacement rows")
+	require.Equal(t, 0.0, testutil.ToFloat64(dropMetrics.Counter(ingest.DropSourceBackfill, ingest.DropReasonRecordUnserved)),
+		"blocked retry must not double-count dropped unserved records")
 
 	syncState.UnblockChainPromotion(did)
 	now = rs.Backfill.NextAttemptAt.Add(time.Second)
@@ -438,4 +447,26 @@ func TestRetryRunner_UnservedRecordDeferredWhenPromotionBlocked(t *testing.T) {
 	rs, err = bs.readRepoStatus(did)
 	require.NoError(t, err)
 	require.Equal(t, StatusComplete, rs.Backfill.Status)
+	require.Equal(t, 1.0, testutil.ToFloat64(dropMetrics.Counter(ingest.DropSourceBackfill, ingest.DropReasonRecordUnserved)),
+		"drop counter increments exactly once when repair completes")
+	events := collectActiveEvents(t, filepath.Join(segmentsDir, ingest.SegmentFilename(0)))
+	require.Len(t, events, 2, "unblocked repair appends sync marker plus served record once")
+}
+
+func TestRecordClientForHost_NormalizesDefaultPortAndCase(t *testing.T) {
+	t.Parallel()
+	r := &retryRunner{
+		cfg: RetryConfig{
+			NewHostXRPCClient: NewHostXRPCClientBuilder("https://relay.example.com", nil),
+		},
+		xrpcHostClients: make(map[string]*xrpc.Client),
+	}
+
+	c1, err := r.recordClientForHost("PDS.Example.COM:443")
+	require.NoError(t, err)
+	require.Equal(t, "https://pds.example.com", c1.Host)
+
+	c2, err := r.recordClientForHost("pds.example.com")
+	require.NoError(t, err)
+	require.Same(t, c1, c2, "normalized authority must share the cached host client")
 }

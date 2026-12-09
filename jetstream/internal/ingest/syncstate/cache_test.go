@@ -318,3 +318,128 @@ func TestStateStore_RepairedFloorRejectsStaleSaveAndPromote(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "3lzzzzzzzzzzzzz", durable.Rev)
 }
+
+// TestStateStore_AdvanceReconciledChain_DoesNotSkipOnNewerPending pins that an
+// unpromoted pending entry newer than the repair revision never suppresses the
+// durable Pebble commit (so a crash or dropped pending event cannot leave
+// durable chain state stale), while preserving the newer pending entry in
+// memory so it can still promote and advance Pebble later.
+func TestStateStore_AdvanceReconciledChain_DoesNotSkipOnNewerPending(t *testing.T) {
+	t.Parallel()
+	raw := newTestStore(t)
+	s := New(raw)
+	did := parseDID(t, "did:plc:iiiiiiiiiiiiiiiiiiiiiiii")
+
+	// Stage a newer unpromoted live event (not yet appended or durable).
+	require.NoError(t, s.SaveChain(t.Context(), did, atmossync.ChainState{Rev: "3lzzzzzzzzzzzzz", Data: fixedCID(t)}))
+
+	// Repair finishes durably at an intermediate rev.
+	repairCID := fixedCID(t)
+	require.NoError(t, s.AdvanceReconciledChain(t.Context(), did, "3lmmmmmmmmmmmmm", repairCID))
+
+	// Durable state in Pebble MUST advance to the repair rev even though a
+	// newer unpromoted pending entry exists.
+	fresh := New(raw)
+	durable, err := fresh.LoadChain(t.Context(), did)
+	require.NoError(t, err)
+	require.NotNil(t, durable)
+	require.Equal(t, "3lmmmmmmmmmmmmm", durable.Rev)
+	require.True(t, repairCID.Equal(durable.Data))
+
+	// In-memory LoadChain still sees the newer pending entry, and promoting +
+	// flushing it advances Pebble cleanly from the repair rev to the newer rev.
+	inMem, err := s.LoadChain(t.Context(), did)
+	require.NoError(t, err)
+	require.Equal(t, "3lzzzzzzzzzzzzz", inMem.Rev)
+
+	s.PromoteChain(did, "3lzzzzzzzzzzzzz")
+	require.NoError(t, s.Flush())
+	durableAfterFlush, err := New(raw).LoadChain(t.Context(), did)
+	require.NoError(t, err)
+	require.Equal(t, "3lzzzzzzzzzzzzz", durableAfterFlush.Rev)
+}
+
+// TestStateStore_AdvanceReconciledChain_UnblocksOnAbortStaged pins that
+// aborting a failed StageFlush batch wakes a waiting AdvanceReconciledChain
+// without wedging until context cancellation.
+func TestStateStore_AdvanceReconciledChain_UnblocksOnAbortStaged(t *testing.T) {
+	t.Parallel()
+	raw := newTestStore(t)
+	s := New(raw)
+	did := parseDID(t, "did:plc:jjjjjjjjjjjjjjjjjjjjjjjj")
+
+	require.NoError(t, s.SaveChain(t.Context(), did, atmossync.ChainState{Rev: "3laaaaaaaaaaaaa", Data: fixedCID(t)}))
+	s.PromoteChain(did, "3laaaaaaaaaaaaa")
+
+	b := raw.NewBatch()
+	defer func() { _ = b.Close() }()
+	require.NoError(t, s.StageFlush(b))
+
+	done := make(chan error, 1)
+	go func() {
+		done <- s.AdvanceReconciledChain(t.Context(), did, "3lzzzzzzzzzzzzz", fixedCID(t))
+	}()
+
+	select {
+	case err := <-done:
+		t.Fatalf("AdvanceReconciledChain returned before AbortStaged: %v", err)
+	case <-time.After(20 * time.Millisecond):
+	}
+
+	// Simulate commit failure of b: AbortStaged clears capturedChain and wakes waiters.
+	s.AbortStaged()
+	require.NoError(t, <-done)
+
+	durable, err := New(raw).LoadChain(t.Context(), did)
+	require.NoError(t, err)
+	require.Equal(t, "3lzzzzzzzzzzzzz", durable.Rev)
+
+	// A subsequent Flush must NOT roll back Pebble with the older promoted entry
+	// because AdvanceReconciledChain removed stale promotedChain[did].
+	require.NoError(t, s.Flush())
+	durableAfterFlush, err := New(raw).LoadChain(t.Context(), did)
+	require.NoError(t, err)
+	require.Equal(t, "3lzzzzzzzzzzzzz", durableAfterFlush.Rev)
+}
+
+// TestStateStore_StageFlush_SkipsAdvancingDID pins that StageFlush skips a DID
+// with an in-flight AdvanceReconciledChain while still staging other DIDs.
+func TestStateStore_StageFlush_SkipsAdvancingDID(t *testing.T) {
+	t.Parallel()
+	raw := newTestStore(t)
+	s := New(raw)
+	repairDID := parseDID(t, "did:plc:kkkkkkkkkkkkkkkkkkkkkkkk")
+	otherDID := parseDID(t, "did:plc:llllllllllllllllllllllll")
+
+	require.NoError(t, s.SaveChain(t.Context(), repairDID, atmossync.ChainState{Rev: "3laaaaaaaaaaaaa", Data: fixedCID(t)}))
+	s.PromoteChain(repairDID, "3laaaaaaaaaaaaa")
+	require.NoError(t, s.SaveChain(t.Context(), otherDID, atmossync.ChainState{Rev: "3lbbbbbbbbbbbbb", Data: fixedCID(t)}))
+	s.PromoteChain(otherDID, "3lbbbbbbbbbbbbb")
+
+	// Mark repairDID as mid-AdvanceReconciledChain (simulating the out-of-lock Pebble I/O window).
+	s.mu.Lock()
+	s.advancingChain[repairDID] = struct{}{}
+	s.mu.Unlock()
+
+	require.NoError(t, s.Flush())
+
+	// otherDID flushed normally; repairDID was skipped so it cannot race an in-flight repair.
+	durableOther, err := New(raw).LoadChain(t.Context(), otherDID)
+	require.NoError(t, err)
+	require.NotNil(t, durableOther)
+	require.Equal(t, "3lbbbbbbbbbbbbb", durableOther.Rev)
+
+	durableRepair, err := New(raw).LoadChain(t.Context(), repairDID)
+	require.NoError(t, err)
+	require.Nil(t, durableRepair)
+
+	// Once advancing finishes, a subsequent Flush persists repairDID if still promoted.
+	s.mu.Lock()
+	delete(s.advancingChain, repairDID)
+	s.mu.Unlock()
+	require.NoError(t, s.Flush())
+	durableRepair, err = New(raw).LoadChain(t.Context(), repairDID)
+	require.NoError(t, err)
+	require.NotNil(t, durableRepair)
+	require.Equal(t, "3laaaaaaaaaaaaa", durableRepair.Rev)
+}

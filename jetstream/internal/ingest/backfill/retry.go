@@ -84,11 +84,10 @@ type RetryConfig struct {
 	// same missing blocks (TECH-1011).
 	SyncStateStore *syncstate.PebbleStateStore
 
-	// hypercerts: NewHostXRPCClient, when non-nil, builds the direct-PDS
-	// client for the unserved-record check (com.atproto.repo.getRecord).
-	// It is called at most maxUnservedRecordConfirmations times per
-	// repaired repo. Nil disables the repair: incomplete CARs keep the
-	// ordinary transient-failure classification (TECH-1011).
+	// hypercerts: NewHostXRPCClient builds the cached direct-PDS xrpc client
+	// used to confirm missing record blocks via com.atproto.repo.getRecord
+	// (up to maxUnservedRecordConfirmations calls per repaired repo). Nil
+	// defaults to NewHostXRPCClientBuilder(RelayURL, HTTPClient) (TECH-1011).
 	NewHostXRPCClient func(string) (*xrpc.Client, error)
 
 	now            func() time.Time
@@ -117,8 +116,8 @@ type retryRunner struct {
 	hostParked  map[string]time.Time
 	clientMu    sync.Mutex
 	hostClients map[string]*atmossync.Client
-	// xrpcHostClients caches the unserved-record check clients per host,
-	// mirroring hostClients (TECH-1011).
+	// hypercerts: xrpcHostClients caches the unserved-record check clients per
+	// host, mirroring hostClients (TECH-1011).
 	xrpcHostClients map[string]*xrpc.Client
 }
 
@@ -384,6 +383,12 @@ func (r *retryRunner) tryRepo(ctx context.Context, cand retryCandidate) (string,
 	if err != nil {
 		return host, viaFallback, err
 	}
+	// hypercerts: defer before appending duplicate replacement rows or
+	// counting drops when the DID is already promotion-blocked pending
+	// syncReconciled (TECH-1011).
+	if len(unserved) > 0 && r.cfg.SyncStateStore != nil && r.cfg.SyncStateStore.IsChainPromotionBlocked(cand.DID) {
+		return host, viaFallback, syncstate.ErrChainPromotionBlocked
+	}
 	if err := r.handler.HandleRepoResync(ctx, cand.DID, rp, commit, unserved); err != nil {
 		return host, viaFallback, err
 	}
@@ -424,6 +429,16 @@ func (r *retryRunner) tryRepo(ctx context.Context, cand retryCandidate) (string,
 			}
 			return host, viaFallback, fmt.Errorf("backfill: retry: complete repo: advance reconciled chain: %w", err)
 		}
+	}
+	// hypercerts: count and log dropped unserved records only once the
+	// repaired replacement is durable and chain-advanced so deferred or failed
+	// attempts never double-count drops (TECH-1011).
+	if len(unserved) > 0 {
+		r.cfg.DropMetrics.AddDropped(ingest.DropSourceBackfill, ingest.DropReasonRecordUnserved, len(unserved))
+		r.cfg.Logger.InfoContext(ctx, "dropped PDS-confirmed unserved records from repo replacement",
+			"did", string(cand.DID),
+			"count", len(unserved),
+		)
 	}
 	if err := r.store.OnComplete(ctx, cand.DID, completionHost, commit); err != nil {
 		return host, viaFallback, fmt.Errorf("backfill: retry: complete repo: %w", err)
@@ -543,26 +558,32 @@ func (r *retryRunner) clientForHost(host string) (*atmossync.Client, error) {
 	return client, nil
 }
 
-// recordClientForHost builds or returns the cached direct-PDS xrpc client
-// for the unserved-record check. Unknown buckets have no host to ask; the
-// repair fails and the ordinary retry classification applies.
+// hypercerts: recordClientForHost builds or returns the cached direct-PDS xrpc
+// client for the unserved-record check (TECH-1011). Authorities are normalized
+// via hostBucketFromAuthority so default :443 ports and mixed casing do not
+// reject valid PDS hosts or split the cache. Unknown buckets have no host to
+// ask; the repair fails and the ordinary retry classification applies.
 func (r *retryRunner) recordClientForHost(host string) (*xrpc.Client, error) {
 	if host == "" || host == failedRepoRetryUnknownHost {
 		return nil, fmt.Errorf("backfill: retry: no known PDS host for unserved-record check")
 	}
+	normalized, ok := hostBucketFromAuthority(host)
+	if !ok {
+		return nil, fmt.Errorf("backfill: retry: no known PDS host for unserved-record check")
+	}
 	r.clientMu.Lock()
 	defer r.clientMu.Unlock()
-	if client := r.xrpcHostClients[host]; client != nil {
+	if client := r.xrpcHostClients[normalized]; client != nil {
 		return client, nil
 	}
-	client, err := r.cfg.NewHostXRPCClient(host)
+	client, err := r.cfg.NewHostXRPCClient(normalized)
 	if err != nil {
-		return nil, fmt.Errorf("backfill: retry: build PDS record client %s: %w", host, err)
+		return nil, fmt.Errorf("backfill: retry: build PDS record client %s: %w", normalized, err)
 	}
 	if client == nil {
-		return nil, fmt.Errorf("backfill: retry: build PDS record client %s: returned nil client", host)
+		return nil, fmt.Errorf("backfill: retry: build PDS record client %s: returned nil client", normalized)
 	}
-	r.xrpcHostClients[host] = client
+	r.xrpcHostClients[normalized] = client
 	return client, nil
 }
 
@@ -706,6 +727,7 @@ func (cfg *RetryConfig) applyRetryDefaults() {
 	if cfg.NewHostClient == nil {
 		cfg.NewHostClient = NewHostClientBuilder(cfg.RelayURL, cfg.HTTPClient)
 	}
+	// hypercerts: default unserved-record XRPC client builder (TECH-1011).
 	if cfg.NewHostXRPCClient == nil {
 		cfg.NewHostXRPCClient = NewHostXRPCClientBuilder(cfg.RelayURL, cfg.HTTPClient)
 	}
