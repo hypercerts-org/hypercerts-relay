@@ -297,3 +297,68 @@ func TestPlanReplacementDuplicateRecordIsSentinel(t *testing.T) {
 	_, err := s.planReplacement(snap)
 	require.ErrorIs(t, err, ErrSyncRecordMismatch)
 }
+
+// The other snapshot tests reconcile against the active segment only. A sealed
+// segment is read through its DID blooms, so the target's rows in non-adjacent
+// blocks must all still be found.
+func TestReconcileSnapshotFindsRowsInBloomSelectedSealedBlocks(t *testing.T) {
+	const (
+		did        = "did:plc:sealedtarget"
+		collection = "app.bsky.feed.post"
+		revOld     = "3l3qo2vutsw2b"
+		revSnap    = "3l3qo2vutsw2c"
+	)
+	w := newTestWriter(t, Config{MaxEventsPerBlock: 1})
+	for _, ev := range []segment.Event{
+		{Kind: segment.KindCreate, DID: did, Collection: collection, Rkey: "removed", Rev: revOld},
+		{Kind: segment.KindCreate, DID: "did:plc:noise", Collection: collection, Rkey: "noise", Rev: revOld},
+		{Kind: segment.KindCreate, DID: did, Collection: collection, Rkey: "removed2", Rev: revOld},
+	} {
+		require.NoError(t, w.Append(t.Context(), &ev))
+	}
+	require.NoError(t, w.ForceRotate(t.Context()))
+
+	r, err := segment.Open(segment.ReaderConfig{Path: filepath.Join(w.cfg.SegmentsDir, SegmentFilename(0))})
+	require.NoError(t, err, "fixture must be a sealed segment")
+	selected, err := r.BlocksContainingDID(did)
+	require.NoError(t, r.Close())
+	require.NoError(t, err)
+	// Premise guard: pruning skips block 1, and the selection is not a prefix of
+	// the block list, so reading the wrong blocks cannot pass by accident.
+	require.Equal(t, []int{0, 2}, selected)
+
+	require.NoError(t, w.ReconcileSnapshot(t.Context(), Snapshot{DID: did, Rev: revSnap, Collections: []string{collection}, Records: []segment.Event{
+		{Kind: segment.KindCreateResync, DID: did, Collection: collection, Rkey: "present", Rev: revSnap},
+	}}))
+	require.NoError(t, w.Flush(t.Context()))
+	type emitted struct {
+		kind segment.Kind
+		rkey string
+	}
+	var got []emitted
+	require.NoError(t, segment.WalkActive(filepath.Join(w.cfg.SegmentsDir, SegmentFilename(1)), func(rows []segment.Event) error {
+		for _, row := range rows {
+			got = append(got, emitted{row.Kind, row.Rkey})
+		}
+		return nil
+	}))
+	// removed is only in block 0 and removed2 only in block 2.
+	require.Equal(t, []emitted{{segment.KindUpdate, "present"}, {segment.KindDelete, "removed"}, {segment.KindDelete, "removed2"}}, got)
+}
+
+// Account state is read from the archive too, so an inactive account recorded
+// only in a sealed segment must still block the snapshot.
+func TestReconcileSnapshotSeesInactiveAccountInSealedSegment(t *testing.T) {
+	const did = "did:plc:sealedaccount"
+	w := newTestWriter(t, Config{})
+	payload, err := (&comatproto.SyncSubscribeRepos_Account{DID: did, Active: false, Status: gt.Some("deleted")}).MarshalCBOR()
+	require.NoError(t, err)
+	require.NoError(t, w.Append(t.Context(), &segment.Event{Kind: segment.KindAccount, DID: did, Payload: payload}))
+	require.NoError(t, w.ForceRotate(t.Context()))
+
+	rev := "3l3qo2vutsw2c"
+	err = w.ReconcileSnapshot(t.Context(), Snapshot{DID: did, Rev: rev, Collections: []string{"app.bsky.feed.post"}, Records: []segment.Event{
+		{Kind: segment.KindCreateResync, DID: did, Collection: "app.bsky.feed.post", Rkey: "post", Rev: rev},
+	}})
+	require.ErrorIs(t, err, ErrAccountUnavailable)
+}

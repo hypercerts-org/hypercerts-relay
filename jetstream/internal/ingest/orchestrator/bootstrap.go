@@ -153,6 +153,7 @@ func (o *Orchestrator) openBootstrapLive(liveSegmentsDir string) (*live.Consumer
 		SegmentMetrics:       o.cfg.SegmentMetrics,
 		OnEvent:              o.cfg.OnBootstrapLiveEvent,
 		OnUpstreamLoss:       o.cfg.OnUpstreamLoss,
+		OnResyncThrottled:    o.cfg.OnResyncThrottled, // hypercerts: TECH-1011
 		ReconnectBackoff:     o.cfg.LiveReconnectBackoff,
 		Dial:                 o.cfg.LiveDial,
 		VerifyParallelism:    o.cfg.LiveVerifyParallelism,

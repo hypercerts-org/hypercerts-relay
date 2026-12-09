@@ -51,6 +51,16 @@ const (
 	// (partial CARs are spec-permitted but unarchivable). Drops the
 	// op; siblings survive.
 	DropReasonMissingBlock DropReason = "missing_block"
+
+	// hypercerts: DropReasonRecordUnserved: a full-repo replacement
+	// omitted a record whose block the serving PDS's getRepo CAR does
+	// not carry, and the PDS's own record API confirms the record does
+	// not exist (com.atproto.repo.getRecord RecordNotFound, TECH-1011).
+	// Dropped from the replacement set so the reconciliation deletes any
+	// stale archived row and the repo converges instead of retrying a
+	// permanently incomplete CAR. Distinct from missing_block, which
+	// counts live-event omissions no checker confirmed.
+	DropReasonRecordUnserved DropReason = "record_unserved"
 )
 
 var dropSources = []DropSource{DropSourceLive, DropSourceBackfill}
@@ -61,6 +71,7 @@ var dropReasons = []DropReason{
 	DropReasonInvalidRkey,
 	DropReasonFieldTooLong,
 	DropReasonMissingBlock,
+	DropReasonRecordUnserved,
 }
 
 // DropMetrics owns the shared dropped-events counter family for both
