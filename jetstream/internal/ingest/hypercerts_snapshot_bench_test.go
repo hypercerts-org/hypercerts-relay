@@ -93,25 +93,37 @@ func newSnapshotBenchWriter(b *testing.B, archiveRows int, segmentBytes int64) *
 }
 
 // BenchmarkWriterReconcileSnapshot measures the real serial section of one
-// direct-PDS repository reconciliation: a full archive scan, a one-record
-// replacement append, and the synced snapshot boundary. Each iteration
-// reconciles a newer revision of one repository, so every iteration writes.
+// direct-PDS repository reconciliation: a bloom-pruned archive scan (sealed
+// segments by selected blocks, the active segment in full), a one-record
+// replacement append, and the synced snapshot boundary. The target DID is
+// absent from the seeded archive, which is the best case for pruning. Each
+// iteration reconciles a newer revision of one repository, so every iteration
+// writes.
 // Set BENCH_DIR to a disk-backed directory to include real fsync cost.
 func BenchmarkWriterReconcileSnapshot(b *testing.B) {
 	for _, shape := range []struct {
 		archiveRows  int
 		segmentBytes int64
+		sealAll      bool
 	}{
 		// A near-empty archive isolates the fixed flush and boundary cost.
-		{1_000, 64 << 20},
-		{100_000, 64 << 20},
-		{1_000_000, 64 << 20},
+		{1_000, 64 << 20, false},
+		{100_000, 64 << 20, false},
+		{1_000_000, 64 << 20, false},
 		// Smaller segments: the same rows sealed into many more files.
-		{1_000_000, 8 << 20},
+		{1_000_000, 8 << 20, false},
+		// Every archived row sealed: isolates bloom-pruning cost from the
+		// full read of a large active segment.
+		{1_000_000, 8 << 20, true},
 	} {
 		archiveRows := shape.archiveRows
-		b.Run(fmt.Sprintf("archiveRows=%d/segmentBytes=%d", archiveRows, shape.segmentBytes), func(b *testing.B) {
+		b.Run(fmt.Sprintf("archiveRows=%d/segmentBytes=%d/sealAll=%t", archiveRows, shape.segmentBytes, shape.sealAll), func(b *testing.B) {
 			w := newSnapshotBenchWriter(b, archiveRows, shape.segmentBytes)
+			if shape.sealAll {
+				if err := w.ForceRotate(context.Background()); err != nil {
+					b.Fatal(err)
+				}
+			}
 			files, err := SegmentFilesFS(w.cfg.FS, w.cfg.SegmentsDir)
 			if err != nil {
 				b.Fatal(err)
@@ -140,9 +152,10 @@ func BenchmarkWriterReconcileSnapshot(b *testing.B) {
 				}
 			}
 			b.StopTimer()
-			// Each iteration appends one replacement row that later iterations
-			// also scan, so iteration i scans archiveRows+i rows. Divide by the
-			// cumulative rows scanned rather than the seeded size.
+			// Each iteration appends one replacement row, so iteration i
+			// reconciles against archiveRows+i archived rows. Normalize by
+			// that cumulative archive size, not by rows decoded: sealed
+			// segments are pruned by DID blooms, so decoded rows are fewer.
 			n := float64(b.N)
 			scanned := float64(archiveRows)*n + n*(n-1)/2
 			b.ReportMetric(float64(b.Elapsed().Nanoseconds())/scanned, "ns/archive-row")

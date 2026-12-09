@@ -405,8 +405,11 @@ text, response bodies, headers, or secrets. Authenticated `GET /jobs` and
 Failures emit a warning with the job ID, stage, and bounded cause category; HTTP
 status and repository DID are included only when known.
 
-Reconciliation currently scans the archive
-under its rewrite lock, so large archives can pause live appends during an
+Reconciliation scans the archive under its rewrite lock, so live appends wait
+while it runs. Sealed segments are read only in the blocks whose DID filters
+may contain the repository, so a repository with few archived rows costs
+little there. The unsealed active segment is always read in full, so a large
+active segment (up to 256 MiB) can still pause live appends during an
 individual repository reconciliation.
 
 ### Repository download concurrency
