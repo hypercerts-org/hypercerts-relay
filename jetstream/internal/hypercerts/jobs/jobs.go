@@ -427,8 +427,8 @@ func (m *Manager) commit(next data) error {
 }
 
 // commitProgress writes one job's progress and the per-DID keys staged in batch,
-// then publishes the job. The caller holds mu. A failed commit publishes
-// nothing, though Pebble may have applied it; a restart reloads keys and counters.
+// then publishes the job. The caller holds mu. A returned error means nothing
+// was applied: Pebble exits the process on a WAL write or sync failure.
 func (m *Manager) commitProgress(batch *pebble.Batch, job Job) error {
 	if err := stageProgress(batch, job); err != nil {
 		return err
