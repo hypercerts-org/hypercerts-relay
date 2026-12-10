@@ -157,7 +157,7 @@ func BenchmarkStatusInputsWithMillionCompletedRepositories(b *testing.B) {
 	dir := b.TempDir()
 	seedLargeJob(b, dir, millionRepositories)
 	m, db := newManager(b, dir)
-	defer requireClose(b, db)
+	defer closeUntimed(b, db)
 	waitForCompactions(b, db)
 	b.ResetTimer()
 	for range b.N {
@@ -188,7 +188,7 @@ func BenchmarkCheckpointInventoryPage(b *testing.B) {
 	for _, existing := range []int{0, 100_000, millionRepositories} {
 		b.Run(fmt.Sprintf("existing=%d", existing), func(b *testing.B) {
 			m, db, id := openRunningLargeJob(b, existing)
-			defer requireClose(b, db)
+			defer closeUntimed(b, db)
 			b.ResetTimer()
 			for i := range b.N {
 				page := make(map[string]string, listReposPageSize)
@@ -218,7 +218,7 @@ func BenchmarkRepositoryCheckpoint(b *testing.B) {
 
 func benchmarkRepositoryCheckpoint(b *testing.B, existing int, withAttempt bool) {
 	m, db, id := openRunningLargeJob(b, existing)
-	defer requireClose(b, db)
+	defer closeUntimed(b, db)
 	page := make(map[string]string, b.N)
 	for i := range b.N {
 		page[scaleDID(existing+i)] = journalRevision
@@ -246,4 +246,10 @@ func mustBeginAttempt(b *testing.B, m *Manager, jobID, did string) {
 	if _, err := m.BeginRepositoryAttempt(jobID, did); err != nil {
 		b.Fatal(err)
 	}
+}
+
+// closeUntimed keeps store teardown out of the measured time.
+func closeUntimed(b *testing.B, db *store.Store) {
+	b.StopTimer()
+	requireClose(b, db)
 }
