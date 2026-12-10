@@ -2,15 +2,12 @@ package jobs
 
 import (
 	"context"
-	"fmt"
 	"io"
 	"testing"
 
 	"github.com/bluesky-social/jetstream/internal/store"
 	"github.com/stretchr/testify/require"
 )
-
-func scaleDID(i int) string { return fmt.Sprintf("did:plc:%024x", i) }
 
 // requireClose is for defer: it fails the test on a close error.
 func requireClose(tb testing.TB, closer io.Closer) {

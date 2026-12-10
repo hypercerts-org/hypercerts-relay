@@ -188,6 +188,8 @@ type Manager struct {
 	receiptRunning            map[string]bool
 	receiptCancel             context.CancelFunc
 	receiptDone               chan struct{}
+	// completions is guarded by mu; see completion_batcher.go.
+	completions completionBatcher
 }
 
 // ReceiptSender submits a completed job's bounded recovery coordinate to the
@@ -202,7 +204,7 @@ func Open(db *store.Store, policy *selection.Manager) (*Manager, error) {
 	if policy == nil {
 		return nil, errors.New("jobs require collection policy")
 	}
-	m := &Manager{db: db, policy: policy, wake: make(chan struct{}, 1), receiptRunning: map[string]bool{}}
+	m := &Manager{db: db, policy: policy, wake: make(chan struct{}, 1), receiptRunning: map[string]bool{}, completions: newCompletionBatcher()}
 	persisted, found, err := readPersistedData(db)
 	if err != nil {
 		return nil, err
@@ -387,8 +389,12 @@ func (m *Manager) save(next data) error {
 	return m.commitBatch(batch)
 }
 
-// commitBatch synchronously commits a metadata batch.
+// Every job-state write goes through commitBatch, so a failed completion flush
+// stops them all (see refuseWrites). The caller holds mu; Open is the exception.
 func (m *Manager) commitBatch(batch *pebble.Batch) error {
+	if err := m.completions.err; err != nil {
+		return err
+	}
 	return m.db.Commit(batch, store.SyncWrites)
 }
 
@@ -484,6 +490,9 @@ func (m *Manager) AddSourceWithRevision(raw string, sourceRevision uint64) (Job,
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if err := m.flushCompletionsLocked(); err != nil {
+		return Job{}, err
+	}
 	next := m.data.clone()
 	ensureSourceRevisions(&next)
 	if sourceRevision == 0 && next.SourceTombstones[pds] > 0 || sourceRevision > 0 && (sourceRevision < next.SourceRevisions[pds] || sourceRevision <= next.SourceTombstones[pds]) {
@@ -550,6 +559,9 @@ func (m *Manager) RemoveSourceWithRevision(raw string, sourceRevision uint64) er
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if err := m.flushCompletionsLocked(); err != nil {
+		return err
+	}
 	next := m.data.clone()
 	if sourceRevision == 0 {
 		sourceRevision = next.SourceRevisions[pds] + 1
@@ -627,6 +639,9 @@ func (m *Manager) SetPolicy(ctx context.Context, expected uint64, collections []
 func (m *Manager) setPolicyLocked(ctx context.Context, expected uint64, collections []string, boundary *uint64, boundAdoption bool) (selection.Policy, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if err := m.flushCompletionsLocked(); err != nil {
+		return selection.Policy{}, err
+	}
 	collections, err := selection.Normalize(collections)
 	if err != nil {
 		return selection.Policy{}, err
@@ -917,6 +932,10 @@ func (m *Manager) TransitionOnce(id string, state State, requestID string) error
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	// A cancellation must not leave completions queued behind the new state.
+	if err := m.flushCompletionsLocked(); err != nil {
+		return err
+	}
 	if existing, ok := m.data.Actions[requestID]; requestID != "" && ok {
 		if existing != string(state)+":"+id {
 			return ErrConflict
@@ -1591,7 +1610,7 @@ func (m *Manager) UnresolvedInventoryPage(id, afterDID string, limit int) ([]Lis
 	}
 	page := make([]ListedRepository, 0, limit)
 	// The inventory and completed iterators must read one point in time, or a
-	// concurrent completion could make the merge-join mis-pair them. No lock needed.
+	// concurrent flush could make the merge-join mis-pair them. No lock needed.
 	snapshot := m.db.NewSnapshot()
 	defer func() { _ = snapshot.Close() }()
 	err = scanUnresolved(snapshot, id, afterDID, func(repository ListedRepository) (bool, error) {
@@ -1818,6 +1837,11 @@ func (m *Manager) persistJobOutcome(ctx context.Context, id string, processErr e
 	defer m.mu.Unlock()
 	m.cancel = nil
 	m.runningID = ""
+	// No outcome or receipt may outrun a queued completion. This also covers
+	// shutdown, so finished repositories are not redone when Open resumes the job.
+	if err := m.flushCompletionsLocked(); err != nil {
+		return nil, "", err
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, "", err
 	} // Persisted Running resumes on Open.

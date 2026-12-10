@@ -996,8 +996,7 @@ func (p PDSProcessor) processActiveEntry(ctx context.Context, client *atmossync.
 	if err := p.validateListedSnapshot(job, entry); err != nil {
 		return false, err
 	}
-	// The completed key is durable as soon as the repository finishes, so a
-	// duplicate entry on the same page does not download twice.
+	// Reads committed completions only; a still-queued one is not visible here.
 	if rev, ok, err := p.Manager.completedRevision(job.ID, did); err != nil {
 		return false, err
 	} else if ok && rev == entry.Rev {
