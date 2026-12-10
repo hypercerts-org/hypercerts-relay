@@ -302,8 +302,12 @@ func TestConcurrentCompletionsKeepCountersExact(t *testing.T) {
 			default:
 			}
 			current, err := m.Get(job.ID)
-			if err != nil || current.Evidence.Scanned != current.CompletedRepos || current.CompletedRepos < previous {
-				t.Errorf("inconsistent job: err %v, scanned %d, completed %d after %d", err, current.Evidence.Scanned, current.CompletedRepos, previous)
+			if err != nil || current.Evidence == nil {
+				t.Errorf("job without evidence: err %v", err)
+				return
+			}
+			if current.Evidence.Scanned != current.CompletedRepos || current.CompletedRepos < previous {
+				t.Errorf("inconsistent job: scanned %d, completed %d after %d", current.Evidence.Scanned, current.CompletedRepos, previous)
 				return
 			}
 			previous = current.CompletedRepos
