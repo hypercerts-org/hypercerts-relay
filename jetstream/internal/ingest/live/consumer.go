@@ -30,6 +30,7 @@ import (
 	"github.com/cockroachdb/pebble"
 	"github.com/jcalabro/atmos"
 	"github.com/jcalabro/atmos/streaming"
+	atmossync "github.com/jcalabro/atmos/sync"
 	"github.com/jcalabro/gt"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
@@ -409,7 +410,13 @@ func (c *Consumer) onDurableBatch(ctx context.Context, b *pebble.Batch, _ uint64
 			if err := c.cfg.SyncStateStore.StageFlush(b); err != nil {
 				return nil, nil, err
 			}
-			return func() { c.cfg.SyncStateStore.CommitStaged() }, nil, nil
+			// hypercerts: abort staged capture on commit failure so
+			// AdvanceReconciledChain does not wedge (TECH-1011).
+			return func() { c.cfg.SyncStateStore.CommitStaged() }, func(commitErr error) {
+				if commitErr != nil {
+					c.cfg.SyncStateStore.AbortStaged()
+				}
+			}, nil
 		}
 		return nil, nil, nil
 	}
@@ -422,11 +429,16 @@ func (c *Consumer) onDurableBatch(ctx context.Context, b *pebble.Batch, _ uint64
 		}
 	}
 	return func() {
-		if c.cfg.SyncStateStore != nil {
-			c.cfg.SyncStateStore.CommitStaged()
-		}
-		c.cfg.Metrics.setUpstreamCursor(cur)
-	}, nil, nil
+			if c.cfg.SyncStateStore != nil {
+				c.cfg.SyncStateStore.CommitStaged()
+			}
+			c.cfg.Metrics.setUpstreamCursor(cur)
+		}, func(commitErr error) {
+			// hypercerts: abort staged capture on commit failure (TECH-1011).
+			if commitErr != nil && c.cfg.SyncStateStore != nil {
+				c.cfg.SyncStateStore.AbortStaged()
+			}
+		}, nil
 }
 
 func (c *Consumer) saveCursorAndSyncState(cur int64) error {
@@ -435,11 +447,15 @@ func (c *Consumer) saveCursorAndSyncState(cur int64) error {
 	}
 	b := c.cfg.Store.NewBatch()
 	defer func() { _ = b.Close() }()
-	afterCommit, _, err := c.onDurableBatch(context.Background(), b, 0, true, cur)
+	afterCommit, afterDone, err := c.onDurableBatch(context.Background(), b, 0, true, cur)
 	if err != nil {
 		return err
 	}
 	if err := c.cfg.Store.Commit(b, store.SyncWrites); err != nil {
+		// hypercerts: release staged syncstate capture on commit failure (TECH-1011).
+		if afterDone != nil {
+			afterDone(err)
+		}
 		return fmt.Errorf("livestream: save %s: %w", c.cfg.CursorKey, err)
 	}
 	if afterCommit != nil {
@@ -677,6 +693,14 @@ func (c *Consumer) noteStreamError(ctx context.Context, err error) {
 			"queue_len", de.QueueLen,
 			"additional_drops_suppressed", de.AdditionalDropsSuppressed,
 		)
+		return
+	}
+	if _, throttled := errors.AsType[*atmossync.ResyncRateLimitedError](err); throttled {
+		// hypercerts: streaming.Client also reads verifier.AsyncErrors(), so a
+		// throttled resync may surface here instead of the runtime drain (TECH-1011).
+		if c.cfg.OnResyncThrottled != nil {
+			c.cfg.OnResyncThrottled()
+		}
 		return
 	}
 	c.cfg.Metrics.incDecodeErrors()

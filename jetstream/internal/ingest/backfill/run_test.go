@@ -267,6 +267,13 @@ type stubServer struct {
 	// terminal page for that cursor. This models resuming after the final DID.
 	emptyListReposCursor string
 
+	// hypercerts: recordNotFound marks "repo/collection/rkey" keys the stub
+	// PDS answers com.atproto.repo.getRecord with a definitive RecordNotFound
+	// for (TECH-1011 unserved-record tests). Unlisted records return a
+	// well-formed record document.
+	recordNotFound map[string]bool
+	getRecordHit   atomic.Int64
+
 	// transientFailListRepos is the number of listRepos requests that return
 	// 503 before normal pagination resumes.
 	transientFailListRepos int
@@ -376,6 +383,25 @@ func (s *stubServer) handle(w http.ResponseWriter, r *http.Request) {
 		}
 		_ = json.NewEncoder(w).Encode(page)
 
+	case "/xrpc/com.atproto.repo.getRecord":
+		// hypercerts: unserved-record repair tests (TECH-1011).
+		s.getRecordHit.Add(1)
+		repoParam := r.URL.Query().Get("repo")
+		collection := r.URL.Query().Get("collection")
+		rkeyParam := r.URL.Query().Get("rkey")
+		if s.recordNotFound[repoParam+"/"+collection+"/"+rkeyParam] {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"error":   "RecordNotFound",
+				"message": "Could not locate record in context: record not found",
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"uri":   "at://" + repoParam + "/" + collection + "/" + rkeyParam,
+			"cid":   "bafyrei.stub.record.cid",
+			"value": map[string]any{"text": "hi"},
+		})
 	case "/xrpc/com.atproto.sync.getRepo":
 		s.getRepoHit.Add(1)
 		s.recordEvent("getRepo")

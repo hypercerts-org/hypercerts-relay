@@ -65,7 +65,7 @@ func TestHandleRepoResyncPolicyAdmissionCoversProjection(t *testing.T) {
 	commit, err := repository.Commit(key)
 	require.NoError(t, err)
 	retryDone := make(chan error, 1)
-	go func() { retryDone <- handler.HandleRepoResync(t.Context(), did, repository, commit) }()
+	go func() { retryDone <- handler.HandleRepoResync(t.Context(), did, repository, commit, nil) }()
 	select {
 	case <-started:
 	case <-time.After(2 * time.Second):

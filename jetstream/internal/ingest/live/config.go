@@ -117,6 +117,11 @@ type Config struct {
 	// future steady-state consumer).
 	Verifier *atmossync.Verifier
 
+	// hypercerts: OnResyncThrottled is called when streaming.Client surfaces a
+	// *atmossync.ResyncRateLimitedError from verifier.AsyncErrors() instead of
+	// the runtime drain (TECH-1011). Optional.
+	OnResyncThrottled func()
+
 	// SyncStateStore is the verifier state store when it supports staged
 	// durability. If set, Consumer commits its staged chain/hosting writes in
 	// the same pebble batch as the relay cursor after a segment block fsyncs.

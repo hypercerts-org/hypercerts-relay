@@ -11,6 +11,8 @@ import (
 // no-op so tests can skip metric registration entirely.
 type VerifierMetrics struct {
 	Failures *prometheus.CounterVec
+	// hypercerts: TECH-1011, upstream 3f562de.
+	ResyncsThrottled prometheus.Counter
 }
 
 // NewVerifierMetrics registers verifier counters against reg.
@@ -22,8 +24,19 @@ func NewVerifierMetrics(reg prometheus.Registerer) *VerifierMetrics {
 			Name:      "failures_total",
 			Help:      "Number of verifier rejections, by error class. kind=other is the catch-all and should be near-zero in steady state; sustained kind=other is a signal that a new error class needs categorizing.",
 		}, []string{"kind"}),
+		// hypercerts: Counts resyncs the per-DID budget refused
+		// (TECH-1011, upstream 3f562de). The verification failure that
+		// caused each resync is counted in failures_total; this counter
+		// isolates the download pressure the budget removed.
+		ResyncsThrottled: prometheus.NewCounter(prometheus.CounterOpts{
+			Namespace: namespace,
+			Subsystem: "verifier",
+			Name:      "resyncs_throttled_total",
+			Help:      "Number of full-repo resyncs refused by the per-DID resync budget. A DID throttled here keeps its commits pending until its next allowed resync.",
+		}),
 	}
 	reg.MustRegister(m.Failures)
+	reg.MustRegister(m.ResyncsThrottled)
 	return m
 }
 
@@ -31,6 +44,13 @@ func NewVerifierMetrics(reg prometheus.Registerer) *VerifierMetrics {
 func (m *VerifierMetrics) IncFailure(kind string) {
 	if m != nil {
 		m.Failures.WithLabelValues(kind).Inc()
+	}
+}
+
+// hypercerts: IncResyncThrottled increments the throttled-resync counter. nil-safe (TECH-1011, upstream 3f562de).
+func (m *VerifierMetrics) IncResyncThrottled() {
+	if m != nil {
+		m.ResyncsThrottled.Inc()
 	}
 }
 

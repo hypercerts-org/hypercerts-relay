@@ -108,7 +108,7 @@ func TestUnattributedResyncUsesCapturedPolicy(t *testing.T) {
 	handler.policyGate = policygate.New(policy, writer, "test")
 	did := atmos.DID("did:plc:test")
 	repository, commit := buildSingleRecordRepo(t, did, "app.bsky.feed.post", "key", map[string]any{"text": "hello"})
-	require.NoError(t, handler.HandleRepoResync(t.Context(), did, repository, commit))
+	require.NoError(t, handler.HandleRepoResync(t.Context(), did, repository, commit, nil))
 	require.Equal(t, []string{"app.bsky.feed.post"}, projected.Collections)
 	require.Len(t, projected.Records, 1)
 	require.Nil(t, projected.AppendMetadata)
@@ -120,7 +120,7 @@ func TestCollectSelectedRowsDropsOverlongKeyKeepsSibling(t *testing.T) {
 	handler.dropMetrics = ingest.NewDropMetrics(prometheus.NewRegistry())
 	did := atmos.DID("did:plc:test")
 	repo, commit := buildHostileKeyRepo(t, did, "app.bsky.feed.post/good", "app.bsky.feed.post/"+strings.Repeat("x", 256))
-	rows, err := handler.collectSelectedRows(t.Context(), did, repo, commit, []string{"app.bsky.feed.post"}, segment.KindCreateResync)
+	rows, err := handler.collectSelectedRows(t.Context(), did, repo, commit, []string{"app.bsky.feed.post"}, segment.KindCreateResync, nil)
 	require.NoError(t, err)
 	require.Len(t, rows, 1)
 	require.Equal(t, "good", rows[0].Rkey)
@@ -133,7 +133,7 @@ func TestCollectSelectedRowsRejectsOtherOverlongFields(t *testing.T) {
 	did := atmos.DID("did:plc:test")
 	repo, commit := buildSingleRecordRepo(t, did, "app.bsky.feed.post", "key", map[string]any{"text": "hello"})
 	commit.Rev = strings.Repeat("x", 256)
-	_, err := handler.collectSelectedRows(t.Context(), did, repo, commit, nil, segment.KindCreateResync)
+	_, err := handler.collectSelectedRows(t.Context(), did, repo, commit, nil, segment.KindCreateResync, nil)
 	require.ErrorIs(t, err, segment.ErrFieldTooLong)
 }
 
@@ -480,7 +480,7 @@ func TestSegmentHandler_ResyncDropsInvalidPathOnceKeepsSiblings(t *testing.T) {
 	r, commit := buildHostileKeyRepo(t, "did:plc:resynchostile",
 		"app.bsky.feed.post/good", "nodots/evil")
 
-	require.NoError(t, h.HandleRepoResync(t.Context(), "did:plc:resynchostile", r, commit))
+	require.NoError(t, h.HandleRepoResync(t.Context(), "did:plc:resynchostile", r, commit, nil))
 	require.Equal(t, uint64(3), w.NextSeq(),
 		"the KindSync tombstone plus the surviving record must be archived")
 	require.InDelta(t, 1.0, testutil.ToFloat64(dropMetrics.Counter(ingest.DropSourceBackfill, ingest.DropReasonInvalidCollection)), 0,
