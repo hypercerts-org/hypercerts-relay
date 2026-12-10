@@ -312,8 +312,9 @@ state stops opening the job store without rewriting it; preserve the data direct
 and obtain a reviewed migration rather than editing durable metadata by hand.
 Do not downgrade while sealed scopes or followup intent remain in durable state.
 
-Backfill job state is stored per repository, so memory and write cost do not
-grow with the size of a PDS. `hypercerts/backfill-jobs` holds job metadata only.
+Backfill job state is stored per repository, so the listing and completion set
+are not held in memory and a checkpoint's write cost does not grow with the PDS.
+A large retry backlog still loads its retry rows for the next pass. `hypercerts/backfill-jobs` holds job metadata only.
 Each job's counters and cursor live in `hypercerts/backfill-job-progress/<job>`,
 each listed repository in `hypercerts/backfill-job-inventory/<job>/<did>` (its
 listed revision) and each completed repository in
@@ -322,7 +323,8 @@ listed revision) and each completed repository in
 A repository completion commits three small keys in one synced write (the
 completed key, the deleted retry row, the job's progress record), so counters
 are exact when it returns. After a crash only the repositories in flight are
-retried, each with one attempt spent.
+retried, each with one attempt spent; one that was on its last attempt is
+recorded as unresolved, and the job then needs an operator retry.
 An inventory page writes one key per new repository plus the progress record.
 Neither rewrites the job document. `GET /status` reads counters, never
 repositories. The final page of a retried failed job is the exception: it can
