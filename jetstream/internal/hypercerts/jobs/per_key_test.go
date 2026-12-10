@@ -7,6 +7,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/bluesky-social/jetstream/internal/hypercerts/selection"
 	"github.com/bluesky-social/jetstream/internal/store"
 	"github.com/stretchr/testify/require"
 )
@@ -338,10 +339,28 @@ func TestCountersStayExactUnderRandomOperations(t *testing.T) {
 			current.TotalReposKnown, current.TotalRepos, current.EnumeratedRepos = false, 0, 0
 			current.inventoryPresent, current.inventoryRepos, current.coveredRepos = false, 0, 0
 			next.Jobs[job.ID] = current
-			require.NoError(t, m.commitInventoryReset(next, job.ID, nil))
+			err := m.commitInventoryReset(next, job.ID, nil)
 			m.mu.Unlock()
+			require.NoError(t, err)
 		}
 		requireCountersMatchKeys(t, m, job.ID)
 	}
 	require.Greater(t, completions, 25, "the run exercises repository completions")
+}
+
+func TestOpenRefusesNullProgressRecord(t *testing.T) {
+	dir := t.TempDir()
+	m, db := newManager(t, dir)
+	job, err := m.AddSource("https://pds.example")
+	require.NoError(t, err)
+	require.NoError(t, db.Set(progressKey(job.ID), []byte("null"), store.SyncWrites))
+	requireClose(t, db)
+
+	db, err = store.Open(dir, nil)
+	require.NoError(t, err)
+	defer requireClose(t, db)
+	policy, err := selection.Open(db, []string{"app.bsky.feed.post"})
+	require.NoError(t, err)
+	_, err = Open(db, policy)
+	require.ErrorContains(t, err, "invalid persisted job progress")
 }

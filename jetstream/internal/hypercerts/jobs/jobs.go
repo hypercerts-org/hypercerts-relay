@@ -299,13 +299,13 @@ func loadJobProgress(db *store.Store, persisted *data) error {
 		if err != nil {
 			return err
 		}
-		var progress jobProgress
+		var progress *jobProgress
 		err = json.Unmarshal(value, &progress)
 		_ = closer.Close()
-		if err != nil || !validJobProgress(progress) {
+		if err != nil || progress == nil || !validJobProgress(*progress) {
 			return errors.New("invalid persisted job progress")
 		}
-		job.applyProgress(progress)
+		job.applyProgress(*progress)
 		persisted.Jobs[id] = job
 	}
 	return nil
