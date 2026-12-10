@@ -312,6 +312,58 @@ state stops opening the job store without rewriting it; preserve the data direct
 and obtain a reviewed migration rather than editing durable metadata by hand.
 Do not downgrade while sealed scopes or followup intent remain in durable state.
 
+Backfill job state is stored per repository, so memory and write cost do not
+grow with the size of a PDS. `hypercerts/backfill-jobs` holds job metadata only.
+Each job's counters and cursor live in `hypercerts/backfill-job-progress/<job>`,
+each listed repository in `hypercerts/backfill-job-inventory/<job>/<did>` (its
+listed revision) and each completed repository in
+`hypercerts/backfill-job-completed/<job>/<did>` (its completed revision).
+
+A repository completion commits three small keys in one synced write (the
+completed key, the deleted retry row, the job's progress record), so counters
+are exact when it returns. After a crash only the repositories in flight are
+retried, each with one attempt spent.
+An inventory page writes one key per new repository plus the progress record.
+Neither rewrites the job document. `GET /status` reads counters, never
+repositories. The final page of a retried failed job is the exception: it can
+scan and delete completions the new listing no longer covers, in proportion to
+the listing. `listRepos` is requested 1,000 repositories at a time, the lexicon
+maximum. A repository pass reads the unresolved inventory one page at a time.
+
+Keys of finished jobs are kept. Each job, including one superseded by a policy
+change, retains its per-repository keys: roughly 110-140 MB for a PDS of
+650,000 repositories. There is no retention or deletion yet.
+
+The first start after upgrading from a release that kept these in the job
+document converts the old state in place: completed repositories, the JSON
+inventory values, and any repository checkpoint rows the previous release had
+not yet folded into the job document.
+
+- Time: about 8 s for 1 million listed plus 1 million completed repositories,
+  measured on a laptop-class CPU with a local SSD. Slower disks take longer.
+- Memory: about 1 GB per 2 million such entries, because the old state is read
+  into memory.
+- Logs: a final `migrated Hypercerts backfill job state to per-repository keys`
+  line with the totals.
+- Safety: the old state is validated before anything is written, so state that
+  Jetstream refuses to open is refused unchanged. The old state is untouched
+  until one final synced batch replaces it, so a crash, power loss or failed
+  start leaves it to convert again. Both layouts occupy disk until that batch,
+  so leave free space on top of the existing state for the converted state: at
+  least the per-PDS size above, scaled to your listings, and check `df` before
+  upgrading. In a test with 1 million listed plus 1 million completed
+  repositories (random DIDs) the data directory peaked 15 MB above its starting
+  size and ended 10 MB below it once compaction reclaimed the old state. A write
+  that fails for lack of space fails start-up with the old state unchanged;
+  free space and start again. If the save right after the commit fails, the new
+  layout is already on disk: restart with the upgraded binary.
+- One way: an older Jetstream cannot open the converted state. Back up the data
+  directory before upgrading, and do not downgrade afterwards.
+- Newer state: this release refuses to open job state written by a newer
+  Jetstream (a higher `version` in `hypercerts/backfill-jobs`) and changes
+  nothing. Restore the backup taken before the newer release first ran, or run
+  the newer release.
+
 Coverage is explicitly `current_state`: a PDS snapshot cannot prove historical
 event completeness. The private coverage endpoint returns schema v1 scoped to
 enabled sources and the current collection-policy revision. Its aggregate covers
@@ -421,11 +473,6 @@ backfill pass finished` with completed repositories, elapsed time,
 repositories per second and the worker ceiling. At debug level,
 `direct PDS backfill pass stages` adds time spent on identity checks,
 `getRepo`, reconciliation and checkpoints.
-
-Repository checkpoints are written as small journal entries, and the job state
-document absorbs them at the next job state change or restart. If you
-downgrade to an earlier release, it ignores unabsorbed entries and downloads
-those repositories again.
 
 ### Public status evidence
 
