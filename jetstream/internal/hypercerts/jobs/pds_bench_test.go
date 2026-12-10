@@ -498,8 +498,8 @@ func BenchmarkPDSProcessorFrozenInventory(b *testing.B) {
 					b.StartTimer()
 					completed, elapsed := runJobUntil(b, m, processor, job.ID, 5*time.Minute, Complete, Failed, Incomplete)
 					b.StopTimer()
-					if completed.State != Complete || len(completed.CompletedRepos) != repos {
-						b.Fatalf("job ended %s with %d/%d repositories", completed.State, len(completed.CompletedRepos), repos)
+					if completed.State != Complete || completed.CompletedRepos != repos {
+						b.Fatalf("job ended %s with %d/%d repositories", completed.State, completed.CompletedRepos, repos)
 					}
 					total += elapsed
 					_ = db.Close()

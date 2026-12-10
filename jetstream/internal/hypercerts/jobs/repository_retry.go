@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -20,9 +21,6 @@ import (
 const (
 	repositoryRetryPrefix = "hypercerts/backfill-repo-retry/"
 	pdsCooldownPrefix     = "hypercerts/backfill-pds-cooldown/"
-	// repositoryCompletionPrefix holds the completion journal: one row per
-	// repository checkpointed since the last full job-state write.
-	repositoryCompletionPrefix = "hypercerts/backfill-repo-done/"
 
 	maxRepositoryAttempts    = 3
 	repositoryRetryBaseDelay = time.Second
@@ -39,7 +37,7 @@ const MaxRepositoryDetailsSnapshotRows = 50_000
 
 // RepositoryRetryState is the derived or persisted state of one repository in
 // a frozen job inventory. Ready and complete are derived rather than stored:
-// absence means ready unless Job.CompletedRepos already checkpoints the DID.
+// absence means ready unless a completed key already checkpoints the DID.
 type RepositoryRetryState string
 
 const (
@@ -84,7 +82,7 @@ type RepositoryRetryFailure struct {
 
 // RepositoryRetry is the repository-local attempt state for one job's frozen
 // DID/revision coordinate. Attempts count only attempts begun for this job and
-// repository. Complete is synthesized from Job.CompletedRepos.
+// repository. Complete is synthesized from the repository's completed key.
 type RepositoryRetry struct {
 	JobID          string                  `json:"jobId"`
 	DID            string                  `json:"did"`
@@ -170,120 +168,6 @@ func repositoryRetryKey(jobID, did string) []byte {
 	return []byte(string(repositoryRetryJobPrefix(jobID)) + base64.RawURLEncoding.EncodeToString([]byte(did)))
 }
 
-func repositoryCompletionKey(jobID, did string) []byte {
-	return []byte(repositoryCompletionPrefix + jobID + "/" + base64.RawURLEncoding.EncodeToString([]byte(did)))
-}
-
-// repositoryCompletion is one journaled repository checkpoint. The job-state
-// document plus the journal is the durable job state: every full state write
-// already contains the journaled completions and deletes the journal in the
-// same batch. Records is nil for the legacy unattributed checkpoint.
-type repositoryCompletion struct {
-	JobID             string    `json:"jobId"`
-	DID               string    `json:"did"`
-	ListedRevision    string    `json:"listedRevision"`
-	CompletedRevision string    `json:"completedRevision"`
-	Generation        uint64    `json:"generation"`
-	Records           *int      `json:"records"`
-	Cursor            string    `json:"cursor"`
-	At                time.Time `json:"at"`
-}
-
-func validRepositoryCompletion(completion repositoryCompletion) bool {
-	if completion.JobID == "" || completion.At.IsZero() || completion.Records != nil && *completion.Records < 0 {
-		return false
-	}
-	if _, err := atmos.ParseDID(completion.DID); err != nil {
-		return false
-	}
-	listed, err := atmos.ParseTID(completion.ListedRevision)
-	if err != nil {
-		return false
-	}
-	completed, err := atmos.ParseTID(completion.CompletedRevision)
-	return err == nil && completed.Integer() >= listed.Integer()
-}
-
-// applyCompletion records one repository completion on a job. It allocates
-// new evidence and timestamps instead of writing through shared pointers.
-func applyCompletion(job *Job, completion repositoryCompletion) {
-	_, alreadyCompleted := job.CompletedRepos[completion.DID]
-	job.CompletedRepos[completion.DID] = completion.CompletedRevision
-	job.Cursor = completion.Cursor
-	job.LastProgressAt = timePointer(completion.At)
-	// A newer journal revision may follow a completion folded by an older
-	// binary. The DID's evidence was already counted in that generation.
-	if alreadyCompleted {
-		return
-	}
-	if completion.Records == nil {
-		job.Evidence = nil
-		return
-	}
-	if job.Evidence == nil {
-		return
-	}
-	evidence := *job.Evidence
-	evidence.Scanned++
-	if *completion.Records == 0 {
-		evidence.NoMatch++
-	} else {
-		evidence.Matching++
-	}
-	evidence.AttributableRecords += *completion.Records
-	evidence.LastProgressAt = completion.At.UTC()
-	job.Evidence = &evidence
-}
-
-// replayCompletionJournal folds journaled completions into restored job state
-// and returns the number of journal rows found. Rows are applied in checkpoint
-// order, so progress timestamps and cursors match the state before restart. A
-// row for a missing job, another acquisition generation, a listed revision
-// that is no longer the job's inventory revision, or an already-recorded
-// revision is skipped, so replay is idempotent. A malformed row fails the open.
-func (m *Manager) replayCompletionJournal(restored *data) (int, error) {
-	prefix := []byte(repositoryCompletionPrefix)
-	iter, err := m.db.NewIter(&pebble.IterOptions{LowerBound: prefix, UpperBound: store.PrefixUpperBound(prefix)})
-	if err != nil {
-		return 0, err
-	}
-	defer func() { _ = iter.Close() }()
-	var completions []repositoryCompletion
-	for iter.First(); iter.Valid(); iter.Next() {
-		var completion repositoryCompletion
-		if err := json.Unmarshal(iter.Value(), &completion); err != nil || !validRepositoryCompletion(completion) || string(iter.Key()) != string(repositoryCompletionKey(completion.JobID, completion.DID)) {
-			return 0, errors.New("invalid persisted repository completion")
-		}
-		completions = append(completions, completion)
-	}
-	if err := iter.Error(); err != nil {
-		return 0, err
-	}
-	slices.SortStableFunc(completions, func(a, b repositoryCompletion) int { return a.At.Compare(b.At) })
-	inventories := map[string]map[string]string{}
-	for _, completion := range completions {
-		job, ok := restored.Jobs[completion.JobID]
-		if !ok || job.AcquisitionGeneration != completion.Generation || completedRevisionAtLeast(job.CompletedRepos[completion.DID], completion.CompletedRevision) {
-			continue
-		}
-		entries, loaded := inventories[completion.JobID]
-		if !loaded {
-			inv, err := m.readInventory(completion.JobID)
-			if err != nil {
-				return 0, err
-			}
-			entries = inv.Entries
-			inventories[completion.JobID] = entries
-		}
-		if entries[completion.DID] != completion.ListedRevision {
-			continue
-		}
-		applyCompletion(&job, completion)
-		restored.Jobs[completion.JobID] = job
-	}
-	return len(completions), nil
-}
-
 func pdsCooldownKey(pds string) []byte {
 	return []byte(pdsCooldownPrefix + base64.RawURLEncoding.EncodeToString([]byte(pds)))
 }
@@ -302,8 +186,8 @@ func (m *Manager) GetRepositoryRetry(jobID, did string) (RepositoryRetry, error)
 }
 
 // ListRepositoryRetries lists only explicit, persisted retry rows for a job.
-// Implicit ready repositories and CompletedRepos checkpoints are not expanded
-// into an inventory-sized result.
+// Implicit ready repositories and completed checkpoints are not expanded into an
+// inventory-sized result.
 func (m *Manager) ListRepositoryRetries(jobID string) ([]RepositoryRetry, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -314,11 +198,7 @@ func (m *Manager) ListRepositoryRetries(jobID string) ([]RepositoryRetry, error)
 	if !job.TotalReposKnown {
 		return nil, ErrConflict
 	}
-	entries, err := m.frozenInventoryLocked(jobID)
-	if err != nil {
-		return nil, err
-	}
-	out, err := m.listFrozenRepositoryRetryRowsLocked(jobID, job, entries)
+	out, err := listFrozenRepositoryRetryRows(m.db, jobID)
 	if err != nil {
 		return nil, err
 	}
@@ -366,14 +246,18 @@ func (m *Manager) repositoryDetailsFirstPage(jobID string, limit int) (Repositor
 	}
 	defer databaseSnapshot.Close()
 
-	jobSnapshot, inv, retries, inventoryFound, err := jobSnapshot(input, databaseSnapshot, now, true)
+	// Refuse an oversized job from its counters, before reading its retry rows.
+	if input.job.inventoryRepos-input.job.coveredRepos > maxRepositoryDetailCacheRows {
+		return RepositoryDetailsSnapshot{}, ErrRepositoryDetailsSnapshotTooLarge
+	}
+	jobSnapshot, retries, inventoryFound, err := jobSnapshot(input, databaseSnapshot, now, true)
 	if err != nil {
 		return RepositoryDetailsSnapshot{}, err
 	}
 	if !inventoryFound {
 		return RepositoryDetailsSnapshot{}, ErrConflict
 	}
-	projected, err := projectRepositoryDetails(input.completedRepos, inv, retries)
+	projected, err := projectRepositoryDetails(databaseSnapshot, input.job, retries)
 	if err != nil {
 		return RepositoryDetailsSnapshot{}, err
 	}
@@ -405,17 +289,16 @@ func (m *Manager) captureRepositoryDetailsInput(jobID string) (diagnosticJobInpu
 	return input, m.db.NewSnapshot(), now, nil
 }
 
-func projectRepositoryDetails(completed map[string]string, inv inventory, retries map[string]RepositoryRetry) ([]RepositoryDetail, error) {
-	projected := make([]RepositoryDetail, 0, min(len(inv.Entries), maxRepositoryDetailCacheRows+1))
-	for did, listedRevision := range inv.Entries {
-		if completedRevisionAtLeast(completed[did], listedRevision) {
-			continue
-		}
-		retry, exists := retries[did]
+// The caller checks the counters against the cache limit; the scan enforces it
+// again in case they are stale.
+func projectRepositoryDetails(databaseSnapshot *pebble.Snapshot, job Job, retries map[string]RepositoryRetry) ([]RepositoryDetail, error) {
+	projected := make([]RepositoryDetail, 0, max(job.inventoryRepos-job.coveredRepos, 0))
+	err := scanUnresolved(databaseSnapshot, job.ID, "", func(repository ListedRepository) (bool, error) {
+		retry, exists := retries[repository.DID]
 		if !exists {
-			retry = RepositoryRetry{DID: did, ListedRevision: listedRevision, State: RepositoryRetryReady}
+			retry = RepositoryRetry{DID: repository.DID, ListedRevision: repository.Revision, State: RepositoryRetryReady}
 		}
-		detail := RepositoryDetail{DID: did, ListedRevision: listedRevision, State: retry.State, Attempts: retry.Attempts, Failure: retry.Failure}
+		detail := RepositoryDetail{DID: repository.DID, ListedRevision: repository.Revision, State: retry.State, Attempts: retry.Attempts, Failure: retry.Failure}
 		if retry.FailedAt != nil {
 			detail.FailedAt = timePointer(*retry.FailedAt)
 		}
@@ -424,22 +307,22 @@ func projectRepositoryDetails(completed map[string]string, inv inventory, retrie
 		}
 		projected = append(projected, detail)
 		if len(projected) > maxRepositoryDetailCacheRows {
-			return nil, ErrRepositoryDetailsSnapshotTooLarge
+			return false, ErrRepositoryDetailsSnapshotTooLarge
 		}
-	}
-	slices.SortFunc(projected, func(a, b RepositoryDetail) int { return strings.Compare(a.DID, b.DID) })
-	return projected, nil
+		return true, nil
+	})
+	return projected, err
 }
 
 func (m *Manager) repositoryDetailsPage(snapshot *repositoryDetailsSnapshot, offset, limit int) (RepositoryDetailsSnapshot, error) {
 	end := min(offset+limit, len(snapshot.Repositories))
 	page := RepositoryDetailsSnapshot{
 		Snapshot: JobDiagnosticSnapshot{
-			Job:            clone(snapshot.Snapshot.Job),
+			Job:            snapshot.Snapshot.Job.clone(),
 			CompletedRepos: snapshot.Snapshot.CompletedRepos,
-			Diagnostics:    clone(snapshot.Snapshot.Diagnostics),
+			Diagnostics:    snapshot.Snapshot.Diagnostics.clone(),
 		},
-		Repositories: clone(snapshot.Repositories[offset:end]),
+		Repositories: cloneRepositoryDetails(snapshot.Repositories[offset:end]),
 	}
 	if end < len(snapshot.Repositories) {
 		token, err := encodeRepositoryDetailsCursor(snapshot.ID, end)
@@ -570,59 +453,63 @@ func decodePersistedRepositoryRetry(jobID string, prefix, key, value []byte) (Re
 	return retry, nil
 }
 
-func (m *Manager) listFrozenRepositoryRetryRowsLocked(jobID string, job Job, entries map[string]string) ([]RepositoryRetry, error) {
+func forEachRepositoryRetryRow(r kvReader, jobID string, fn func(RepositoryRetry) error) error {
 	prefix := repositoryRetryJobPrefix(jobID)
-	iter, err := m.db.NewIter(&pebble.IterOptions{LowerBound: prefix, UpperBound: store.PrefixUpperBound(prefix)})
+	iter, err := r.NewIter(&pebble.IterOptions{LowerBound: prefix, UpperBound: store.PrefixUpperBound(prefix)})
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer func() { _ = iter.Close() }()
-	return listFrozenRepositoryRetryRows(iter, jobID, job, entries)
-}
-
-func listFrozenRepositoryRetryRows(iter *pebble.Iterator, jobID string, job Job, entries map[string]string) ([]RepositoryRetry, error) {
-	prefix := repositoryRetryJobPrefix(jobID)
-	out := make([]RepositoryRetry, 0)
 	for iter.First(); iter.Valid(); iter.Next() {
 		retry, err := decodePersistedRepositoryRetry(jobID, prefix, iter.Key(), iter.Value())
 		if err != nil {
-			return nil, err
+			return err
 		}
-		listedRevision, exists := entries[retry.DID]
-		if !exists || listedRevision != retry.ListedRevision {
-			// A frozen inventory can be discarded by the existing failed-job
-			// retry path. Never expose its old attempts as work for a new listing.
-			continue
+		if err := fn(retry); err != nil {
+			return err
 		}
-		if completedRevisionAtLeast(job.CompletedRepos[retry.DID], listedRevision) {
-			continue
+	}
+	return iter.Error()
+}
+
+// listed is false when the repository is not in the inventory; complete is true
+// when a completed key covers the listed revision.
+func frozenRepositoryResolution(r kvReader, jobID string, retry RepositoryRetry) (listedRevision string, listed, complete bool, err error) {
+	listedRevision, listed, err = readInventoryRevision(r, jobID, retry.DID)
+	if err != nil || !listed {
+		return "", false, false, err
+	}
+	completed, found, err := readCompletedRevision(r, jobID, retry.DID)
+	if err != nil {
+		return "", false, false, err
+	}
+	return listedRevision, true, found && completedRevisionAtLeast(completed, listedRevision), nil
+}
+
+func listFrozenRepositoryRetryRows(r kvReader, jobID string) ([]RepositoryRetry, error) {
+	out := make([]RepositoryRetry, 0)
+	err := forEachRepositoryRetryRow(r, jobID, func(retry RepositoryRetry) error {
+		listedRevision, listed, complete, err := frozenRepositoryResolution(r, jobID, retry)
+		if err != nil {
+			return err
+		}
+		// A frozen inventory can be discarded by the existing failed-job
+		// retry path. Never expose its old attempts as work for a new listing.
+		if !listed || listedRevision != retry.ListedRevision || complete {
+			return nil
 		}
 		out = append(out, retry)
-	}
-	if err := iter.Error(); err != nil {
-		return nil, err
-	}
-	return out, nil
+		return nil
+	})
+	return out, err
 }
 
 type diagnosticJobInput struct {
-	job                Job
-	completedRepos     map[string]string
-	completedRepoCount int
+	job Job
 }
 
 func captureDiagnosticJob(job Job) diagnosticJobInput {
-	completedRepoCount := len(job.CompletedRepos)
-	var completedRepos map[string]string
-	if job.TotalReposKnown && completedRepoCount > 0 {
-		completedRepos = make(map[string]string, completedRepoCount)
-		for did, revision := range job.CompletedRepos {
-			completedRepos[did] = revision
-		}
-	}
-	job.CompletedRepos = nil
-	job = clone(job)
-	return diagnosticJobInput{job: job, completedRepos: completedRepos, completedRepoCount: completedRepoCount}
+	return diagnosticJobInput{job: job.clone()}
 }
 
 // DiagnosticSnapshots captures matching job state and a Pebble read snapshot
@@ -643,7 +530,7 @@ func (m *Manager) DiagnosticSnapshots(jobIDs []string) ([]JobDiagnosticSnapshot,
 func deriveDiagnosticSnapshots(inputs []diagnosticJobInput, databaseSnapshot *pebble.Snapshot, now time.Time) ([]JobDiagnosticSnapshot, error) {
 	snapshots := make([]JobDiagnosticSnapshot, 0, len(inputs))
 	for _, input := range inputs {
-		snapshot, _, _, _, err := jobSnapshot(input, databaseSnapshot, now, false)
+		snapshot, _, _, err := jobSnapshot(input, databaseSnapshot, now, false)
 		if err != nil {
 			return nil, err
 		}
@@ -654,11 +541,11 @@ func deriveDiagnosticSnapshots(inputs []diagnosticJobInput, databaseSnapshot *pe
 
 func (m *Manager) StatusDiagnosticInputs() (map[string]bool, map[string]uint64, selection.Policy, []Job, []JobDiagnosticSnapshot, error) {
 	m.mu.Lock()
-	enabled, revisions, policy := clone(m.data.Sources), clone(m.data.SourceRevisions), m.policy.Current()
+	enabled, revisions, policy := maps.Clone(m.data.Sources), maps.Clone(m.data.SourceRevisions), m.policy.Current()
 	history := make([]Job, 0, len(m.data.Jobs))
 	inputs := make([]diagnosticJobInput, 0, len(m.data.Jobs))
 	for _, job := range m.data.Jobs {
-		history = append(history, clone(job))
+		history = append(history, job.clone())
 		inputs = append(inputs, captureDiagnosticJob(job))
 	}
 	databaseSnapshot, now := m.db.NewSnapshot(), time.Now().UTC()
@@ -685,22 +572,19 @@ func (m *Manager) captureDiagnosticInputs(jobIDs []string) ([]diagnosticJobInput
 	return inputs, m.db.NewSnapshot(), time.Now().UTC(), nil
 }
 
-func jobSnapshot(input diagnosticJobInput, databaseSnapshot *pebble.Snapshot, now time.Time, includeTerminalRetries bool) (JobDiagnosticSnapshot, inventory, map[string]RepositoryRetry, bool, error) {
+// Counts come from the progress record captured under the manager lock with
+// databaseSnapshot, so they match the keys read through it. Only the job's retry
+// rows are read, never the inventory. The bool reports whether the job has a
+// frozen inventory.
+func jobSnapshot(input diagnosticJobInput, databaseSnapshot *pebble.Snapshot, now time.Time, includeTerminalRetries bool) (JobDiagnosticSnapshot, map[string]RepositoryRetry, bool, error) {
 	snapshot := newJobDiagnosticSnapshot(input)
-	if !input.job.TotalReposKnown {
+	if !input.job.TotalReposKnown || !input.job.inventoryPresent {
 		return jobSnapshotWithoutInventory(snapshot, databaseSnapshot, now)
 	}
-	inv, found, err := readInventorySnapshot(databaseSnapshot, input.job.ID)
-	if err != nil {
-		return JobDiagnosticSnapshot{}, inventory{}, nil, false, err
+	if input.job.inventoryRepos != input.job.TotalRepos {
+		return JobDiagnosticSnapshot{}, nil, false, errors.New("invalid persisted job inventory count")
 	}
-	if !found {
-		return jobSnapshotWithoutInventory(snapshot, databaseSnapshot, now)
-	}
-	if len(inv.Entries) != input.job.TotalRepos {
-		return JobDiagnosticSnapshot{}, inventory{}, nil, false, errors.New("invalid persisted job inventory count")
-	}
-	return jobSnapshotWithInventory(input, snapshot, inv, databaseSnapshot, now, includeTerminalRetries)
+	return jobSnapshotWithInventory(input, snapshot, databaseSnapshot, now, includeTerminalRetries)
 }
 
 func newJobDiagnosticSnapshot(input diagnosticJobInput) JobDiagnosticSnapshot {
@@ -715,14 +599,14 @@ func newJobDiagnosticSnapshot(input diagnosticJobInput) JobDiagnosticSnapshot {
 	default:
 		diagnostics.Execution = JobExecutionStopped
 	}
-	return JobDiagnosticSnapshot{Job: input.job, CompletedRepos: input.completedRepoCount, Diagnostics: diagnostics}
+	return JobDiagnosticSnapshot{Job: input.job, CompletedRepos: input.job.CompletedRepos, Diagnostics: diagnostics}
 }
 
-func jobSnapshotWithoutInventory(snapshot JobDiagnosticSnapshot, databaseSnapshot *pebble.Snapshot, now time.Time) (JobDiagnosticSnapshot, inventory, map[string]RepositoryRetry, bool, error) {
+func jobSnapshotWithoutInventory(snapshot JobDiagnosticSnapshot, databaseSnapshot *pebble.Snapshot, now time.Time) (JobDiagnosticSnapshot, map[string]RepositoryRetry, bool, error) {
 	if snapshot.Job.State == Pending {
 		cooldown, found, err := readPDSCooldownSnapshot(databaseSnapshot, snapshot.Job.PDS)
 		if err != nil {
-			return JobDiagnosticSnapshot{}, inventory{}, nil, false, err
+			return JobDiagnosticSnapshot{}, nil, false, err
 		}
 		if found && cooldown.Until.After(now) {
 			snapshot.Diagnostics.Execution = JobExecutionWaiting
@@ -732,18 +616,18 @@ func jobSnapshotWithoutInventory(snapshot JobDiagnosticSnapshot, databaseSnapsho
 			snapshot.Diagnostics.Reason = "inventory"
 		}
 	}
-	return snapshot, inventory{}, nil, false, nil
+	return snapshot, nil, false, nil
 }
 
-func jobSnapshotWithInventory(input diagnosticJobInput, snapshot JobDiagnosticSnapshot, inv inventory, databaseSnapshot *pebble.Snapshot, now time.Time, includeTerminalRetries bool) (JobDiagnosticSnapshot, inventory, map[string]RepositoryRetry, bool, error) {
+func jobSnapshotWithInventory(input diagnosticJobInput, snapshot JobDiagnosticSnapshot, databaseSnapshot *pebble.Snapshot, now time.Time, includeTerminalRetries bool) (JobDiagnosticSnapshot, map[string]RepositoryRetry, bool, error) {
 	job := input.job
 	active := job.State == Pending || job.State == Running
 	var retries map[string]RepositoryRetry
 	if active || includeTerminalRetries {
 		var err error
-		retries, err = repositoryRetriesFromSnapshot(databaseSnapshot, job, input.completedRepos, inv)
+		retries, err = repositoryRetriesFromSnapshot(databaseSnapshot, job)
 		if err != nil {
-			return JobDiagnosticSnapshot{}, inventory{}, nil, false, err
+			return JobDiagnosticSnapshot{}, nil, false, err
 		}
 	}
 	var cooldown PDSCooldown
@@ -753,14 +637,14 @@ func jobSnapshotWithInventory(input diagnosticJobInput, snapshot JobDiagnosticSn
 		var err error
 		cooldown, found, err = readPDSCooldownSnapshot(databaseSnapshot, job.PDS)
 		if err != nil {
-			return JobDiagnosticSnapshot{}, inventory{}, nil, false, err
+			return JobDiagnosticSnapshot{}, nil, false, err
 		}
 		cooldownActive = found && cooldown.Until.After(now)
 	}
 
-	progress, err := projectInventoryProgress(job, inv, input.completedRepos, retries, cooldown, cooldownActive, now)
+	progress, err := projectInventoryProgress(job, retries, cooldown, cooldownActive, now)
 	if err != nil {
-		return JobDiagnosticSnapshot{}, inventory{}, nil, false, err
+		return JobDiagnosticSnapshot{}, nil, false, err
 	}
 	snapshot.CompletedRepos = progress.completed
 	snapshot.Diagnostics.UnresolvedRepos = intPointer(progress.unresolved)
@@ -775,7 +659,7 @@ func jobSnapshotWithInventory(input diagnosticJobInput, snapshot JobDiagnosticSn
 		snapshot.Diagnostics.Execution = JobExecutionWaiting
 		snapshot.Diagnostics.Reason = progress.earliestReason
 	}
-	return snapshot, inv, retries, true, nil
+	return snapshot, retries, true, nil
 }
 
 type inventoryProgress struct {
@@ -787,29 +671,20 @@ type inventoryProgress struct {
 	earliestReason string
 }
 
-func projectInventoryProgress(job Job, inv inventory, completed map[string]string, retries map[string]RepositoryRetry, cooldown PDSCooldown, cooldownActive bool, now time.Time) (inventoryProgress, error) {
-	var progress inventoryProgress
+// A repository without a retry row is ready and all of them become eligible
+// together, so one stand-in represents them. retries holds only rows of
+// unresolved repositories.
+func projectInventoryProgress(job Job, retries map[string]RepositoryRetry, cooldown PDSCooldown, cooldownActive bool, now time.Time) (inventoryProgress, error) {
+	progress := inventoryProgress{completed: job.coveredRepos, unresolved: job.inventoryRepos - job.coveredRepos}
 	active := job.State == Pending || job.State == Running
-	for did, listedRevision := range inv.Entries {
-		if completedRevisionAtLeast(completed[did], listedRevision) {
-			progress.completed++
-			continue
-		}
-		progress.unresolved++
-		retry, found := retries[did]
-		if !found {
-			retry.State = RepositoryRetryReady
-		}
+	consider := func(retry RepositoryRetry) error {
 		trackRepositoryRetry(&progress, retry, active, now)
 		if job.State != Pending {
-			continue
+			return nil
 		}
 		due, reason, eligible, err := pendingRepositoryDeadline(retry, now)
-		if err != nil {
-			return inventoryProgress{}, err
-		}
-		if !eligible {
-			continue
+		if err != nil || !eligible {
+			return err
 		}
 		if cooldownActive && cooldown.Until.After(due) {
 			due = cooldown.Until
@@ -818,6 +693,17 @@ func projectInventoryProgress(job Job, inv inventory, completed map[string]strin
 		if earlierRepositoryWork(&progress, due, reason) {
 			progress.earliestWork = due
 			progress.earliestReason = reason
+		}
+		return nil
+	}
+	for _, retry := range retries {
+		if err := consider(retry); err != nil {
+			return inventoryProgress{}, err
+		}
+	}
+	if progress.unresolved > len(retries) {
+		if err := consider(RepositoryRetry{State: RepositoryRetryReady}); err != nil {
+			return inventoryProgress{}, err
 		}
 	}
 	return progress, nil
@@ -862,46 +748,14 @@ func earlierRepositoryWork(progress *inventoryProgress, due time.Time, reason st
 	return progress.earliestWork.IsZero() || due.Before(progress.earliestWork) || due.Equal(progress.earliestWork) && reason == "pds_cooldown"
 }
 
-func readInventorySnapshot(databaseSnapshot *pebble.Snapshot, jobID string) (inventory, bool, error) {
-	value, closer, err := databaseSnapshot.Get(jobInventoryKey(jobID))
-	if errors.Is(err, store.ErrNotFound) {
-		return inventory{}, false, nil
-	}
-	if err != nil {
-		return inventory{}, false, err
-	}
-	defer closer.Close()
-	var inv inventory
-	if err := json.Unmarshal(value, &inv); err != nil || inv.Entries == nil {
-		return inventory{}, true, errors.New("invalid persisted job inventory")
-	}
-	return inv, true, nil
-}
-
-func repositoryRetriesFromSnapshot(databaseSnapshot *pebble.Snapshot, job Job, completed map[string]string, inv inventory) (map[string]RepositoryRetry, error) {
-	prefix := repositoryRetryJobPrefix(job.ID)
-	iter, err := databaseSnapshot.NewIter(&pebble.IterOptions{LowerBound: prefix, UpperBound: store.PrefixUpperBound(prefix)})
+func repositoryRetriesFromSnapshot(databaseSnapshot *pebble.Snapshot, job Job) (map[string]RepositoryRetry, error) {
+	rows, err := listFrozenRepositoryRetryRows(databaseSnapshot, job.ID)
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = iter.Close() }()
-	out := make(map[string]RepositoryRetry)
-	for iter.First(); iter.Valid(); iter.Next() {
-		retry, err := decodePersistedRepositoryRetry(job.ID, prefix, iter.Key(), iter.Value())
-		if err != nil {
-			return nil, err
-		}
-		listedRevision, exists := inv.Entries[retry.DID]
-		if !exists || listedRevision != retry.ListedRevision {
-			continue
-		}
-		if completedRevisionAtLeast(completed[retry.DID], listedRevision) {
-			continue
-		}
+	out := make(map[string]RepositoryRetry, len(rows))
+	for _, retry := range rows {
 		out[retry.DID] = retry
-	}
-	if err := iter.Error(); err != nil {
-		return nil, err
 	}
 	return out, nil
 }
@@ -1075,9 +929,8 @@ func (m *Manager) repositoryFailureCooldownLocked(pds string, pdsCooldownUntil *
 
 // CheckpointRepository records archive-backed completion after the caller's
 // archive write succeeds. listedRevision must match the frozen inventory;
-// completedRevision may be newer and is stored in CompletedRepos. The job
-// checkpoint and retry-row deletion commit in one synced batch, with
-// CompletedRepos remaining the only completion authority.
+// completedRevision may be newer. The completed key, the retry-row deletion and
+// the job's progress commit in one synced batch, so counters are exact on return.
 func (m *Manager) CheckpointRepository(jobID, did, listedRevision, completedRevision, cursor string) error {
 	return m.checkpointRepository(jobID, did, listedRevision, completedRevision, cursor, nil)
 }
@@ -1120,57 +973,22 @@ func (m *Manager) checkpointRepository(jobID, did, listedRevision, completedRevi
 	if current.State != RepositoryRetryInFlight {
 		return ErrConflict
 	}
-	completion := repositoryCompletion{
-		JobID:             jobID,
-		DID:               did,
-		ListedRevision:    frozenRevision,
-		CompletedRevision: completedRevision,
-		Generation:        job.AcquisitionGeneration,
-		Cursor:            cursor,
-		At:                time.Now().UTC(),
-	}
-	if records != nil {
-		count := *records
-		completion.Records = &count
-	}
-	encoded, err := json.Marshal(completion)
-	if err != nil {
-		return err
-	}
-	// A constant-size journal row replaces the full job-state rewrite; the
-	// row and the retry-row deletion still commit in one synced batch.
+	// One synced batch; nothing proportional to the inventory is read or written.
 	batch := m.db.NewBatch()
 	defer func() { _ = batch.Close() }()
-	if err := batch.Set(repositoryCompletionKey(jobID, did), encoded, nil); err != nil {
+	_, alreadyCompleted, err := m.stageCompletion(batch, &job, did, completedRevision)
+	if err != nil {
 		return err
 	}
 	if err := batch.Delete(repositoryRetryKey(jobID, did), nil); err != nil {
 		return err
 	}
-	// Count the row before committing: a commit that reports failure may
-	// still have written it, and over-counting costs only a range delete.
-	m.completionJournalRows++
-	if err := m.db.Commit(batch, store.SyncWrites); err != nil {
-		return err
-	}
-	applyCompletion(&job, completion)
-	m.data.Jobs[jobID] = job
-	m.signalScheduler()
-	return nil
+	applyCompletion(&job, cursor, time.Now().UTC(), records, alreadyCompleted)
+	return m.commitProgress(batch, job)
 }
 
 func (m *Manager) repositoryRetryDeleteKeysLocked(jobID string, unresolvedOnly bool) ([][]byte, error) {
 	prefix := repositoryRetryJobPrefix(jobID)
-	var entries map[string]string
-	var err error
-	var job Job
-	if unresolvedOnly {
-		job = m.data.Jobs[jobID]
-		entries, err = m.frozenInventoryLocked(jobID)
-		if err != nil {
-			return nil, err
-		}
-	}
 	iter, err := m.db.NewIter(&pebble.IterOptions{LowerBound: prefix, UpperBound: store.PrefixUpperBound(prefix)})
 	if err != nil {
 		return nil, err
@@ -1188,11 +1006,11 @@ func (m *Manager) repositoryRetryDeleteKeysLocked(jobID string, unresolvedOnly b
 			return nil, errors.New("invalid persisted repository retry state")
 		}
 		if unresolvedOnly {
-			listedRevision, exists := entries[retry.DID]
-			if !exists || listedRevision != retry.ListedRevision || retry.State != RepositoryRetryUnresolved {
-				continue
+			resettable, err := m.retryIsResettable(jobID, retry)
+			if err != nil {
+				return nil, err
 			}
-			if _, complete := job.CompletedRepos[retry.DID]; complete {
+			if !resettable {
 				continue
 			}
 		}
@@ -1202,6 +1020,19 @@ func (m *Manager) repositoryRetryDeleteKeysLocked(jobID string, unresolvedOnly b
 		return nil, err
 	}
 	return deletes, nil
+}
+
+// retryIsResettable reports whether retry is an unresolved row of the current
+// listing whose listed revision no completion covers.
+func (m *Manager) retryIsResettable(jobID string, retry RepositoryRetry) (bool, error) {
+	if retry.State != RepositoryRetryUnresolved {
+		return false, nil
+	}
+	listedRevision, listed, complete, err := frozenRepositoryResolution(m.db, jobID, retry)
+	if err != nil {
+		return false, err
+	}
+	return listed && listedRevision == retry.ListedRevision && !complete, nil
 }
 
 // ResetUnresolvedRepositoryRetries deletes only unresolved rows for an eligible
@@ -1293,12 +1124,11 @@ func (m *Manager) repositoryCoordinateLocked(jobID, did string) (Job, string, er
 	if !job.TotalReposKnown && job.Reason != ReasonRepositoryRecovery {
 		return Job{}, "", ErrConflict
 	}
-	entries, err := m.frozenInventoryLocked(jobID)
+	listedRevision, listed, err := readInventoryRevision(m.db, jobID, did)
 	if err != nil {
 		return Job{}, "", err
 	}
-	listedRevision, ok := entries[did]
-	if !ok {
+	if !listed {
 		return Job{}, "", ErrConflict
 	}
 	if _, err := atmos.ParseTID(listedRevision); err != nil {
@@ -1309,10 +1139,15 @@ func (m *Manager) repositoryCoordinateLocked(jobID, did string) (Job, string, er
 
 func (m *Manager) repositoryRetryLocked(job Job, did, listedRevision string) (RepositoryRetry, error) {
 	base := RepositoryRetry{JobID: job.ID, DID: did, ListedRevision: listedRevision, State: RepositoryRetryReady}
-	// A retry restarts the inventory but keeps CompletedRepos, and only a complete
-	// rediscovery prunes completions older than the listing. Compare revisions so
-	// a newer listed revision is retried rather than reported as complete.
-	if completedRevisionAtLeast(job.CompletedRepos[did], listedRevision) {
+	// A retry restarts the inventory but keeps completed repositories, and only a
+	// complete rediscovery prunes completions older than the listing. Compare
+	// revisions so a newer listed revision is retried rather than reported as
+	// complete.
+	completed, found, err := readCompletedRevision(m.db, job.ID, did)
+	if err != nil {
+		return RepositoryRetry{}, err
+	}
+	if found && completedRevisionAtLeast(completed, listedRevision) {
 		base.State = RepositoryRetryComplete
 		return base, nil
 	}
@@ -1373,11 +1208,7 @@ func (m *Manager) pendingJobDueLocked(job Job, now time.Time) (time.Time, bool, 
 	if !job.TotalReposKnown && (job.Reason != ReasonRepositoryRecovery || job.EnumeratedRepos+len(job.RecoveryDiscoveryFailures) < len(job.RecoveryDIDs)) {
 		return applyPDSCooldown(now, cooldown, coolingDown), true, nil
 	}
-	entries, err := m.peekInventoryLocked(job.ID)
-	if err != nil {
-		return time.Time{}, false, err
-	}
-	retries, err := m.pendingRepositoryRetryRowsLocked(job, entries)
+	retries, err := m.pendingRepositoryRetryRowsLocked(job)
 	if err != nil {
 		return time.Time{}, false, err
 	}
@@ -1385,7 +1216,7 @@ func (m *Manager) pendingJobDueLocked(job Job, now time.Time) (time.Time, bool, 
 	if err != nil {
 		return time.Time{}, false, err
 	}
-	if dueNow || pendingInventoryHasImplicitReady(job, entries, retries) {
+	if dueNow || pendingInventoryHasImplicitReady(job, retries) {
 		return applyPDSCooldown(now, cooldown, coolingDown), true, nil
 	}
 	if earliest.IsZero() {
@@ -1396,35 +1227,22 @@ func (m *Manager) pendingJobDueLocked(job Job, now time.Time) (time.Time, bool, 
 	return applyPDSCooldown(earliest, cooldown, coolingDown), true, nil
 }
 
-func (m *Manager) pendingRepositoryRetryRowsLocked(job Job, entries map[string]string) ([]RepositoryRetry, error) {
-	prefix := repositoryRetryJobPrefix(job.ID)
-	iter, err := m.db.NewIter(&pebble.IterOptions{LowerBound: prefix, UpperBound: store.PrefixUpperBound(prefix)})
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = iter.Close() }()
+func (m *Manager) pendingRepositoryRetryRowsLocked(job Job) ([]RepositoryRetry, error) {
 	var retries []RepositoryRetry
-	for iter.First(); iter.Valid(); iter.Next() {
-		retry, err := decodePersistedRepositoryRetry(job.ID, prefix, iter.Key(), iter.Value())
-		if err != nil {
-			return nil, err
-		}
-		listedRevision, exists := entries[retry.DID]
-		if !exists {
-			continue
+	err := forEachRepositoryRetryRow(m.db, job.ID, func(retry RepositoryRetry) error {
+		listedRevision, listed, complete, err := frozenRepositoryResolution(m.db, job.ID, retry)
+		if err != nil || !listed {
+			return err
 		}
 		if listedRevision != retry.ListedRevision {
-			return nil, ErrConflict
+			return ErrConflict
 		}
-		if completedRevisionAtLeast(job.CompletedRepos[retry.DID], listedRevision) {
-			continue
+		if !complete {
+			retries = append(retries, retry)
 		}
-		retries = append(retries, retry)
-	}
-	if err := iter.Error(); err != nil {
-		return nil, err
-	}
-	return retries, nil
+		return nil
+	})
+	return retries, err
 }
 
 func pendingRetryDeadline(retries []RepositoryRetry, now time.Time) (time.Time, bool, error) {
@@ -1448,20 +1266,10 @@ func pendingRetryDeadline(retries []RepositoryRetry, now time.Time) (time.Time, 
 	return earliest, false, nil
 }
 
-func pendingInventoryHasImplicitReady(job Job, entries map[string]string, retries []RepositoryRetry) bool {
-	retryDIDs := make(map[string]struct{}, len(retries))
-	for _, retry := range retries {
-		retryDIDs[retry.DID] = struct{}{}
-	}
-	for did, listedRevision := range entries {
-		if completedRevisionAtLeast(job.CompletedRepos[did], listedRevision) {
-			continue
-		}
-		if _, found := retryDIDs[did]; !found {
-			return true
-		}
-	}
-	return false
+// Every retry row belongs to a distinct unresolved repository, so a surplus of
+// unresolved repositories means some have no row and are ready.
+func pendingInventoryHasImplicitReady(job Job, retries []RepositoryRetry) bool {
+	return job.inventoryRepos-job.coveredRepos > len(retries)
 }
 
 func applyPDSCooldown(deadline time.Time, cooldown PDSCooldown, coolingDown bool) time.Time {
@@ -1568,7 +1376,7 @@ func (m *Manager) commitRepositoryRetryBatch(next data, persistJob bool, retry *
 			return err
 		}
 	}
-	if err := m.commitBatch(batch, persistJob); err != nil {
+	if err := m.commitBatch(batch); err != nil {
 		return err
 	}
 	if persistJob {

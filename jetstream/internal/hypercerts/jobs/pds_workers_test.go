@@ -3,7 +3,6 @@ package jobs
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"net/http"
@@ -56,7 +55,7 @@ func requireJobState(t *testing.T, m *Manager, jobID string, state State, timeou
 func requireCompleteEvidence(t *testing.T, job Job, repos int) {
 	t.Helper()
 	require.Equal(t, Complete, job.State)
-	require.Len(t, job.CompletedRepos, repos)
+	require.Equal(t, repos, job.CompletedRepos)
 	require.NotNil(t, job.Evidence)
 	require.Equal(t, repos, job.Evidence.Scanned, "every repository is counted exactly once")
 	require.Equal(t, repos, job.Evidence.Matching+job.Evidence.NoMatch)
@@ -301,9 +300,7 @@ func (f *checkpointCommitFault) BeforeWrite(op store.WriteOp, keys [][]byte) err
 		return nil
 	}
 	for _, key := range keys {
-		// The journal range delete starts at the bare prefix; only a
-		// checkpoint row has a key below it.
-		if len(key) > len(repositoryCompletionPrefix) && bytes.HasPrefix(key, []byte(repositoryCompletionPrefix)) {
+		if bytes.HasPrefix(key, []byte(completedKeyPrefix)) {
 			if f.seen.Add(1) == f.ordinal {
 				f.mu.Lock()
 				f.failed = append([]byte(nil), key...)
@@ -320,18 +317,31 @@ func (f *checkpointCommitFault) failedDID(t *testing.T, jobID string) string {
 	t.Helper()
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	encoded, ok := strings.CutPrefix(string(f.failed), repositoryCompletionPrefix+jobID+"/")
+	did, ok := strings.CutPrefix(string(f.failed), completedKeyPrefix+jobID+"/")
 	require.True(t, ok, "a checkpoint batch failed")
-	did, err := base64.RawURLEncoding.DecodeString(encoded)
-	require.NoError(t, err)
-	return string(did)
+	return did
 }
 
 func TestPDSProcessorRepoWorkersResumeAfterCrash(t *testing.T) {
 	const repos = 40
 	const workers = 8
+	// The crashed state is also reopened as an older release saved it, to prove
+	// the conversion keeps every checkpoint and the interrupted attempts.
+	type crashCase struct {
+		point  crashPoint
+		legacy bool
+	}
+	var cases []crashCase
 	for _, point := range []crashPoint{crashAfterAttemptBegins, crashAfterReconcile, crashAfterCheckpoint} {
-		t.Run(string(point), func(t *testing.T) {
+		cases = append(cases, crashCase{point, false}, crashCase{point, true})
+	}
+	for _, c := range cases {
+		point := c.point
+		name := string(point)
+		if c.legacy {
+			name += "/migrated_from_legacy_state"
+		}
+		t.Run(name, func(t *testing.T) {
 			fixture := newLatencyFixture(t, repos, 5*time.Millisecond, 0, 0)
 			dir := t.TempDir()
 			injected := errors.New("injected checkpoint loss")
@@ -409,7 +419,7 @@ func TestPDSProcessorRepoWorkersResumeAfterCrash(t *testing.T) {
 			lostCheckpointDID := ""
 			if point == crashAfterReconcile {
 				lostCheckpointDID = fault.failedDID(t, job.ID)
-				require.NotContains(t, beforeCrash.CompletedRepos, lostCheckpointDID)
+				require.NotContains(t, completedRepos(t, m, beforeCrash.ID), lostCheckpointDID)
 				require.True(t, interrupted[lostCheckpointDID], "the lost checkpoint leaves its attempt in flight")
 				require.EqualValues(t, 1, fixture.reconciledByDID[fixture.byDID[lostCheckpointDID]].Load(), "the archive write landed before the checkpoint was lost")
 			}
@@ -417,13 +427,18 @@ func TestPDSProcessorRepoWorkersResumeAfterCrash(t *testing.T) {
 			for index := range requestsBeforeCrash {
 				requestsBeforeCrash[index] = fixture.getRepoByDID[index].Load()
 			}
+			completedBeforeCrash := completedRepos(t, m, job.ID)
+			if c.legacy {
+				writeLegacyLayout(t, m, db)
+			}
 			require.NoError(t, db.Close())
 
 			m, db = newManager(t, dir)
 			defer db.Close()
 			restored, err := m.Get(job.ID)
 			require.NoError(t, err)
-			require.Equal(t, beforeCrash.CompletedRepos, restored.CompletedRepos, "every journaled checkpoint survives the crash")
+			require.Equal(t, beforeCrash.CompletedRepos, restored.CompletedRepos)
+			require.Equal(t, completedBeforeCrash, completedRepos(t, m, job.ID), "every checkpoint survives the crash")
 			require.Equal(t, beforeCrash.Evidence, restored.Evidence)
 			var attemptsMu sync.Mutex
 			retriedAttempts := map[string]int{}
@@ -445,7 +460,7 @@ func TestPDSProcessorRepoWorkersResumeAfterCrash(t *testing.T) {
 			resumed.stop(t)
 			requireCompleteEvidence(t, completed, repos)
 			for index, fixtureRepo := range fixture.repos {
-				if _, done := beforeCrash.CompletedRepos[fixtureRepo.did]; done {
+				if _, done := completedBeforeCrash[fixtureRepo.did]; done {
 					require.Equal(t, requestsBeforeCrash[index], fixture.getRepoByDID[index].Load(), "checkpointed %s is not downloaded again", fixtureRepo.did)
 				}
 				require.Positive(t, fixture.getRepoByDID[index].Load(), "%s is not skipped", fixtureRepo.did)
@@ -454,7 +469,7 @@ func TestPDSProcessorRepoWorkersResumeAfterCrash(t *testing.T) {
 				index := fixture.byDID[lostCheckpointDID]
 				require.EqualValues(t, 2, fixture.getRepoByDID[index].Load(), "the repository whose checkpoint was lost is downloaded again")
 				require.EqualValues(t, 2, fixture.reconciledByDID[index].Load(), "and reconciled again")
-				require.Contains(t, completed.CompletedRepos, lostCheckpointDID)
+				require.Contains(t, completedRepos(t, m, completed.ID), lostCheckpointDID)
 			}
 			attemptsMu.Lock()
 			defer attemptsMu.Unlock()
@@ -502,8 +517,8 @@ func TestPDSProcessorRepoWorkersProgressInvariants(t *testing.T) {
 					return err
 				}
 				evidence := current.Evidence
-				if evidence.Matching+evidence.NoMatch != evidence.Scanned || evidence.Scanned != len(current.CompletedRepos) {
-					return fmt.Errorf("evidence %+v disagrees with %d completed repositories", *evidence, len(current.CompletedRepos))
+				if evidence.Matching+evidence.NoMatch != evidence.Scanned || evidence.Scanned != current.CompletedRepos {
+					return fmt.Errorf("evidence %+v disagrees with %d completed repositories", *evidence, current.CompletedRepos)
 				}
 				time.Sleep(time.Millisecond)
 			}
@@ -567,7 +582,7 @@ func TestPDSProcessorRepoWorkersStopOnCancellation(t *testing.T) {
 			requests := fixture.getRepoTotal.Load()
 			require.Never(t, func() bool {
 				current, err := m.Get(job.ID)
-				if err != nil || len(current.CompletedRepos) != len(canceled.CompletedRepos) || fixture.reconciled.Load() != reconciled {
+				if err != nil || current.CompletedRepos != canceled.CompletedRepos || fixture.reconciled.Load() != reconciled {
 					return true
 				}
 				// Only a policy change schedules successor work for this PDS.
