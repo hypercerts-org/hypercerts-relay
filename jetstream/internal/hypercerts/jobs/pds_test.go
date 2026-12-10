@@ -80,6 +80,7 @@ func TestPDSProcessorCountsOneResumableInventory(t *testing.T) {
 	pageTwoAttempts := 0
 	pds := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		require.Equal(t, "/xrpc/com.atproto.sync.listRepos", r.URL.Path)
+		require.Equal(t, "1000", r.URL.Query().Get("limit"), "listRepos requests the lexicon's largest page")
 		gotCursor := r.URL.Query().Get("cursor")
 		mu.Lock()
 		cursors = append(cursors, gotCursor)
@@ -202,7 +203,7 @@ func TestPDSProcessorSkipsCompletedRevisionNewerThanFrozenListing(t *testing.T) 
 	cancel()
 	require.ErrorIs(t, <-done, context.Canceled)
 	completed := mustGetJob(t, m, job.ID)
-	require.Equal(t, completedRevision, completed.CompletedRepos[did])
+	require.Equal(t, completedRevision, completedRepos(t, m, completed.ID)[did])
 	require.Equal(t, 1, completed.TotalRepos)
 	require.Equal(t, int64(1), listReposAttempts.Load())
 	require.Zero(t, getRepoAttempts.Load(), "a checkpoint newer than the frozen listing already resolves that coordinate")
@@ -604,8 +605,8 @@ func TestPDSProcessorPermanentRejectionDoesNotAdvanceMultiPageInventory(t *testi
 	final := m.List()[0]
 	require.Equal(t, Failed, final.State, "the rejected coordinate keeps coverage incomplete")
 	require.Equal(t, "invalid_repository", final.ErrorCode)
-	require.Equal(t, commitB.Rev, final.CompletedRepos[didB], "later safe repository work must still be archived")
-	require.NotContains(t, final.CompletedRepos, did)
+	require.Equal(t, commitB.Rev, completedRepos(t, m, final.ID)[didB], "later safe repository work must still be archived")
+	require.NotContains(t, completedRepos(t, m, final.ID), did)
 	require.Equal(t, int64(2), downloads.Load(), "the rejected coordinate and safe later coordinate are each downloaded once")
 	require.Equal(t, int64(1), reconciled.Load())
 	mu.Lock()
@@ -793,7 +794,7 @@ func TestPDSProcessorSizeLimitedCARIsUnresolvedUntilExplicitRetry(t *testing.T) 
 	require.Equal(t, int64(2), getRepoAttempts.Load(), "explicit Retry reacquires the same frozen coordinate")
 	require.Equal(t, int64(1), reconciled.Load())
 	require.Empty(t, m.ListSnapshotRejections())
-	require.Equal(t, commit.Rev, completed.CompletedRepos[did])
+	require.Equal(t, commit.Rev, completedRepos(t, m, completed.ID)[did])
 }
 
 func TestPDSProcessorRestartConsumesInterruptedAttemptBeforeRequestingAgain(t *testing.T) {
@@ -929,7 +930,7 @@ func TestPDSProcessorRetriesCleanBoundaryEOFWithMissingReachableBlock(t *testing
 	require.Equal(t, int64(2), getRepoAttempts.Load(), "a clean EOF at a block boundary must retry missing reachable CAR data")
 	require.Equal(t, int64(1), reconciled.Load())
 	require.Empty(t, m.ListSnapshotRejections(), "boundary-truncated CAR data is transient, not a permanent rejection")
-	require.Equal(t, commit.Rev, completed.CompletedRepos[did])
+	require.Equal(t, commit.Rev, completedRepos(t, m, completed.ID)[did])
 }
 
 func TestPDSProcessorRetriesTransientGetRepoFailureAndCompletes(t *testing.T) {
@@ -1009,7 +1010,7 @@ func TestPDSProcessorRetriesTransientGetRepoFailureAndCompletes(t *testing.T) {
 	require.Equal(t, Complete, completed.State, "a transient getRepo failure should recover within this attempt")
 	require.Equal(t, int64(3), getRepoAttempts.Load())
 	require.Equal(t, int64(1), reconciled.Load())
-	require.Equal(t, commit.Rev, completed.CompletedRepos[did])
+	require.Equal(t, commit.Rev, completedRepos(t, m, completed.ID)[did])
 	attemptsMu.Lock()
 	observedAttempts := append([]time.Time(nil), attemptTimes...)
 	attemptsMu.Unlock()
@@ -1105,7 +1106,7 @@ func TestPDSProcessorRetryExhaustionPreservesEarlierRepositoryProgress(t *testin
 	require.Equal(t, "repository_unavailable", incomplete.ErrorCode)
 	require.True(t, incomplete.TotalReposKnown)
 	require.Equal(t, 3, incomplete.TotalRepos)
-	require.Equal(t, map[string]string{didA: commit.Rev, didC: commitC.Rev}, incomplete.CompletedRepos,
+	require.Equal(t, map[string]string{didA: commit.Rev, didC: commitC.Rev}, completedRepos(t, m, incomplete.ID),
 		"a repeatedly failing repository must not block later safe work or acknowledge its own coverage")
 	require.Equal(t, int64(1), didAAttempts.Load())
 	require.Equal(t, int64(3), didBAttempts.Load())
@@ -1573,7 +1574,7 @@ func TestPDSProcessorDoesNotWarnWhenOutcomePersistenceFails(t *testing.T) {
 	const did = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa"
 	const revision = "3l3qo2vutsw2b"
 	injected := errors.New("injected terminal outcome checkpoint failure")
-	fault := &store.KeyPrefixFault{Prefix: []byte(stateKey), Op: store.WriteOpSet, Ordinal: 3, Err: injected}
+	fault := &store.KeyPrefixFault{Prefix: []byte(stateKey), Op: store.WriteOpBatchCommit, Ordinal: 3, Err: injected}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/xrpc/com.atproto.sync.listRepos":
@@ -1687,7 +1688,7 @@ func TestPDSProcessorRejectionWritePrecedesOutcome(t *testing.T) {
 	defer pds.Close()
 
 	injected := errors.New("injected terminal outcome checkpoint failure")
-	fault := &store.KeyPrefixFault{Prefix: []byte(stateKey), Op: store.WriteOpSet, Ordinal: 4, Err: injected}
+	fault := &store.KeyPrefixFault{Prefix: []byte(stateKey), Op: store.WriteOpBatchCommit, Ordinal: 4, Err: injected}
 	dir := t.TempDir()
 	m, db := newManagerWithOptions(t, dir, store.WithFaultInjector(fault))
 	job, err := m.AddSource(pds.URL)
@@ -1837,15 +1838,4 @@ func assertJobFailureJSON(t *testing.T, encoded []byte, category string, httpSta
 	require.Equal(t, httpStatus, job.LastFailure.HTTPStatus)
 	require.False(t, job.LastFailure.FailedAt.IsZero())
 	return job.LastFailure
-}
-
-func primeCompletedRepos(t *testing.T, m *Manager, id string, repos map[string]string) {
-	t.Helper()
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	next := clone(m.data)
-	job := next.Jobs[id]
-	job.CompletedRepos = repos
-	next.Jobs[id] = job
-	require.NoError(t, m.commit(next))
 }

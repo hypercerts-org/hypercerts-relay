@@ -514,15 +514,19 @@ func TestLegacyKnownTotalJobWithoutInventoryRemainsReadable(t *testing.T) {
 	require.ErrorIs(t, <-done, context.Canceled)
 	require.NoError(t, db.Close())
 
-	db, err = store.Open(dir, nil)
-	require.NoError(t, err)
+	reopen := func() *Handler {
+		db, err = store.Open(dir, nil)
+		require.NoError(t, err)
+		policy, err = selection.Open(db, []string{"app.bsky.feed.post"})
+		require.NoError(t, err)
+		manager, err = jobs.Open(db, policy)
+		require.NoError(t, err)
+		h, err := New(testToken, manager, policy)
+		require.NoError(t, err)
+		return h
+	}
+	h := reopen()
 	t.Cleanup(func() { require.NoError(t, db.Close()) })
-	policy, err = selection.Open(db, []string{"app.bsky.feed.post"})
-	require.NoError(t, err)
-	manager, err = jobs.Open(db, policy)
-	require.NoError(t, err)
-	h, err := New(testToken, manager, policy)
-	require.NoError(t, err)
 
 	detail := request(h, "GET", "/jobs/"+legacyJob.ID, "", testToken)
 	require.Equal(t, http.StatusOK, detail.Code)
@@ -562,9 +566,12 @@ func TestLegacyKnownTotalJobWithoutInventoryRemainsReadable(t *testing.T) {
 	repositoryDetails := request(h, "GET", "/jobs/"+legacyJob.ID+"/repositories?limit=10", "", testToken)
 	require.Equal(t, http.StatusConflict, repositoryDetails.Code)
 
-	// An absent legacy inventory is readable, but a present inventory whose
+	// A job without an inventory is readable, but a stored inventory whose
 	// count contradicts the durable total remains a persistence error.
-	require.NoError(t, db.Set([]byte("hypercerts/backfill-job-inventory/"+legacyJob.ID), []byte(`{"entries":{}}`), store.SyncWrites))
+	progress := `{"totalRepos":3,"totalReposKnown":true,"completedRepos":1,"inventoryPresent":true,"inventoryRepos":1}`
+	require.NoError(t, db.Set([]byte("hypercerts/backfill-job-progress/"+legacyJob.ID), []byte(progress), store.SyncWrites))
+	require.NoError(t, db.Close())
+	h = reopen()
 	corrupt := request(h, "GET", "/jobs/"+legacyJob.ID, "", testToken)
 	require.Equal(t, http.StatusInternalServerError, corrupt.Code)
 }
@@ -1291,7 +1298,9 @@ func TestAuthorizedRetryAfterRestartPreservesCompletedAcquisition(t *testing.T) 
 	runControlManagerUntilState(t, manager, processorFor(manager), job.ID, jobs.Incomplete)
 	beforeRestart, err := manager.Get(job.ID)
 	require.NoError(t, err)
-	require.Equal(t, map[string]string{didA: revisionA}, beforeRestart.CompletedRepos)
+	require.Equal(t, 1, beforeRestart.CompletedRepos)
+	requireRepositoryState(t, manager, job.ID, didA, jobs.RepositoryRetryComplete)
+	requireRepositoryState(t, manager, job.ID, didB, jobs.RepositoryRetryUnresolved)
 	require.Equal(t, int64(1), getRepoARequests.Load())
 	require.Equal(t, int64(3), getRepoBRequests.Load())
 	require.Equal(t, int64(1), reconciled.Load())
@@ -1302,8 +1311,8 @@ func TestAuthorizedRetryAfterRestartPreservesCompletedAcquisition(t *testing.T) 
 	restored, err := manager.Get(job.ID)
 	require.NoError(t, err)
 	require.Equal(t, jobs.Incomplete, restored.State)
-	require.Equal(t, map[string]string{didA: revisionA}, restored.CompletedRepos,
-		"Pebble reopen must retain the successful repository checkpoint")
+	require.Equal(t, 1, restored.CompletedRepos, "Pebble reopen must retain the successful repository checkpoint")
+	requireRepositoryState(t, manager, job.ID, didA, jobs.RepositoryRetryComplete)
 	require.Equal(t, http.StatusUnauthorized, request(handler, "POST", "/jobs/"+job.ID+"/retry", "", "invalid-token").Code)
 	require.Equal(t, jobs.Incomplete, mustGetControlJob(t, manager, job.ID).State,
 		"an unauthorized retry must not create another acquisition cycle")
@@ -1324,7 +1333,9 @@ func TestAuthorizedRetryAfterRestartPreservesCompletedAcquisition(t *testing.T) 
 	runControlManagerUntilState(t, manager, processorFor(manager), job.ID, jobs.Complete)
 	completed, err := manager.Get(job.ID)
 	require.NoError(t, err)
-	require.Equal(t, map[string]string{didA: revisionA, didB: revisionB}, completed.CompletedRepos)
+	require.Equal(t, 2, completed.CompletedRepos)
+	requireRepositoryState(t, manager, job.ID, didA, jobs.RepositoryRetryComplete)
+	requireRepositoryState(t, manager, job.ID, didB, jobs.RepositoryRetryComplete)
 	require.Equal(t, int64(1), listReposRequests.Load(), "the authorized retry uses the durable frozen inventory")
 	require.Equal(t, int64(1), getRepoARequests.Load(), "a checkpointed repository must not be downloaded a second time")
 	require.Equal(t, int64(4), getRepoBRequests.Load(), "the unresolved coordinate receives a fresh retry cycle")
@@ -1943,4 +1954,11 @@ func TestSnapshotsInStatesRechecksFilteredState(t *testing.T) {
 	unfiltered, ok := jobStateFilter("")
 	require.True(t, ok)
 	require.Equal(t, []string{"pending", "claimed", "finished"}, ids(snapshotsInStates(captured(), unfiltered)))
+}
+
+func requireRepositoryState(t *testing.T, manager *jobs.Manager, jobID, did string, state jobs.RepositoryRetryState) {
+	t.Helper()
+	retry, err := manager.GetRepositoryRetry(jobID, did)
+	require.NoError(t, err)
+	require.Equal(t, state, retry.State, did)
 }

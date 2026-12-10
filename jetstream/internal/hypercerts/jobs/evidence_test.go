@@ -2,8 +2,6 @@ package jobs
 
 import (
 	"context"
-	"encoding/json"
-	"github.com/bluesky-social/jetstream/internal/store"
 	"github.com/stretchr/testify/require"
 	"testing"
 	"time"
@@ -55,28 +53,6 @@ func TestAcquisitionEvidenceRestartAndIdempotency(t *testing.T) {
 func (m *Manager) persistEvidenceFailure(id string) error {
 	_, _, err := m.persistJobOutcome(context.Background(), id, &InputError{Code: "invalid_repository"})
 	return err
-}
-func TestLegacyPersistedJobKeepsUnknownEvidence(t *testing.T) {
-	dir := t.TempDir()
-	m, db := newManager(t, dir)
-	j, err := m.AddSource("https://pds.example")
-	require.NoError(t, err)
-	legacy := m.data
-	j = legacy.Jobs[j.ID]
-	j.Evidence = nil
-	j.State = Complete
-	j.CompletedRepos["did:plc:old"] = "revision"
-	legacy.Jobs[j.ID] = j
-	encoded, err := json.Marshal(legacy)
-	require.NoError(t, err)
-	require.NoError(t, db.Set([]byte(stateKey), encoded, store.SyncWrites))
-	require.NoError(t, db.Close())
-	m, db = newManager(t, dir)
-	defer db.Close()
-	old, err := m.Get(j.ID)
-	require.NoError(t, err)
-	require.Nil(t, old.Evidence)
-	require.Len(t, old.CompletedRepos, 1)
 }
 func TestAllNoMatchInventoryCompletes(t *testing.T) {
 	m, db := newManager(t, t.TempDir())

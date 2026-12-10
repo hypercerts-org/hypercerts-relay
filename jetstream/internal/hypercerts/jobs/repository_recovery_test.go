@@ -291,7 +291,7 @@ func TestSeedRecoveryInventoryIsRerunnable(t *testing.T) {
 func claimForSeed(t *testing.T, m *Manager, id string) Job {
 	t.Helper()
 	m.mu.Lock()
-	next := clone(m.data)
+	next := m.data.clone()
 	job := next.Jobs[id]
 	job.State = Running
 	sealed := true
@@ -308,7 +308,7 @@ func claimForSeed(t *testing.T, m *Manager, id string) Job {
 	return claimed
 }
 
-// A retry keeps CompletedRepos while restarting the inventory, and a partial
+// A retry keeps completed repositories while restarting the inventory, and a partial
 // rediscovery never prunes a stale completion. A DID completed at an older
 // revision must be retried at the newer listed revision; reporting it complete
 // makes the frozen-inventory runner stop with an invalid retry state.
@@ -326,14 +326,7 @@ func TestRepositoryRetryRetriesNewerRevisionAfterStaleCompletion(t *testing.T) {
 
 	setCompleted := func(rev string) {
 		t.Helper()
-		m.mu.Lock()
-		next := clone(m.data)
-		current := next.Jobs[job.ID]
-		current.CompletedRepos = map[string]string{recoveryDID1: rev}
-		next.Jobs[job.ID] = current
-		err := m.commit(next)
-		m.mu.Unlock()
-		require.NoError(t, err)
+		primeCompletedRepos(t, m, job.ID, map[string]string{recoveryDID1: rev})
 	}
 	setCompleted(olderRev)
 	// recoveryDID2 failed discovery, so the inventory stays partial.

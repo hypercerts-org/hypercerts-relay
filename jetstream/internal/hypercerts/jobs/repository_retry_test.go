@@ -395,7 +395,7 @@ func TestRepositoryCheckpointAndRetryStateCommitAtomically(t *testing.T) {
 	require.Equal(t, RepositoryRetryInFlight, inFlight.State)
 	currentJob, err = m.Get(job.ID)
 	require.NoError(t, err)
-	require.NotContains(t, currentJob.CompletedRepos, did)
+	require.NotContains(t, completedRepos(t, m, currentJob.ID), did)
 	require.Equal(t, beforeProgress, *currentJob.LastProgressAt, "failed checkpoint batch must not publish its timestamp")
 
 	require.NoError(t, m.CheckpointRepository(job.ID, did, "3l3qo2vutsw2b", "3l3qo2vutsw2c", "cursor"))
@@ -405,7 +405,7 @@ func TestRepositoryCheckpointAndRetryStateCommitAtomically(t *testing.T) {
 	require.Equal(t, "3l3qo2vutsw2b", complete.ListedRevision)
 	currentJob, err = m.Get(job.ID)
 	require.NoError(t, err)
-	require.Equal(t, "3l3qo2vutsw2c", currentJob.CompletedRepos[did])
+	require.Equal(t, "3l3qo2vutsw2c", completedRepos(t, m, currentJob.ID)[did])
 	require.NotNil(t, currentJob.LastProgressAt)
 	require.True(t, currentJob.LastProgressAt.After(beforeProgress), "successful repository checkpoint advances progress")
 	successfulProgress := *currentJob.LastProgressAt
@@ -460,6 +460,35 @@ func TestRepositoryRetryResetOnlyDeletesEligibleUnresolvedRows(t *testing.T) {
 	require.Empty(t, listed)
 }
 
+func TestRepositoryRetryResetIgnoresCompletionOlderThanListedRevision(t *testing.T) {
+	const (
+		did      = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa"
+		listed   = "3l3qo2vutsw2b"
+		older    = "3l3qo2vutsw2a"
+		didCover = "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb"
+	)
+	m, db := newManager(t, t.TempDir())
+	defer requireClose(t, db)
+	job, err := m.AddSource("https://pds.example")
+	require.NoError(t, err)
+	worker, _ := startRepositoryWorker(t, m, job.ID, map[string]string{did: listed, didCover: listed})
+	for _, d := range []string{did, didCover} {
+		_, err = m.BeginRepositoryAttempt(job.ID, d)
+		require.NoError(t, err)
+		_, err = m.RecordRepositoryFailure(job.ID, d, RepositoryRetryFailure{Category: RepositoryFailureUnknown, Stage: RepositoryFailureGetRepoBody}, nil, nil)
+		require.NoError(t, err)
+	}
+	worker.finishIncomplete(t, m, job.ID)
+	primeCompletedRepos(t, m, job.ID, map[string]string{did: older, didCover: listed})
+
+	reset, err := m.ResetUnresolvedRepositoryRetries(job.ID)
+	require.NoError(t, err)
+	require.Equal(t, 1, reset, "a completion below the listed revision does not cover the repository; one at it does")
+	ready, err := m.GetRepositoryRetry(job.ID, did)
+	require.NoError(t, err)
+	require.Equal(t, RepositoryRetryReady, ready.State)
+}
+
 func TestFailedJobRetryPreservesCompletedCoordinateAndResetsSameRevisionBudget(t *testing.T) {
 	const (
 		didComplete = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa"
@@ -488,7 +517,7 @@ func TestFailedJobRetryPreservesCompletedCoordinateAndResetsSameRevisionBudget(t
 	unchanged, err := m.Get(job.ID)
 	require.NoError(t, err)
 	require.Equal(t, Failed, unchanged.State)
-	require.Equal(t, map[string]string{didComplete: newerRev}, unchanged.CompletedRepos)
+	require.Equal(t, map[string]string{didComplete: newerRev}, completedRepos(t, m, unchanged.ID))
 	unresolved, err := m.GetRepositoryRetry(job.ID, didRetry)
 	require.NoError(t, err)
 	require.Equal(t, RepositoryRetryUnresolved, unresolved.State)
@@ -497,7 +526,7 @@ func TestFailedJobRetryPreservesCompletedCoordinateAndResetsSameRevisionBudget(t
 	require.NoError(t, m.Retry(job.ID))
 	retried, err := m.Get(job.ID)
 	require.NoError(t, err)
-	require.Equal(t, map[string]string{didComplete: newerRev}, retried.CompletedRepos,
+	require.Equal(t, map[string]string{didComplete: newerRev}, completedRepos(t, m, retried.ID),
 		"a failed retry refreshes inventory without discarding archive-backed checkpoints")
 	require.False(t, retried.TotalReposKnown)
 	require.Empty(t, retried.Cursor)
@@ -541,7 +570,7 @@ func TestIncompleteRetryAtomicallyResetsOnlyUnresolvedBudget(t *testing.T) {
 	unchanged, err := m.Get(job.ID)
 	require.NoError(t, err)
 	require.Equal(t, Incomplete, unchanged.State)
-	require.Equal(t, map[string]string{didComplete: newerRev}, unchanged.CompletedRepos)
+	require.Equal(t, map[string]string{didComplete: newerRev}, completedRepos(t, m, unchanged.ID))
 	stillUnresolved, err := m.GetRepositoryRetry(job.ID, didRetry)
 	require.NoError(t, err)
 	require.Equal(t, RepositoryRetryUnresolved, stillUnresolved.State)
@@ -551,7 +580,7 @@ func TestIncompleteRetryAtomicallyResetsOnlyUnresolvedBudget(t *testing.T) {
 	retried, err := m.Get(job.ID)
 	require.NoError(t, err)
 	require.Equal(t, Pending, retried.State)
-	require.Equal(t, map[string]string{didComplete: newerRev}, retried.CompletedRepos)
+	require.Equal(t, map[string]string{didComplete: newerRev}, completedRepos(t, m, retried.ID))
 	require.True(t, retried.TotalReposKnown, "incomplete retry resumes the frozen inventory")
 	completed, err := m.GetRepositoryRetry(job.ID, didComplete)
 	require.NoError(t, err)
@@ -672,6 +701,26 @@ func TestRepositoryDetailsSnapshotExpiryAndLRUEviction(t *testing.T) {
 	require.NoError(t, err, "the least-recently-used snapshot must remain available")
 	_, err = m.RepositoryDetails(jobIDs[1], cursors[1], 1)
 	require.ErrorIs(t, err, ErrRepositoryDetailsSnapshotExpired, "the least-recently-used cursor must expire on capacity eviction")
+}
+
+// An oversized job is refused from its counters: the undecodable retry row would
+// fail the request with a different error if it were read first.
+func TestRepositoryDetailsRefuseOversizedJobBeforeReadingRetryRows(t *testing.T) {
+	m, db := newManager(t, t.TempDir())
+	defer requireClose(t, db)
+	job, err := m.AddSource("https://oversized.example")
+	require.NoError(t, err)
+	entries := make(map[string]string, MaxRepositoryDetailsSnapshotRows+1)
+	for i := range MaxRepositoryDetailsSnapshotRows + 1 {
+		entries[scaleDID(i)] = journalRevision
+	}
+	worker, _ := startRepositoryWorker(t, m, job.ID, entries)
+	defer func() { _ = worker.stop() }()
+	require.NoError(t, db.Set(repositoryRetryKey(job.ID, scaleDID(0)), []byte("{"), store.SyncWrites))
+	worker.finishIncomplete(t, m, job.ID)
+
+	_, err = m.RepositoryDetails(job.ID, "", 1)
+	require.ErrorIs(t, err, ErrRepositoryDetailsSnapshotTooLarge)
 }
 
 func TestRepositoryDetailsAggregateRowLimitEvictsLeastRecentlyUsedSnapshot(t *testing.T) {

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net"
 	"net/url"
 	"slices"
@@ -36,6 +37,9 @@ const (
 )
 const stateKey = "hypercerts/backfill-jobs"
 const inventoryKeyPrefix = "hypercerts/backfill-job-inventory/"
+
+// stateVersion 2 stores inventory and completed repositories as per-DID keys.
+const stateVersion = 2
 
 const (
 	receiptRetryBase = time.Second
@@ -68,13 +72,16 @@ type AcquisitionEvidence struct {
 	LastProgressAt      time.Time `json:"lastProgressAt"`
 }
 
+// Fields tagged json:"-" are progress, kept in the job's progress record (see
+// jobProgress) rather than the job document. Per-repository state lives in
+// per-DID keys (state_keys.go).
 type Job struct {
-	LastProgressAt *time.Time  `json:"lastProgressAt,omitempty"`
+	LastProgressAt *time.Time  `json:"-"`
 	LastFailure    *JobFailure `json:"lastFailure,omitempty"`
 	// AcquisitionGeneration orders acquisition requests at an exact source/policy
 	// coordinate. Explicit retry advances it; claim/restart/outcomes do not.
 	AcquisitionGeneration uint64               `json:"acquisitionGeneration,omitempty"`
-	Evidence              *AcquisitionEvidence `json:"acquisitionEvidence,omitempty"`
+	Evidence              *AcquisitionEvidence `json:"-"`
 	FailureRepository     string               `json:"failureRepository,omitempty"`
 	ID                    string               `json:"id"`
 	PDS                   string               `json:"pds"`
@@ -82,16 +89,17 @@ type Job struct {
 	Reason                string               `json:"reason"`
 	// SourceRevision is the Relay lifecycle revision this job is allowed to
 	// acknowledge after it reaches its durable current-state boundary.
-	SourceRevision uint64            `json:"sourceRevision,omitempty"`
-	State          State             `json:"state"`
-	Attempts       int               `json:"attempts"`
-	CompletedRepos map[string]string `json:"completedRepos"`
+	SourceRevision uint64 `json:"sourceRevision,omitempty"`
+	State          State  `json:"state"`
+	Attempts       int    `json:"attempts"`
+	// CompletedRepos counts completed per-DID keys.
+	CompletedRepos int `json:"-"`
 	// EnumeratedRepos is the durable, non-public subtotal used to resume a
 	// single PDS inventory scan without re-counting earlier pages.
-	EnumeratedRepos int       `json:"enumeratedRepos"`
-	TotalRepos      int       `json:"totalRepos"`
-	TotalReposKnown bool      `json:"totalReposKnown"`
-	Cursor          string    `json:"cursor"`
+	EnumeratedRepos int       `json:"-"`
+	TotalRepos      int       `json:"-"`
+	TotalReposKnown bool      `json:"-"`
+	Cursor          string    `json:"-"`
 	ErrorCode       string    `json:"errorCode,omitempty"`
 	CreatedAt       time.Time `json:"createdAt"`
 	StartedAt       time.Time `json:"startedAt,omitempty"`
@@ -108,6 +116,13 @@ type Job struct {
 	ReceiptAttempts           int       `json:"receiptAttempts,omitempty"`
 	ReceiptRetryAt            time.Time `json:"receiptRetryAt,omitempty"`
 	ReceiptError              string    `json:"receiptError,omitempty"`
+
+	// Counters over the per-DID keys, kept exact by the batches that write them,
+	// so status and the scheduler never scan the inventory. inventoryPresent is
+	// false for a job that never wrote an inventory key.
+	inventoryPresent bool
+	inventoryRepos   int
+	coveredRepos     int
 }
 
 type JobFailure struct {
@@ -115,13 +130,6 @@ type JobFailure struct {
 	Category   string    `json:"category"`
 	HTTPStatus int       `json:"httpStatus,omitempty"`
 	FailedAt   time.Time `json:"failedAt"`
-}
-
-// inventory is kept under a per-job key instead of inside the job-state
-// document. It freezes one accepted listRepos traversal before repository
-// downloads begin, without making every page rewrite every other job.
-type inventory struct {
-	Entries map[string]string `json:"entries"`
 }
 
 // SnapshotRejection is durable, bounded non-payload metadata for a direct-PDS
@@ -148,6 +156,9 @@ const (
 // retries can acknowledge the same permanently invalid listed revision without
 // downloading or materializing it again.
 type data struct {
+	// Version is the storage layout; a document without one is legacy and Open
+	// migrates it.
+	Version            int                          `json:"version,omitempty"`
 	Actions            map[string]string            `json:"actions,omitempty"`
 	Requests           map[string]string            `json:"requests,omitempty"`
 	Initialized        bool                         `json:"initialized"`
@@ -177,16 +188,6 @@ type Manager struct {
 	receiptRunning            map[string]bool
 	receiptCancel             context.CancelFunc
 	receiptDone               chan struct{}
-
-	// frozenInventories caches decoded inventories of running jobs whose
-	// listing is complete, keyed by job ID. Entries are shared and never
-	// modified; every inventory write and job outcome drops the job's entry.
-	// Guarded by mu.
-	frozenInventories map[string]map[string]string
-	// completionJournalRows counts completion journal rows written since the
-	// last full job-state write. While nonzero, the next state write deletes
-	// the journal in the same batch. Guarded by mu.
-	completionJournalRows int
 }
 
 // ReceiptSender submits a completed job's bounded recovery coordinate to the
@@ -206,27 +207,34 @@ func Open(db *store.Store, policy *selection.Manager) (*Manager, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !found {
-		m.data = emptyData()
-		// Rows without a state document belong to no job; the first state
-		// write deletes them.
-		rows, err := m.replayCompletionJournal(&m.data)
-		if err != nil {
+	if found && persisted.Version < stateVersion {
+		// Release the decoded legacy document before the migration reads it again.
+		persisted = data{}
+		if err := migrateLegacyState(db); err != nil {
 			return nil, err
 		}
-		m.completionJournalRows = rows
+		if persisted, found, err = readPersistedData(db); err != nil {
+			return nil, err
+		}
+	}
+	if !found {
+		m.data = emptyData()
 		return m, nil
 	}
 	if err := restorePersistedData(&persisted); err != nil {
 		return nil, err
 	}
-	rows, err := m.replayCompletionJournal(&persisted)
-	if err != nil {
+	if err := loadJobProgress(db, &persisted); err != nil {
+		return nil, err
+	}
+	// Recovery restoration reads progress, so it runs after the progress records load.
+	if err := restoreRecoveryJobs(&persisted); err != nil {
+		return nil, err
+	}
+	if err := resumePersistedJobs(persisted.Jobs); err != nil {
 		return nil, err
 	}
 	m.data = persisted
-	m.completionJournalRows = rows
-	// This write folds any replayed completions and empties the journal.
 	if err := m.save(m.data); err != nil {
 		return nil, err
 	}
@@ -235,6 +243,7 @@ func Open(db *store.Store, policy *selection.Manager) (*Manager, error) {
 
 func emptyData() data {
 	return data{
+		Version:            stateVersion,
 		Sources:            map[string]bool{},
 		SourceRevisions:    map[string]uint64{},
 		SourceTombstones:   map[string]uint64{},
@@ -252,11 +261,54 @@ func readPersistedData(db *store.Store) (data, bool, error) {
 		return data{}, false, err
 	}
 	defer closer.Close()
+	if err := requireReadableStateVersion(b); err != nil {
+		return data{}, false, err
+	}
 	persisted := emptyData()
+	persisted.Version = 0
 	if err := json.Unmarshal(b, &persisted); err != nil {
 		return data{}, false, err
 	}
 	return persisted, true, nil
+}
+
+// requireReadableStateVersion refuses a document from a newer Jetstream before
+// decoding it, since reading could drop fields the next save would overwrite. It
+// reads the version alone, so it works even if a field's type changed.
+func requireReadableStateVersion(document []byte) error {
+	var header struct {
+		Version int `json:"version"`
+	}
+	if err := json.Unmarshal(document, &header); err != nil {
+		return err
+	}
+	if header.Version > stateVersion {
+		return fmt.Errorf("backfill job state is version %d, written by a newer Jetstream; this version reads up to version %d and must not open it, so nothing was changed: restore the data directory from a backup taken before the newer Jetstream first ran, or run the newer Jetstream", header.Version, stateVersion)
+	}
+	return nil
+}
+
+// A job document and its progress records are written in one batch, so a missing
+// or malformed record is corruption, not a legacy shape.
+func loadJobProgress(db *store.Store, persisted *data) error {
+	for id, job := range persisted.Jobs {
+		value, closer, err := db.Get(progressKey(id))
+		if errors.Is(err, store.ErrNotFound) {
+			return errors.New("invalid persisted job state: job has no progress record")
+		}
+		if err != nil {
+			return err
+		}
+		var progress jobProgress
+		err = json.Unmarshal(value, &progress)
+		_ = closer.Close()
+		if err != nil || !validJobProgress(progress) {
+			return errors.New("invalid persisted job progress")
+		}
+		job.applyProgress(progress)
+		persisted.Jobs[id] = job
+	}
+	return nil
 }
 
 func restorePersistedData(persisted *data) error {
@@ -275,12 +327,6 @@ func restorePersistedData(persisted *data) error {
 		return err
 	}
 	trimSnapshotRejections(persisted.SnapshotRejections)
-	if err := restoreRecoveryJobs(persisted); err != nil {
-		return err
-	}
-	if err := resumePersistedJobs(persisted.Jobs); err != nil {
-		return err
-	}
 	persisted.migrateActionReceipts()
 	return nil
 }
@@ -296,7 +342,7 @@ func validateSnapshotRejectionLedger(rejections map[string]SnapshotRejection) er
 
 func resumePersistedJobs(jobs map[string]Job) error {
 	for id, job := range jobs {
-		if job.ID != id || job.CompletedRepos == nil || job.Policy.Revision == 0 {
+		if job.ID != id || job.Policy.Revision == 0 {
 			return errors.New("invalid persisted job")
 		}
 		if job.LastFailure != nil && !validJobFailure(*job.LastFailure) {
@@ -326,12 +372,6 @@ func normalizeSource(raw string) (string, error) {
 	u.Path = ""
 	return u.String(), nil
 }
-func clone[T any](value T) T {
-	b, _ := json.Marshal(value)
-	var out T
-	_ = json.Unmarshal(b, &out)
-	return out
-}
 
 func ensureSourceRevisions(next *data) {
 	if next.SourceRevisions == nil {
@@ -339,40 +379,23 @@ func ensureSourceRevisions(next *data) {
 	}
 }
 func (m *Manager) save(next data) error {
-	if m.completionJournalRows == 0 {
-		b, err := json.Marshal(next)
-		if err != nil {
-			return err
-		}
-		return m.db.Set([]byte(stateKey), b, store.SyncWrites)
-	}
 	batch := m.db.NewBatch()
 	defer func() { _ = batch.Close() }()
 	if err := m.stageJobState(batch, next); err != nil {
 		return err
 	}
-	return m.commitBatch(batch, true)
+	return m.commitBatch(batch)
 }
 
-// commitBatch synchronously commits a metadata batch. stagedJobState reports
-// whether the batch holds a stageJobState write, whose commit empties the
-// completion journal.
-func (m *Manager) commitBatch(batch *pebble.Batch, stagedJobState bool) error {
-	if err := m.db.Commit(batch, store.SyncWrites); err != nil {
-		return err
-	}
-	if stagedJobState {
-		m.completionJournalRows = 0
-	}
-	return nil
+// commitBatch synchronously commits a metadata batch.
+func (m *Manager) commitBatch(batch *pebble.Batch) error {
+	return m.db.Commit(batch, store.SyncWrites)
 }
 
-// stageJobState stages a full job-state document. next is derived from
-// m.data, so it already contains every journaled completion; when the journal
-// is not empty the same batch deletes it. Commit the batch with commitBatch,
-// or, when another component commits it, reset completionJournalRows after
-// that commit succeeds.
+// The document and progress records derive from next and commit together, so a
+// document is never durable without the progress of the jobs it lists.
 func (m *Manager) stageJobState(batch *pebble.Batch, next data) error {
+	next.Version = stateVersion
 	encoded, err := json.Marshal(next)
 	if err != nil {
 		return err
@@ -380,12 +403,14 @@ func (m *Manager) stageJobState(batch *pebble.Batch, next data) error {
 	if err := batch.Set([]byte(stateKey), encoded, nil); err != nil {
 		return err
 	}
-	if m.completionJournalRows == 0 {
-		return nil
+	for _, job := range next.Jobs {
+		if err := stageProgress(batch, job); err != nil {
+			return err
+		}
 	}
-	prefix := []byte(repositoryCompletionPrefix)
-	return batch.DeleteRange(prefix, store.PrefixUpperBound(prefix), nil)
+	return nil
 }
+
 func (m *Manager) commit(next data) error {
 	if err := m.save(next); err != nil {
 		return err
@@ -395,66 +420,24 @@ func (m *Manager) commit(next data) error {
 	return nil
 }
 
-func jobInventoryKey(id string) []byte { return []byte(inventoryKeyPrefix + id) }
-
-func (m *Manager) readInventory(id string) (inventory, error) {
-	b, closer, err := m.db.Get(jobInventoryKey(id))
-	if errors.Is(err, store.ErrNotFound) {
-		return inventory{Entries: map[string]string{}}, nil
+// commitProgress writes one job's progress and the per-DID keys staged in batch,
+// then publishes the job. The caller holds mu. A failed commit publishes
+// nothing, though Pebble may have applied it; a restart reloads keys and counters.
+func (m *Manager) commitProgress(batch *pebble.Batch, job Job) error {
+	if err := stageProgress(batch, job); err != nil {
+		return err
 	}
-	if err != nil {
-		return inventory{}, err
+	if err := m.commitBatch(batch); err != nil {
+		return err
 	}
-	defer closer.Close()
-	var out inventory
-	if err := json.Unmarshal(b, &out); err != nil || out.Entries == nil {
-		return inventory{}, errors.New("invalid persisted job inventory")
-	}
-	return out, nil
+	m.data.Jobs[job.ID] = job
+	m.signalScheduler()
+	return nil
 }
 
-// frozenInventoryLocked returns a job's inventory entries. While a job with a
-// complete listing (TotalReposKnown) runs, the decoded entries are cached until
-// the next inventory write or job outcome, so per-repository calls do not
-// re-read and re-decode the whole inventory. Callers must not modify the
-// returned map.
-func (m *Manager) frozenInventoryLocked(id string) (map[string]string, error) {
-	if entries, ok := m.frozenInventories[id]; ok {
-		return entries, nil
-	}
-	inv, err := m.readInventory(id)
-	if err != nil {
-		return nil, err
-	}
-	if job, ok := m.data.Jobs[id]; ok && job.TotalReposKnown && job.State == Running {
-		if m.frozenInventories == nil {
-			m.frozenInventories = map[string]map[string]string{}
-		}
-		m.frozenInventories[id] = inv.Entries
-	}
-	return inv.Entries, nil
-}
-
-// peekInventoryLocked uses a cached frozen inventory when present but never
-// populates the cache, so scheduler scans of idle jobs do not retain memory.
-// Callers must not modify the returned map.
-func (m *Manager) peekInventoryLocked(id string) (map[string]string, error) {
-	if entries, ok := m.frozenInventories[id]; ok {
-		return entries, nil
-	}
-	inv, err := m.readInventory(id)
-	if err != nil {
-		return nil, err
-	}
-	return inv.Entries, nil
-}
-
-func (m *Manager) commitInventory(next data, id string, inv inventory) error {
-	return m.commitJobInventoryRetryBatch(next, id, inv, nil)
-}
 func newJob(pds string, policy selection.Policy, reason string, sourceRevision uint64) Job {
 	sum := sha256.Sum256([]byte(fmt.Sprintf("%s\n%d\n%s\n%d", pds, policy.Revision, reason, sourceRevision)))
-	return Job{ID: hex.EncodeToString(sum[:16]), PDS: pds, Policy: policy, Reason: reason, SourceRevision: sourceRevision, State: Pending, Evidence: &AcquisitionEvidence{}, CompletedRepos: map[string]string{}, CreatedAt: time.Now().UTC(), Coverage: "current_state"}
+	return Job{ID: hex.EncodeToString(sum[:16]), PDS: pds, Policy: policy, Reason: reason, SourceRevision: sourceRevision, State: Pending, Evidence: &AcquisitionEvidence{}, CreatedAt: time.Now().UTC(), Coverage: "current_state"}
 }
 
 // SeedSources applies CLI configuration once; stale environment cannot revive a removed source.
@@ -464,7 +447,7 @@ func (m *Manager) SeedSources(sources []string) error {
 	if m.data.Initialized {
 		return nil
 	}
-	next := clone(m.data)
+	next := m.data.clone()
 	ensureSourceRevisions(&next)
 	for _, raw := range sources {
 		pds, err := normalizeSource(raw)
@@ -501,7 +484,7 @@ func (m *Manager) AddSourceWithRevision(raw string, sourceRevision uint64) (Job,
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	next := clone(m.data)
+	next := m.data.clone()
 	ensureSourceRevisions(&next)
 	if sourceRevision == 0 && next.SourceTombstones[pds] > 0 || sourceRevision > 0 && (sourceRevision < next.SourceRevisions[pds] || sourceRevision <= next.SourceTombstones[pds]) {
 		return Job{}, ErrConflict
@@ -530,13 +513,13 @@ func (m *Manager) AddSourceWithRevision(raw string, sourceRevision uint64) (Job,
 	if next.Sources[pds] && sourceRevision > 0 && sourceRevision == next.SourceRevisions[pds] {
 		for _, existing := range next.Jobs {
 			if existing.PDS == pds && existing.SourceRevision == sourceRevision && existing.Reason == "source_added" {
-				return clone(existing), nil
+				return existing.clone(), nil
 			}
 		}
 	}
 	job := newJob(pds, m.policy.Current(), "source_added", next.SourceRevisions[pds])
 	if existing, ok := next.Jobs[job.ID]; ok && next.Sources[pds] {
-		return clone(existing), nil
+		return existing.clone(), nil
 	}
 	next.Sources[pds] = true
 	if sourceRevision > next.SourceTombstones[pds] {
@@ -552,7 +535,7 @@ func (m *Manager) AddSourceWithRevision(raw string, sourceRevision uint64) (Job,
 	if advanced && m.cancel != nil && m.runningID != "" && m.data.Jobs[m.runningID].PDS == pds && m.data.Jobs[m.runningID].SourceRevision != sourceRevision {
 		m.cancel()
 	}
-	return clone(job), nil
+	return job.clone(), nil
 }
 func (m *Manager) RemoveSource(raw string) error {
 	return m.RemoveSourceWithRevision(raw, 0)
@@ -567,7 +550,7 @@ func (m *Manager) RemoveSourceWithRevision(raw string, sourceRevision uint64) er
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	next := clone(m.data)
+	next := m.data.clone()
 	if sourceRevision == 0 {
 		sourceRevision = next.SourceRevisions[pds] + 1
 	}
@@ -661,7 +644,7 @@ func (m *Manager) setPolicyLocked(ctx context.Context, expected uint64, collecti
 	if err := m.advanceRecoveryPolicy(ctx, expected+1); err != nil {
 		return selection.Policy{}, err
 	}
-	next := clone(m.data)
+	next := m.data.clone()
 	ensureSourceRevisions(&next)
 	var policy selection.Policy
 	update := func(stagePolicy func(*pebble.Batch) error) error {
@@ -680,8 +663,6 @@ func (m *Manager) setPolicyLocked(ctx context.Context, expected uint64, collecti
 		return selection.Policy{}, err
 	}
 	m.data = next
-	// The selection manager committed the staged job state and journal delete.
-	m.completionJournalRows = 0
 	m.signalScheduler()
 	if m.cancel != nil && m.data.Jobs[m.runningID].Policy.Revision != policy.Revision {
 		m.cancel()
@@ -791,7 +772,7 @@ func (m *Manager) RequestOnceWithSourceRevision(raw, reason, requestID string, s
 	if !legacyUnversioned && sourceRevision > 0 && sourceRevision != m.data.SourceRevisions[pds] {
 		return Job{}, ErrConflict
 	}
-	next := clone(m.data)
+	next := m.data.clone()
 	// Legacy unversioned requests retain the source's known lifecycle revision;
 	// they must not manufacture or advance a lifecycle coordinate.
 	advanced := false
@@ -849,7 +830,7 @@ func (m *Manager) requestReceipt(pds, reason, requestID string, sourceRevision u
 	if existing.PDS != pds || existing.Reason != reason || sourceRevisionConflict(existing.SourceRevision, sourceRevision) {
 		return Job{}, true, ErrConflict
 	}
-	return clone(existing), true, nil
+	return existing.clone(), true, nil
 }
 
 func advanceSourceRevision(next *data, pds string, sourceRevision uint64) bool {
@@ -955,7 +936,7 @@ func (m *Manager) TransitionOnce(id string, state State, requestID string) error
 // commitTransition persists the receipt with the resulting state before stopping
 // acquisition. The caller holds mu and has already validated the transition.
 func (m *Manager) commitTransition(j Job, state State, requestID string) error {
-	next := clone(m.data)
+	next := m.data.clone()
 	if requestID != "" {
 		if next.Actions == nil {
 			next.Actions = map[string]string{}
@@ -1001,7 +982,9 @@ func resetRetryInventory(j *Job) {
 	j.EnumeratedRepos = 0
 	j.TotalRepos = 0
 	j.TotalReposKnown = false
-	if len(j.CompletedRepos) == 0 {
+	// The caller deletes the inventory keys in the same batch.
+	j.inventoryPresent, j.inventoryRepos, j.coveredRepos = false, 0, 0
+	if j.CompletedRepos == 0 {
 		j.Evidence = &AcquisitionEvidence{}
 	} else {
 		j.Evidence = nil
@@ -1015,7 +998,7 @@ func (m *Manager) commitTransitionRetryState(next data, id string, resetInventor
 		if err != nil {
 			return err
 		}
-		return m.commitJobInventoryRetryBatch(next, id, inventory{Entries: map[string]string{}}, deletes)
+		return m.commitInventoryReset(next, id, deletes)
 	}
 	if resetUnresolved {
 		deletes, err := m.repositoryRetryDeleteKeysLocked(id, true)
@@ -1032,7 +1015,7 @@ func (m *Manager) List() []Job {
 	defer m.mu.Unlock()
 	out := make([]Job, 0, len(m.data.Jobs))
 	for _, j := range m.data.Jobs {
-		out = append(out, clone(j))
+		out = append(out, j.clone())
 	}
 	slices.SortFunc(out, func(a, b Job) int { return strings.Compare(a.ID, b.ID) })
 	return out
@@ -1046,7 +1029,7 @@ func (m *Manager) Get(id string) (Job, error) {
 	if !ok {
 		return Job{}, ErrNotFound
 	}
-	return clone(job), nil
+	return job.clone(), nil
 }
 func (m *Manager) SourceRevision(pds string) uint64 {
 	m.mu.Lock()
@@ -1057,7 +1040,7 @@ func (m *Manager) SourceRevision(pds string) uint64 {
 func (m *Manager) Sources() map[string]bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return clone(m.data.Sources)
+	return maps.Clone(m.data.Sources)
 }
 
 // SetReceiptSender configures the private Relay acknowledgement seam. The
@@ -1298,7 +1281,7 @@ func (m *Manager) SetTotalRepos(id string, total int) error {
 	if !m.active(id) {
 		return ErrConflict
 	}
-	next := clone(m.data)
+	next := m.data.clone()
 	job := next.Jobs[id]
 	job.TotalRepos = total
 	job.TotalReposKnown = true
@@ -1318,7 +1301,7 @@ func (m *Manager) CheckpointEnumeration(id, cursor string, active int, complete 
 	if !m.active(id) {
 		return ErrConflict
 	}
-	next := clone(m.data)
+	next := m.data.clone()
 	job := next.Jobs[id]
 	enumeratedRepos := job.EnumeratedRepos + active
 	totalRepos := job.TotalRepos
@@ -1347,45 +1330,43 @@ func (m *Manager) CheckpointEnumeration(id, cursor string, active int, complete 
 // cursor atomically with the job state. The caller must finish this one scan
 // before it starts repository downloads, making the published denominator a
 // frozen current-state snapshot rather than a moving PDS census.
+//
+// A page writes one key per new repository plus the progress record and reads
+// nothing proportional to the inventory so far. The final page also removes
+// completions the new listing no longer covers.
 func (m *Manager) CheckpointInventory(id, cursor string, entries map[string]string, complete bool) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if !m.active(id) {
 		return ErrConflict
 	}
-	inv, err := m.readInventory(id)
+	job := m.data.Jobs[id]
+	batch := m.db.NewBatch()
+	defer func() { _ = batch.Close() }()
+	added, covered, err := m.stageInventoryPage(batch, job, entries)
 	if err != nil {
 		return err
 	}
-	newEntries := false
-	for did, rev := range entries {
-		if existing, ok := inv.Entries[did]; ok {
-			if existing != rev {
-				return &InputError{Code: "invalid_listing"}
-			}
-			continue
-		}
-		inv.Entries[did] = rev
-		newEntries = true
-	}
-	next := clone(m.data)
-	job := next.Jobs[id]
-	enumeratedRepos := len(inv.Entries)
+	enumeratedRepos := job.inventoryRepos + added
 	totalRepos := job.TotalRepos
 	totalReposKnown := job.TotalReposKnown
 	if complete {
 		totalRepos = enumeratedRepos
 		totalReposKnown = true
-		for did, completedRevision := range job.CompletedRepos {
-			listedRevision, exists := inv.Entries[did]
-			if !exists || !completedRevisionAtLeast(completedRevision, listedRevision) {
-				delete(job.CompletedRepos, did)
-			}
-		}
 	}
-	if cursor == job.Cursor && !newEntries && enumeratedRepos == job.EnumeratedRepos && totalRepos == job.TotalRepos && totalReposKnown == job.TotalReposKnown {
+	if cursor == job.Cursor && added == 0 && enumeratedRepos == job.EnumeratedRepos && totalRepos == job.TotalRepos && totalReposKnown == job.TotalReposKnown {
 		return nil
 	}
+	if complete {
+		pruned, err := m.pruneUncoveredCompletions(batch, &job, entries, covered)
+		if err != nil {
+			return err
+		}
+		job.CompletedRepos -= pruned
+	}
+	job.inventoryPresent = true
+	job.inventoryRepos += added
+	job.coveredRepos += covered
 	job.Cursor = cursor
 	job.EnumeratedRepos = enumeratedRepos
 	job.TotalRepos = totalRepos
@@ -1393,34 +1374,242 @@ func (m *Manager) CheckpointInventory(id, cursor string, entries map[string]stri
 	now := time.Now().UTC()
 	job.LastProgressAt = &now
 	if job.Evidence != nil {
-		job.Evidence.LastProgressAt = now
+		evidence := *job.Evidence
+		evidence.LastProgressAt = now
+		job.Evidence = &evidence
 	}
-	next.Jobs[id] = job
-	return m.commitInventory(next, id, inv)
+	return m.commitProgress(batch, job)
 }
 
-// Inventory returns the frozen, active listing in DID order. It is available
-// only after the terminal listRepos page is durable.
-func (m *Manager) Inventory(id string) ([]ListedRepository, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	job, ok := m.data.Jobs[id]
-	if !ok {
-		return nil, ErrNotFound
+// A repository already listed at another revision invalidates the listing. It
+// returns the new entries and how many of them a completion already covers.
+func (m *Manager) stageInventoryPage(batch *pebble.Batch, job Job, entries map[string]string) (added, covered int, err error) {
+	for did, revision := range entries {
+		isNew, isCovered, err := m.stageInventoryEntry(batch, job, did, revision)
+		if err != nil {
+			return 0, 0, err
+		}
+		if isNew {
+			added++
+		}
+		if isCovered {
+			covered++
+		}
 	}
-	if !job.TotalReposKnown && job.Reason != ReasonRepositoryRecovery {
-		return nil, ErrConflict
+	return added, covered, nil
+}
+
+// stageInventoryEntry stages did if it is not listed yet. It reports whether it
+// was new and whether a completion already covers it.
+func (m *Manager) stageInventoryEntry(batch *pebble.Batch, job Job, did, revision string) (isNew, isCovered bool, err error) {
+	if did == "" {
+		return false, false, &InputError{Code: "invalid_listing"}
 	}
-	entries, err := m.frozenInventoryLocked(id)
+	existing, found, err := readInventoryRevision(m.db, job.ID, did)
+	if err != nil {
+		return false, false, err
+	}
+	if found {
+		if existing != revision {
+			return false, false, &InputError{Code: "invalid_listing"}
+		}
+		return false, false, nil
+	}
+	if err := batch.Set(inventoryEntryKey(job.ID, did), []byte(revision), nil); err != nil {
+		return false, false, err
+	}
+	if job.CompletedRepos == 0 {
+		return true, false, nil
+	}
+	completed, found, err := readCompletedRevision(m.db, job.ID, did)
+	if err != nil {
+		return false, false, err
+	}
+	return true, found && completedRevisionAtLeast(completed, revision), nil
+}
+
+const completionPruneBatchSize = 4096
+
+// pruneUncoveredCompletions deletes every completion the final listing does not
+// cover (unlisted, or listed at a newer revision). pageEntries is the final
+// page, not yet durable; pageCovered is how many of its entries a completion
+// covers.
+//
+// Each covering completion belongs to exactly one inventory entry, so when the
+// counters say nothing is uncovered the completed keys are not read at all.
+// Otherwise one pass merge-joins the sorted completed and inventory keys. Each
+// full chunk of deletions commits on its own with the job's progress, so no
+// batch grows with the listing; repeating a chunk is safe because the criterion
+// depends only on the final listing. The last, partial chunk is staged in final
+// and its size is returned, for the caller to subtract from the completed count.
+func (m *Manager) pruneUncoveredCompletions(final *pebble.Batch, job *Job, pageEntries map[string]string, pageCovered int) (int, error) {
+	if job.CompletedRepos == job.coveredRepos+pageCovered {
+		return 0, nil
+	}
+	scan, err := openCompletionScan(m.db, job.ID, pageEntries)
+	if err != nil {
+		return 0, err
+	}
+	defer scan.close()
+	chunk := make([][]byte, 0, completionPruneBatchSize)
+	err = scan.eachUncovered(func(key []byte) error {
+		chunk = append(chunk, slices.Clone(key))
+		if len(chunk) < completionPruneBatchSize {
+			return nil
+		}
+		if err := m.commitPrunedCompletions(job, chunk); err != nil {
+			return err
+		}
+		chunk = chunk[:0]
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	for _, key := range chunk {
+		if err := final.Delete(key, nil); err != nil {
+			return 0, err
+		}
+	}
+	return len(chunk), nil
+}
+
+// completionScan walks a job's completed keys against its inventory and the
+// final page, which is not durable yet.
+type completionScan struct {
+	completed       *pebble.Iterator
+	completedPrefix []byte
+	inventory       *pebble.Iterator
+	join            keyJoin
+	pageEntries     map[string]string
+}
+
+func openCompletionScan(r kvReader, jobID string, pageEntries map[string]string) (*completionScan, error) {
+	completedPrefix, inventoryPrefix := completedJobPrefix(jobID), inventoryJobPrefix(jobID)
+	completed, err := jobIter(r, completedPrefix, "")
 	if err != nil {
 		return nil, err
 	}
-	out := make([]ListedRepository, 0, len(entries))
-	for did, rev := range entries {
-		out = append(out, ListedRepository{DID: did, Revision: rev})
+	inventory, err := jobIter(r, inventoryPrefix, "")
+	if err != nil {
+		_ = completed.Close()
+		return nil, err
 	}
-	slices.SortFunc(out, func(a, b ListedRepository) int { return strings.Compare(a.DID, b.DID) })
-	return out, nil
+	scan := &completionScan{completed: completed, completedPrefix: completedPrefix, inventory: inventory, join: keyJoin{iter: inventory, prefix: inventoryPrefix}, pageEntries: pageEntries}
+	if err := scan.join.start(); err != nil {
+		scan.close()
+		return nil, err
+	}
+	return scan, nil
+}
+
+func (s *completionScan) close() {
+	_ = s.completed.Close()
+	_ = s.inventory.Close()
+}
+
+// eachUncovered calls fn, in key order, with the key of every completion the
+// final listing does not cover. The key is valid only during the call.
+func (s *completionScan) eachUncovered(fn func(key []byte) error) error {
+	for ok := s.completed.First(); ok; ok = s.completed.Next() {
+		uncovered, err := s.isUncovered(s.completed.Key()[len(s.completedPrefix):], string(s.completed.Value()))
+		if err != nil {
+			return err
+		}
+		if !uncovered {
+			continue
+		}
+		if err := fn(s.completed.Key()); err != nil {
+			return err
+		}
+	}
+	if err := s.completed.Error(); err != nil {
+		return err
+	}
+	return s.inventory.Error()
+}
+
+// isUncovered looks did up in the final page, then in the durable inventory; did
+// must ascend across calls, as the join requires.
+func (s *completionScan) isUncovered(did []byte, completedRevision string) (bool, error) {
+	listed, found := s.pageEntries[string(did)]
+	if !found {
+		var err error
+		if listed, found, err = s.join.lookup(did); err != nil {
+			return false, err
+		}
+	}
+	return !found || !completedRevisionAtLeast(completedRevision, listed), nil
+}
+
+func (m *Manager) commitPrunedCompletions(job *Job, keys [][]byte) error {
+	batch := m.db.NewBatch()
+	defer func() { _ = batch.Close() }()
+	for _, key := range keys {
+		if err := batch.Delete(key, nil); err != nil {
+			return err
+		}
+	}
+	pruned := *job
+	pruned.CompletedRepos -= len(keys)
+	if err := m.commitProgress(batch, pruned); err != nil {
+		return err
+	}
+	*job = pruned
+	return nil
+}
+
+// Inventory returns the whole frozen listing in DID order, once the terminal
+// page is durable. It is as large as the listing, so only callers with a bounded
+// inventory (a recovery job) should use it; passes use UnresolvedInventoryPage.
+func (m *Manager) Inventory(id string) ([]ListedRepository, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	job, err := m.frozenInventoryJobLocked(id)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]ListedRepository, 0, job.inventoryRepos)
+	err = scanInventory(m.db, id, "", func(repository ListedRepository) (bool, error) {
+		out = append(out, repository)
+		return true, nil
+	})
+	return out, err
+}
+
+// UnresolvedInventoryPage skips completed repositories without loading them, so
+// a pass holds one page, not the listing.
+func (m *Manager) UnresolvedInventoryPage(id, afterDID string, limit int) ([]ListedRepository, error) {
+	if limit < 1 {
+		return nil, ErrInvalidInput
+	}
+	m.mu.Lock()
+	_, err := m.frozenInventoryJobLocked(id)
+	m.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	page := make([]ListedRepository, 0, limit)
+	// The inventory and completed iterators must read one point in time, or a
+	// concurrent completion could make the merge-join mis-pair them. No lock needed.
+	snapshot := m.db.NewSnapshot()
+	defer func() { _ = snapshot.Close() }()
+	err = scanUnresolved(snapshot, id, afterDID, func(repository ListedRepository) (bool, error) {
+		page = append(page, repository)
+		return len(page) < limit, nil
+	})
+	return page, err
+}
+
+func (m *Manager) frozenInventoryJobLocked(id string) (Job, error) {
+	job, ok := m.data.Jobs[id]
+	if !ok {
+		return Job{}, ErrNotFound
+	}
+	if !job.TotalReposKnown && job.Reason != ReasonRepositoryRecovery {
+		return Job{}, ErrConflict
+	}
+	return job, nil
 }
 
 // ListedRepository is a validated direct-PDS snapshot coordinate frozen for a
@@ -1436,18 +1625,19 @@ func (m *Manager) Checkpoint(id, did, rev, cursor string) error {
 	if !m.active(id) {
 		return ErrConflict
 	}
-	next := clone(m.data)
-	j := next.Jobs[id]
+	j := m.data.Jobs[id]
+	batch := m.db.NewBatch()
+	defer func() { _ = batch.Close() }()
 	if did != "" {
 		// Legacy checkpoint callers supply no selected-record attribution.
 		j.Evidence = nil
-		j.CompletedRepos[did] = rev
+		if _, _, err := m.stageCompletion(batch, &j, did, rev); err != nil {
+			return err
+		}
 	}
 	j.Cursor = cursor
-	now := time.Now().UTC()
-	j.LastProgressAt = &now
-	next.Jobs[id] = j
-	return m.commit(next)
+	j.LastProgressAt = timePointer(time.Now())
+	return m.commitProgress(batch, j)
 }
 
 // CheckpointAcquisition atomically records a successful verified reconciliation
@@ -1461,30 +1651,30 @@ func (m *Manager) CheckpointAcquisition(id, did, rev, cursor string, records int
 	if !m.active(id) {
 		return ErrConflict
 	}
-	next := clone(m.data)
-	j := next.Jobs[id]
-	if previous, ok := j.CompletedRepos[did]; ok {
+	j := m.data.Jobs[id]
+	batch := m.db.NewBatch()
+	defer func() { _ = batch.Close() }()
+	previous, existed, err := readCompletedRevision(m.db, id, did)
+	if err != nil {
+		return err
+	}
+	if existed {
 		if previous == rev {
 			return nil
 		}
 		return ErrConflict
 	}
-	j.CompletedRepos[did] = rev
+	if _, _, err := m.stageCompletion(batch, &j, did, rev); err != nil {
+		return err
+	}
 	j.Cursor = cursor
 	// Old partial inventories retain unknown attribution through completion.
 	if j.Evidence != nil {
-		j.Evidence.Scanned++
-		if records == 0 {
-			j.Evidence.NoMatch++
-		} else {
-			j.Evidence.Matching++
-		}
-		j.Evidence.AttributableRecords += records
-		j.Evidence.LastProgressAt = time.Now().UTC()
-		j.LastProgressAt = timePointer(j.Evidence.LastProgressAt)
+		now := time.Now().UTC()
+		recordEvidence(&j, records, now)
+		j.LastProgressAt = timePointer(now)
 	}
-	next.Jobs[id] = j
-	return m.commit(next)
+	return m.commitProgress(batch, j)
 }
 
 // StatusInputs returns one coherent source, policy and job coordinate while
@@ -1494,9 +1684,9 @@ func (m *Manager) StatusInputs() (map[string]bool, map[string]uint64, selection.
 	defer m.mu.Unlock()
 	list := make([]Job, 0, len(m.data.Jobs))
 	for _, j := range m.data.Jobs {
-		list = append(list, clone(j))
+		list = append(list, j.clone())
 	}
-	return clone(m.data.Sources), clone(m.data.SourceRevisions), m.policy.Current(), list
+	return maps.Clone(m.data.Sources), maps.Clone(m.data.SourceRevisions), m.policy.Current(), list
 }
 
 type Processor func(context.Context, Job) error
@@ -1554,9 +1744,9 @@ func (m *Manager) runNext(ctx context.Context, process Processor) (bool, error) 
 	jobCtx, cancel := context.WithCancel(ctx)
 	m.cancel = cancel
 	m.runningID = job.ID
-	// Repository checkpoints update CompletedRepos in place under mu, so the
-	// processor's copy must be taken before the lock is released.
-	claimed := clone(job)
+	// Checkpoints update the manager's copy under mu, so the processor's copy
+	// must be taken before the lock is released.
+	claimed := job.clone()
 	m.mu.Unlock()
 	processErr := process(jobCtx, claimed)
 	cancel()
@@ -1577,7 +1767,7 @@ func (m *Manager) claimNextLocked() (Job, error) {
 			continue
 		}
 		if current := m.data.SourceRevisions[job.PDS]; current > 0 && job.SourceRevision != current {
-			next := clone(m.data)
+			next := m.data.clone()
 			job.State = Canceled
 			job.RecoveryFollowupDIDs = nil
 			job.ErrorCode = "source_revision_changed"
@@ -1588,7 +1778,7 @@ func (m *Manager) claimNextLocked() (Job, error) {
 			}
 			continue
 		}
-		next := clone(m.data)
+		next := m.data.clone()
 		job.State = Running
 		if job.Reason == ReasonRepositoryRecovery {
 			sealed := true
@@ -1628,8 +1818,6 @@ func (m *Manager) persistJobOutcome(ctx context.Context, id string, processErr e
 	defer m.mu.Unlock()
 	m.cancel = nil
 	m.runningID = ""
-	// The next pass re-reads the inventory once; idle jobs hold no cache.
-	delete(m.frozenInventories, id)
 	if err := ctx.Err(); err != nil {
 		return nil, "", err
 	} // Persisted Running resumes on Open.
@@ -1637,7 +1825,7 @@ func (m *Manager) persistJobOutcome(ctx context.Context, id string, processErr e
 		return nil, "", nil
 	}
 	if errors.Is(processErr, errJobYield) {
-		next := clone(m.data)
+		next := m.data.clone()
 		job := next.Jobs[id]
 		job.State = Pending
 		job.ErrorCode = ""
@@ -1649,7 +1837,7 @@ func (m *Manager) persistJobOutcome(ctx context.Context, id string, processErr e
 	if err != nil {
 		return nil, "", err
 	} // Local persistence/invariant failures stop the runtime.
-	next := clone(m.data)
+	next := m.data.clone()
 	job := next.Jobs[id]
 	job.FinishedAt = time.Now().UTC()
 	job.State = state
@@ -1707,7 +1895,7 @@ func (m *Manager) collectReceipts() (ReceiptSender, []Job, error) {
 	}
 	now := time.Now().UTC()
 	currentPolicyRevision := m.policy.Current().Revision
-	next := clone(m.data)
+	next := m.data.clone()
 	changed := false
 	for _, job := range m.data.Jobs {
 		if job.State != Complete || !job.ReceiptPending {
@@ -1723,7 +1911,7 @@ func (m *Manager) collectReceipts() (ReceiptSender, []Job, error) {
 		}
 		if !job.ReceiptRetryAt.After(now) && !m.receiptRunning[job.ID] {
 			m.receiptRunning[job.ID] = true
-			pending = append(pending, clone(job))
+			pending = append(pending, job.clone())
 		}
 	}
 	if changed {
@@ -1790,7 +1978,7 @@ func (m *Manager) deliverReceipt(ctx context.Context, sender ReceiptSender, job 
 func (m *Manager) recordReceiptSuccess(ctx context.Context, job Job) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	next := clone(m.data)
+	next := m.data.clone()
 	current, ok := next.Jobs[job.ID]
 	if ctx.Err() != nil || !ok || current.State != Complete || !current.ReceiptPending || current.SourceRevision != job.SourceRevision {
 		return nil
@@ -1809,7 +1997,7 @@ func (m *Manager) recordReceiptSuccess(ctx context.Context, job Job) error {
 func (m *Manager) recordReceiptFailure(job Job, receiptErr error) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	next := clone(m.data)
+	next := m.data.clone()
 	current, ok := next.Jobs[job.ID]
 	if !ok || current.State != Complete || !current.ReceiptPending || current.SourceRevision != job.SourceRevision {
 		return nil
@@ -1888,7 +2076,7 @@ func (m *Manager) rememberRequest(next data, job Job, requestID string) (Job, er
 	if err := m.commit(next); err != nil {
 		return Job{}, err
 	}
-	return clone(job), nil
+	return job.clone(), nil
 }
 func (m *Manager) canTransition(j Job, state State, hasReceipt bool) bool {
 	if state == Pending {
@@ -1927,8 +2115,7 @@ func (m *Manager) ListForDiagnostics() []Job {
 	m.mu.Lock()
 	out := make([]Job, 0, len(m.data.Jobs))
 	for _, job := range m.data.Jobs {
-		job.CompletedRepos = nil
-		out = append(out, clone(job))
+		out = append(out, job.clone())
 	}
 	m.mu.Unlock()
 	slices.SortFunc(out, func(a, b Job) int {
@@ -1964,27 +2151,22 @@ func (m *Manager) recordJobFailure(id string, failure JobFailure) error {
 	if _, ok := m.data.Jobs[id]; !ok {
 		return ErrNotFound
 	}
-	next := clone(m.data)
+	next := m.data.clone()
 	job := next.Jobs[id]
 	job.LastFailure = &failure
 	next.Jobs[id] = job
 	return m.commit(next)
 }
 
-func (m *Manager) commitJobInventoryRetryBatch(next data, id string, inv inventory, deleteRetries [][]byte) error {
-	encodedInventory, err := json.Marshal(inv)
-	if err != nil {
-		return err
-	}
-	// This is the only inventory writer; drop the decoded copy before the
-	// durable listing can change.
-	delete(m.frozenInventories, id)
+// The reset batch also records the restarted job; completed repositories stay.
+func (m *Manager) commitInventoryReset(next data, id string, deleteRetries [][]byte) error {
 	batch := m.db.NewBatch()
 	defer batch.Close()
 	if err := m.stageJobState(batch, next); err != nil {
 		return err
 	}
-	if err := batch.Set(jobInventoryKey(id), encodedInventory, nil); err != nil {
+	prefix := inventoryJobPrefix(id)
+	if err := batch.DeleteRange(prefix, store.PrefixUpperBound(prefix), nil); err != nil {
 		return err
 	}
 	for _, key := range deleteRetries {
@@ -1992,7 +2174,7 @@ func (m *Manager) commitJobInventoryRetryBatch(next data, id string, inv invento
 			return err
 		}
 	}
-	if err := m.commitBatch(batch, true); err != nil {
+	if err := m.commitBatch(batch); err != nil {
 		return err
 	}
 	m.data = next
@@ -2052,4 +2234,8 @@ func (m *Manager) waitForWork(ctx context.Context) error {
 	case <-timerC:
 		return nil
 	}
+}
+
+func (m *Manager) completedRevision(id, did string) (string, bool, error) {
+	return readCompletedRevision(m.db, id, did)
 }
