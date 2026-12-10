@@ -929,8 +929,9 @@ func (m *Manager) repositoryFailureCooldownLocked(pds string, pdsCooldownUntil *
 
 // CheckpointRepository records archive-backed completion after the caller's
 // archive write succeeds. listedRevision must match the frozen inventory;
-// completedRevision may be newer. The completed key, the retry-row deletion and
-// the job's progress commit in one synced batch, so counters are exact on return.
+// completedRevision may be newer. The completion is queued and acknowledged on
+// return; its completed key, the retry-row deletion and the progress commit in
+// one synced batch with the other queued completions (see completion_batcher.go).
 func (m *Manager) CheckpointRepository(jobID, did, listedRevision, completedRevision, cursor string) error {
 	return m.checkpointRepository(jobID, did, listedRevision, completedRevision, cursor, nil)
 }
@@ -973,18 +974,19 @@ func (m *Manager) checkpointRepository(jobID, did, listedRevision, completedRevi
 	if current.State != RepositoryRetryInFlight {
 		return ErrConflict
 	}
-	// One synced batch; nothing proportional to the inventory is read or written.
-	batch := m.db.NewBatch()
-	defer func() { _ = batch.Close() }()
-	_, alreadyCompleted, err := m.stageCompletion(batch, &job, did, completedRevision)
-	if err != nil {
+	if err := m.queueCompletionLocked(queuedCompletion{
+		jobID: jobID, did: did, completedRevision: completedRevision,
+		cursor: cursor, records: records, completed: time.Now().UTC(),
+	}); err != nil {
 		return err
 	}
-	if err := batch.Delete(repositoryRetryKey(jobID, did), nil); err != nil {
-		return err
+	// A restart treats an in-flight row on its last attempt as unresolved without
+	// a new download, so a success there must be durable before it is
+	// acknowledged. Earlier attempts stay batched.
+	if current.Attempts >= maxRepositoryAttempts {
+		return m.flushCompletionsLocked()
 	}
-	applyCompletion(&job, cursor, time.Now().UTC(), records, alreadyCompleted)
-	return m.commitProgress(batch, job)
+	return nil
 }
 
 func (m *Manager) repositoryRetryDeleteKeysLocked(jobID string, unresolvedOnly bool) ([][]byte, error) {
@@ -1139,6 +1141,11 @@ func (m *Manager) repositoryCoordinateLocked(jobID, did string) (Job, string, er
 
 func (m *Manager) repositoryRetryLocked(job Job, did, listedRevision string) (RepositoryRetry, error) {
 	base := RepositoryRetry{JobID: job.ID, DID: did, ListedRevision: listedRevision, State: RepositoryRetryReady}
+	// A queued completion is already acknowledged: done for every caller.
+	if m.completions.covers(job.ID, did, listedRevision) {
+		base.State = RepositoryRetryComplete
+		return base, nil
+	}
 	// A retry restarts the inventory but keeps completed repositories, and only a
 	// complete rediscovery prunes completions older than the listing. Compare
 	// revisions so a newer listed revision is retried rather than reported as

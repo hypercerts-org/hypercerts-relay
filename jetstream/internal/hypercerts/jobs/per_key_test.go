@@ -47,8 +47,8 @@ func (r *commitRecorder) last(t *testing.T) []string {
 
 func requireCountersMatchKeys(t *testing.T, m *Manager, id string) {
 	t.Helper()
-	// Read keys and counters under the lock every writer holds, so a concurrent
-	// writer cannot land between the reads. Get would take it again.
+	// The batcher's timer can commit between two reads, so read keys and counters
+	// under the lock every writer holds. Get would take it again.
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	completed, inventory := completedRepos(t, m, id), inventoryEntries(t, m, id)
@@ -86,6 +86,7 @@ func TestRepositoryCheckpointWritesOneKeyAndLeavesJobDocument(t *testing.T) {
 	recorder.reset()
 
 	require.NoError(t, m.CheckpointRepositoryAcquisition(job.ID, journalDIDA, journalRevision, journalRevision, "", 2))
+	require.NoError(t, m.flushCompletions())
 
 	require.Equal(t, before, rawJobState(t, db), "a repository checkpoint must not rewrite the job document")
 	require.ElementsMatch(t, []string{

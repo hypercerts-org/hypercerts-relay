@@ -13,6 +13,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func scaleDID(i int) string { return fmt.Sprintf("did:plc:%024x", i) }
+
 // seedLargeJob leaves a pending job with that many listed and completed
 // repositories and the store closed. It writes the manager's own key layout
 // directly to keep a million-repository fixture fast.
@@ -203,8 +205,9 @@ func BenchmarkCheckpointInventoryPage(b *testing.B) {
 	}
 }
 
-// "checkpoint" times the completion alone (attempts begin before the timer);
-// "attempt_and_checkpoint" adds each attempt's own synced write.
+// The timed region ends only once every completion is durable, so batching
+// cannot look faster by leaving work queued. "checkpoint" excludes the attempts;
+// "attempt_and_checkpoint" adds each attempt's synced write.
 func BenchmarkRepositoryCheckpoint(b *testing.B) {
 	for _, existing := range []int{0, millionRepositories} {
 		b.Run(fmt.Sprintf("existing=%d/checkpoint", existing), func(b *testing.B) {
@@ -238,6 +241,9 @@ func benchmarkRepositoryCheckpoint(b *testing.B, existing int, withAttempt bool)
 		if err := m.CheckpointRepositoryAcquisition(id, did, journalRevision, journalRevision, "", 0); err != nil {
 			b.Fatal(err)
 		}
+	}
+	if err := m.flushCompletions(); err != nil {
+		b.Fatal(err)
 	}
 }
 
