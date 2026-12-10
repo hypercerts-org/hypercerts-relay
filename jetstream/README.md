@@ -319,16 +319,14 @@ each listed repository in `hypercerts/backfill-job-inventory/<job>/<did>` (its
 listed revision) and each completed repository in
 `hypercerts/backfill-job-completed/<job>/<did>` (its completed revision).
 
-A repository completion commits three small keys in one synced write (the
-completed key, the deleted retry row, the job's progress record), so counters
-are exact when it returns. After a crash only the repositories in flight are
-retried, each with one attempt spent.
-An inventory page writes one key per new repository plus the progress record.
-Neither rewrites the job document. `GET /status` reads counters, never
-repositories. The final page of a retried failed job is the exception: it can
-scan and delete completions the new listing no longer covers, in proportion to
-the listing. `listRepos` is requested 1,000 repositories at a time, the lexicon
-maximum. A repository pass reads the unresolved inventory one page at a time.
+A repository completion writes three small keys (the completed key, the deleted
+retry row, the job's progress record). An inventory page writes one key per new
+repository plus the progress record. Neither rewrites the job document.
+`GET /status` reads counters, never repositories. The final page of a retried
+failed job is the exception: it can scan and delete completions the new listing
+no longer covers, in proportion to the listing. `listRepos` is requested 1,000
+repositories at a time, the lexicon maximum. A repository pass reads the
+unresolved inventory one page at a time.
 
 Keys of finished jobs are kept. Each job, including one superseded by a policy
 change, retains its per-repository keys: roughly 110-140 MB for a PDS of
@@ -473,6 +471,32 @@ backfill pass finished` with completed repositories, elapsed time,
 repositories per second and the worker ceiling. At debug level,
 `direct PDS backfill pass stages` adds time spent on identity checks,
 `getRepo`, reconciliation and checkpoints.
+
+Repository completions commit in batches, so a running job does not pay a disk
+sync per repository. A repository is acknowledged as soon as its archive write
+succeeds (a success on a repository's last attempt commits at once). The batch
+of queued completions commits as one synced write when 256 are queued, one
+second after the first was queued, and before the job finishes, is canceled, or
+has its source or policy changed. A job is never marked complete, and its
+recovery receipt never sent, while a completion is still queued. Job counters
+and `/status` count committed repositories only, so they can trail a running job
+by about a second (lock contention and commit time can delay it).
+
+If Jetstream is killed or loses power, the repositories still queued are
+downloaded again after the restart. Each has one attempt fewer than usual (of
+3), because its attempt was recorded before the download. A repository on its
+last attempt is not downloaded again: a crash while that attempt is being
+committed marks it unresolved. Repeated crashes during one pass can likewise use
+up a healthy repository's attempts. Either way the job ends `incomplete` and an
+operator can retry it with the job retry action. Completed keys, counters and
+acquisition evidence stay exact: they commit together, so nothing is lost or counted twice.
+
+If a batch commit fails, whether it reached disk is unknown, so Jetstream
+refuses every write to job state until it is restarted: running repository
+passes fail with that error, and so do control requests that change jobs
+(cancel, retry, add or remove a source, policy change, recovery). The error
+says to check the disk and the logs and restart. The dropped batch is handled
+like a crash.
 
 ### Public status evidence
 
