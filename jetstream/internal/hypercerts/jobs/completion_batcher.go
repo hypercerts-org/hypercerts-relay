@@ -155,7 +155,8 @@ func (m *Manager) flushCompletionsLocked() error {
 // refuseWrites handles a failed flush. The commit may have reached disk but not
 // m.data, and a later write would rebuild progress records from stale counters
 // over the keys it applied. So it drops the queue, as a crash would, and
-// refuses every write until a restart reloads the disk state.
+// refuses every write until a restart reloads the disk state. A WAL write or
+// sync failure never gets here: Pebble exits the process, with the same recovery.
 func (b *completionBatcher) refuseWrites(cause error) error {
 	b.err = fmt.Errorf("%w: the synced commit of queued repository completions failed (%w), so it is unknown whether they reached disk and memory may no longer match it; check disk space and health and the logs, then restart Jetstream to reload the committed state", errJobWritesRefused, cause)
 	slog.Error("repository completion batch failed; refusing all job-state writes until restart", "err", b.err)
