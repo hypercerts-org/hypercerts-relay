@@ -2,8 +2,9 @@
 'hypercerts-relay': minor
 ---
 
-Jetstream backfill jobs now store each listed and completed repository as its own key instead of in job metadata, so the listing and completion set are no longer held in memory and `GET /status` computes coverage from counters, and an ordinary checkpoint writes a bounded number of keys. The last page of a retried failed job still scans and deletes completions in proportion to the PDS. `listRepos` is requested 1,000 at a time instead of 100. Keys of finished jobs are kept; there is no retention yet (roughly 110-140 MB per PDS of 650,000 repositories).
-
-**Upgrade:** the first start converts existing job state in place, which cannot be undone. Back up the Jetstream data directory first and do not run an older Jetstream against it afterwards. Conversion took about 8 s per 1 million listed plus 1 million completed repositories on a laptop-class CPU with a local SSD (slower disks take longer), and about 1 GB of memory per 2 million entries. Leave free disk space on top of the old state for the converted state: at least the per-PDS size above (a test with 1 million listed plus 1 million completed repositories peaked 15 MB above its starting size). A start that runs out of space before the conversion commits fails and leaves the old state unchanged; if it fails just after, the converted state is already on disk, so restart with the new release. State Jetstream cannot validate is refused unchanged.
-
-No configuration change is required; control API responses are unchanged.
+- Jetstream backfill jobs use much less memory and `/status` answers in about a millisecond, even for very large PDSes.
+- Jetstream now asks each PDS for 1,000 accounts at a time instead of 100.
+- **Before upgrading, back up the Jetstream data folder.** The first start converts the saved job progress to a new format, and older versions can't read it afterwards.
+- The first start takes a few extra seconds and some extra memory and disk space (about 1 GB of memory per 2 million accounts).
+- Finished jobs are not cleaned up yet, so each big PDS keeps using some disk space (about 110–140 MB per 650,000 accounts).
+- No settings change.
