@@ -374,7 +374,7 @@ func (p PDSProcessor) Run(ctx context.Context, job Job) error {
 func (p PDSProcessor) enumerateInventory(ctx context.Context, client *atmossync.Client, job *Job) error {
 	capture := &pdsResponseCapture{}
 	requestCtx := context.WithValue(ctx, pdsResponseCaptureKey{}, capture)
-	for page, err := range client.ListRepos(requestCtx, 100, job.Cursor) {
+	for page, err := range client.ListRepos(requestCtx, listReposPageSize, job.Cursor) {
 		if err != nil {
 			return p.recordInventoryFailure(requestCtx, job, err, capture)
 		}
@@ -459,68 +459,127 @@ type frozenRepositoryOutcome struct {
 	attemptFailure  *pdsAttemptFailure
 }
 
-// repoGate hands out a job's frozen inventory to repository workers in
-// inventory order. It never lets more than ceiling repositories run at once
-// and starts none after a worker stops the pass. Workers pull work, so one
-// worker reproduces the serial order and outcomes exactly.
+// maxUnmergedOutcomes bounds how far workers run ahead of the slowest in-flight
+// repository, and so how many finished outcomes wait to merge.
+const maxUnmergedOutcomes = 1 << 16
+
+// inventorySource returns up to limit unresolved repositories after afterDID.
+type inventorySource func(afterDID string, limit int) ([]ListedRepository, error)
+
+// repoGate hands a job's unresolved inventory to repository workers in order,
+// one page at a time, running at most ceiling at once and none after a worker
+// stops the pass. Workers pull work, so one worker reproduces the serial order.
+// Memory does not grow with the inventory: one page plus the outcomes of
+// repositories that finished ahead of a slower sibling.
 type repoGate struct {
-	mu        sync.Mutex
-	cond      *sync.Cond
-	ctx       context.Context
-	pds       string
-	workers   int
-	limits    *PDSWorkerLimits
-	entries   []ListedRepository
-	completed map[string]string
-	outcomes  []frozenRepositoryOutcome
-	cursor    int
-	active    int
-	ceiling   int
-	stopped   bool
-	err       error
-	cancel    context.CancelFunc
+	mu      sync.Mutex
+	cond    *sync.Cond
+	ctx     context.Context
+	pds     string
+	workers int
+	limits  *PDSWorkerLimits
+	source  inventorySource
+
+	page     []ListedRepository
+	pageNext int
+	lastDID  string
+	drained  bool
+
+	// Outcomes are merged in issue order, so the job outcome does not depend on
+	// timing.
+	issued   int
+	merged   int
+	finished map[int]frozenRepositoryOutcome
+	outcome  frozenRepositoryOutcome
+
+	active  int
+	ceiling int
+	stopped bool
+	err     error
+	cancel  context.CancelFunc
 }
 
-func newRepoGate(ctx context.Context, p PDSProcessor, job Job, entries []ListedRepository, cancel context.CancelFunc) *repoGate {
+func newRepoGate(ctx context.Context, p PDSProcessor, job Job, source inventorySource, cancel context.CancelFunc) *repoGate {
 	workers := p.repoWorkers()
 	gate := &repoGate{
-		ctx:       ctx,
-		pds:       job.PDS,
-		workers:   workers,
-		limits:    p.Limits,
-		entries:   entries,
-		completed: job.CompletedRepos,
-		outcomes:  make([]frozenRepositoryOutcome, len(entries)),
-		ceiling:   p.Limits.Ceiling(job.PDS, workers),
-		cancel:    cancel,
+		ctx:      ctx,
+		pds:      job.PDS,
+		workers:  workers,
+		limits:   p.Limits,
+		source:   source,
+		finished: map[int]frozenRepositoryOutcome{},
+		ceiling:  p.Limits.Ceiling(job.PDS, workers),
+		cancel:   cancel,
 	}
 	gate.cond = sync.NewCond(&gate.mu)
 	return gate
 }
 
-// next returns the next unfinished inventory index once a worker slot is free,
-// or false when the pass is stopped or the inventory is exhausted.
-func (g *repoGate) next() (int, bool) {
+// prime loads the first page so an unreadable inventory fails the pass before
+// any worker starts; it returns how many workers the inventory can use.
+func (g *repoGate) prime() (int, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if err := g.loadPageLocked(); err != nil {
+		return 0, err
+	}
+	if g.drained {
+		return min(g.workers, len(g.page)), nil
+	}
+	return g.workers, nil
+}
+
+// A page shorter than requested means the inventory is exhausted.
+func (g *repoGate) loadPageLocked() error {
+	page, err := g.source(g.lastDID, inventoryPageSize)
+	if err != nil {
+		return err
+	}
+	g.page, g.pageNext = page, 0
+	if len(page) > 0 {
+		g.lastDID = page[len(page)-1].DID
+	}
+	g.drained = len(page) < inventoryPageSize
+	return nil
+}
+
+// next reports false when the pass is stopped or the inventory is exhausted.
+func (g *repoGate) next() (int, ListedRepository, bool) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	for {
 		if g.stopped || g.ctx.Err() != nil {
-			return 0, false
+			return 0, ListedRepository{}, false
 		}
-		for g.cursor < len(g.entries) && completedRevisionAtLeast(g.completed[g.entries[g.cursor].DID], g.entries[g.cursor].Revision) {
-			g.cursor++
+		if g.pageNext == len(g.page) {
+			if g.drained {
+				return 0, ListedRepository{}, false
+			}
+			if err := g.loadPageLocked(); err != nil {
+				g.failLocked(err)
+				return 0, ListedRepository{}, false
+			}
+			continue
 		}
-		if g.cursor == len(g.entries) {
-			return 0, false
-		}
-		if g.active < g.ceiling {
-			index := g.cursor
-			g.cursor++
+		if g.active < g.ceiling && g.issued-g.merged < maxUnmergedOutcomes {
+			entry := g.page[g.pageNext]
+			g.pageNext++
+			index := g.issued
+			g.issued++
 			g.active++
-			return index, true
+			return index, entry, true
 		}
 		g.cond.Wait()
 	}
+}
+
+func (g *repoGate) failLocked(err error) {
+	if g.err == nil {
+		g.err = err
+	}
+	g.stopped = true
+	g.cancel()
+	g.cond.Broadcast()
 }
 
 // finish records one repository's outcome. A local error cancels the other
@@ -530,14 +589,19 @@ func (g *repoGate) finish(index int, outcome frozenRepositoryOutcome, err error)
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.active--
-	g.outcomes[index] = outcome
+	g.finished[index] = outcome
+	for {
+		next, ok := g.finished[g.merged]
+		if !ok {
+			break
+		}
+		g.outcome = mergeFrozenRepositoryOutcome(g.outcome, next)
+		delete(g.finished, g.merged)
+		g.merged++
+	}
 	switch {
 	case err != nil:
-		if g.err == nil {
-			g.err = err
-		}
-		g.stopped = true
-		g.cancel()
+		g.failLocked(err)
 	case outcome.stop:
 		g.stopped = true
 	}
@@ -569,15 +633,17 @@ func (g *repoGate) currentCeiling() int {
 }
 
 func (p PDSProcessor) processFrozenInventory(ctx context.Context, client *atmossync.Client, job Job) error {
-	entries, err := p.Manager.Inventory(job.ID)
-	if err != nil {
-		return err
-	}
 	startedAt := time.Now()
 	poolCtx, cancelPool := context.WithCancel(ctx)
 	defer cancelPool()
 	p.timings = &repositoryStageTimings{}
-	p.gate = newRepoGate(poolCtx, p, job, entries, cancelPool)
+	p.gate = newRepoGate(poolCtx, p, job, func(afterDID string, limit int) ([]ListedRepository, error) {
+		return p.Manager.UnresolvedInventoryPage(job.ID, afterDID, limit)
+	}, cancelPool)
+	workerCount, err := p.gate.prime()
+	if err != nil {
+		return err
+	}
 	defer func() {
 		elapsed := time.Since(startedAt)
 		completed := p.timings.completed.Load()
@@ -605,7 +671,7 @@ func (p PDSProcessor) processFrozenInventory(ctx context.Context, client *atmoss
 		outcome.unavailableCode = "recovery_revision_unavailable"
 	}
 	var workers sync.WaitGroup
-	for worker := range min(p.repoWorkers(), len(entries)) {
+	for worker := range workerCount {
 		// Each worker has its own client; all share the configured transport.
 		workerClient := client
 		if worker > 0 {
@@ -613,11 +679,11 @@ func (p PDSProcessor) processFrozenInventory(ctx context.Context, client *atmoss
 		}
 		workers.Go(func() {
 			for {
-				index, ok := p.gate.next()
+				index, entry, ok := p.gate.next()
 				if !ok {
 					return
 				}
-				current, err := p.processFrozenRepository(poolCtx, workerClient, job, entries[index])
+				current, err := p.processFrozenRepository(poolCtx, workerClient, job, entry)
 				p.gate.finish(index, current, err)
 			}
 		})
@@ -626,10 +692,7 @@ func (p PDSProcessor) processFrozenInventory(ctx context.Context, client *atmoss
 	if p.gate.err != nil {
 		return p.gate.err
 	}
-	// Merge in inventory order so the job outcome does not depend on timing.
-	for _, current := range p.gate.outcomes {
-		outcome = mergeFrozenRepositoryOutcome(outcome, current)
-	}
+	outcome = mergeFrozenRepositoryOutcome(outcome, p.gate.outcome)
 	if outcome.retryPending {
 		return errJobYield
 	}
@@ -933,15 +996,16 @@ func (p PDSProcessor) processActiveEntry(ctx context.Context, client *atmossync.
 	if err := p.validateListedSnapshot(job, entry); err != nil {
 		return false, err
 	}
-	if rev, ok := job.CompletedRepos[did]; ok && rev == entry.Rev {
+	// The completed key is durable as soon as the repository finishes, so a
+	// duplicate entry on the same page does not download twice.
+	if rev, ok, err := p.Manager.completedRevision(job.ID, did); err != nil {
+		return false, err
+	} else if ok && rev == entry.Rev {
 		return false, nil
 	}
 	if err := p.repository(ctx, client, *job, entry); err != nil {
 		return p.handleRepositoryFailure(job, entry, err)
 	}
-	// Keep this page-local snapshot current: duplicate entries must not trigger
-	// a second download before the page checkpoint commits.
-	job.CompletedRepos[did] = entry.Rev
 	return false, nil
 }
 

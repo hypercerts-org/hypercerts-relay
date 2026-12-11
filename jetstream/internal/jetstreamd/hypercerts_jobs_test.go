@@ -137,7 +137,7 @@ func TestHypercertsQuietPDSAndEnabledCollectionJobs(t *testing.T) {
 	for _, job := range rt.BackfillJobs.List() {
 		require.Equal(t, pds.URL, job.PDS)
 		require.Equal(t, "current_state", job.Coverage)
-		require.Len(t, job.CompletedRepos, 1)
+		require.Equal(t, 1, job.CompletedRepos)
 	}
 	require.NoError(t, writer.ForceRotate(t.Context()))
 	consumer, err := client.Subscribe("http://"+rt.PublicAddr(), client.WithAfterSeq(0), client.WithSnapshotOnly(), client.WithBatchSize(1))

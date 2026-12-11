@@ -258,7 +258,7 @@ func New(enabled map[string]bool, revisions map[string]uint64, policy selection.
 		row := Source{LegacyProgress: &LegacyProgress{State: jobs.State("unknown"), Coverage: "current_state"}, PDS: pds, SourceRevision: revisions[pds], Policy: policy, Acquisition: Acquisition{State: "unknown", ProgressScope: "job_inventory"}, History: IndependentEvidence{State: "unknown"}, Live: IndependentEvidence{State: "unknown"}}
 		selected := latestMatchingAcquisition(pds, revisions[pds], policy.Revision, history)
 		if selected != nil {
-			row.LegacyProgress = &LegacyProgress{Reason: selected.Reason, State: selected.State, CompletedRepos: integer(len(selected.CompletedRepos)), TotalRepos: integer(selected.TotalRepos), TotalReposKnown: selected.TotalReposKnown, ErrorCode: selected.ErrorCode, CreatedAt: selected.CreatedAt, Coverage: "current_state"}
+			row.LegacyProgress = &LegacyProgress{Reason: selected.Reason, State: selected.State, CompletedRepos: integer(selected.CompletedRepos), TotalRepos: integer(selected.TotalRepos), TotalReposKnown: selected.TotalReposKnown, ErrorCode: selected.ErrorCode, CreatedAt: selected.CreatedAt, Coverage: "current_state"}
 			row.MatchingJob = true
 			row.JobID = selected.ID
 			row.Acquisition = JobAcquisition(*selected, snapshots...)

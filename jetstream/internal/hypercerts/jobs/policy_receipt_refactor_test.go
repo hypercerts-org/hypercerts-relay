@@ -15,7 +15,7 @@ import (
 
 func TestPolicyStagingFailurePreservesJobsAndRunningWorker(t *testing.T) {
 	injected := errors.New("policy batch failed")
-	fault := &store.KeyPrefixFault{Prefix: []byte(stateKey), Op: store.WriteOpBatchCommit, Ordinal: 1, Err: injected}
+	fault := &store.KeyPrefixFault{Prefix: []byte(stateKey), Op: store.WriteOpBatchCommit, Ordinal: 2, Err: injected}
 	m, db := newManagerWithOptions(t, t.TempDir(), store.WithFaultInjector(fault))
 	defer db.Close()
 	job, err := m.AddSourceWithRevision("https://policy.example", 3)
@@ -43,7 +43,7 @@ func TestPolicyStagingFailurePreservesJobsAndRunningWorker(t *testing.T) {
 	policies, err := history.ReadPolicyHistory()
 	require.NoError(t, err)
 	require.Empty(t, policies)
-	persisted, found, err := readPersistedData(db)
+	persisted, found, err := readPersistedDataWithProgress(db)
 	require.NoError(t, err)
 	require.True(t, found)
 	require.Equal(t, before[0], persisted.Jobs[job.ID])
