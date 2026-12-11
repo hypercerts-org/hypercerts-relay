@@ -496,8 +496,9 @@ If a batch commit fails, whether it reached disk is unknown, so Jetstream
 refuses every write to job state until it is restarted: running repository
 passes fail with that error, and so do control requests that change jobs
 (cancel, retry, add or remove a source, policy change, recovery). The error
-says to check the disk and the logs and restart. The dropped batch is handled
-like a crash.
+says to check the disk and the logs and restart. The job runner then stops,
+which shuts Jetstream down, live ingestion and subscribers included, until it
+is restarted. The dropped batch is handled like a crash.
 
 ### Public status evidence
 
