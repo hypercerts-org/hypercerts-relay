@@ -54,30 +54,38 @@ func copyInto(dst, src reflect.Value) {
 	case reflect.Array:
 		copyElements(dst, src)
 	case reflect.Map:
-		if src.IsNil() {
-			return
-		}
-		if hasReference(src.Type().Key()) {
-			panic(fmt.Sprintf("jobs: deepCopy cannot copy map key type %s", src.Type().Key()))
-		}
-		dst.Set(reflect.MakeMapWithSize(src.Type(), src.Len()))
-		elem := reflect.New(src.Type().Elem()).Elem()
-		for iter := src.MapRange(); iter.Next(); {
-			copyInto(elem, iter.Value())
-			dst.SetMapIndex(iter.Key(), elem)
-		}
+		copyMap(dst, src)
 	case reflect.Struct:
-		for i := range src.NumField() {
-			if !hasReference(src.Type().Field(i).Type) {
-				continue
-			}
-			if !dst.Field(i).CanSet() {
-				panic(fmt.Sprintf("jobs: deepCopy cannot copy unexported reference field %s.%s", src.Type(), src.Type().Field(i).Name))
-			}
-			copyInto(dst.Field(i), src.Field(i))
-		}
+		copyFields(dst, src)
 	default:
 		panic(fmt.Sprintf("jobs: deepCopy cannot copy %s (%s)", src.Type(), src.Kind()))
+	}
+}
+
+func copyMap(dst, src reflect.Value) {
+	if src.IsNil() {
+		return
+	}
+	if hasReference(src.Type().Key()) {
+		panic(fmt.Sprintf("jobs: deepCopy cannot copy map key type %s", src.Type().Key()))
+	}
+	dst.Set(reflect.MakeMapWithSize(src.Type(), src.Len()))
+	elem := reflect.New(src.Type().Elem()).Elem()
+	for iter := src.MapRange(); iter.Next(); {
+		copyInto(elem, iter.Value())
+		dst.SetMapIndex(iter.Key(), elem)
+	}
+}
+
+func copyFields(dst, src reflect.Value) {
+	for i := range src.NumField() {
+		if !hasReference(src.Type().Field(i).Type) {
+			continue
+		}
+		if !dst.Field(i).CanSet() {
+			panic(fmt.Sprintf("jobs: deepCopy cannot copy unexported reference field %s.%s", src.Type(), src.Type().Field(i).Name))
+		}
+		copyInto(dst.Field(i), src.Field(i))
 	}
 }
 
