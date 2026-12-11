@@ -285,8 +285,8 @@ const (
 	crashRecoveryRepositoryRuns            = 10
 )
 
-// checkpointCommitFault fails one repository checkpoint batch after its
-// archive write has succeeded, and records which repository it was.
+// checkpointCommitFault fails one completion flush after its repositories'
+// archive writes have succeeded, and records the first repository in it.
 type checkpointCommitFault struct {
 	ordinal int64
 	err     error
@@ -345,13 +345,16 @@ func TestPDSProcessorRepoWorkersResumeAfterCrash(t *testing.T) {
 			fixture := newLatencyFixture(t, repos, 5*time.Millisecond, 0, 0)
 			dir := t.TempDir()
 			injected := errors.New("injected checkpoint loss")
-			fault := &checkpointCommitFault{ordinal: crashRecoveryRepositoryRuns + 1, err: injected}
+			// Completions flush in batches of crashRecoveryRepositoryRuns; the
+			// second batch is lost, so exactly the first batch is durable.
+			fault := &checkpointCommitFault{ordinal: 2, err: injected}
 			var m *Manager
 			var db *store.Store
 			if point == crashAfterReconcile {
-				// The archive write lands; the checkpoint batch is lost and
+				// The archive writes land; the completion batch is lost and
 				// the runtime stops on the local persistence failure.
 				m, db = newManagerWithOptions(t, dir, store.WithFaultInjector(fault))
+				m.completions.maxQueued = crashRecoveryRepositoryRuns
 			} else {
 				m, db = newManager(t, dir)
 			}
@@ -420,7 +423,7 @@ func TestPDSProcessorRepoWorkersResumeAfterCrash(t *testing.T) {
 			if point == crashAfterReconcile {
 				lostCheckpointDID = fault.failedDID(t, job.ID)
 				require.NotContains(t, completedRepos(t, m, beforeCrash.ID), lostCheckpointDID)
-				require.True(t, interrupted[lostCheckpointDID], "the lost checkpoint leaves its attempt in flight")
+				require.True(t, interrupted[lostCheckpointDID], "the lost completion leaves its attempt in flight")
 				require.EqualValues(t, 1, fixture.reconciledByDID[fixture.byDID[lostCheckpointDID]].Load(), "the archive write landed before the checkpoint was lost")
 			}
 			requestsBeforeCrash := make([]int64, repos)

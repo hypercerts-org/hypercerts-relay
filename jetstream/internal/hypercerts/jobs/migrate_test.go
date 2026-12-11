@@ -124,6 +124,7 @@ func checkpointRepositoryForTest(t *testing.T, m *Manager, jobID, did string, re
 	_, err := m.BeginRepositoryAttempt(jobID, did)
 	require.NoError(t, err)
 	require.NoError(t, m.CheckpointRepositoryAcquisition(jobID, did, journalRevision, journalRevision, "", records))
+	require.NoError(t, m.flushCompletions())
 }
 
 // seedLegacyJob leaves the store closed with the legacy layout on disk.
