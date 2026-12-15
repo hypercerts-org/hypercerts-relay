@@ -2,7 +2,7 @@ ARG VERSION=0.12.0
 ARG COMMIT=unknown
 ARG DATE=unknown
 
-FROM golang:1.27.4-bookworm AS build-env
+FROM golang:1.27.5-bookworm AS build-env
 ARG VERSION
 
 ENV DEBIAN_FRONTEND=noninteractive
