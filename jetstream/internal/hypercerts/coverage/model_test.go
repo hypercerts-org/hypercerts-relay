@@ -55,7 +55,7 @@ func TestCurrentPolicyCoordinatesAndAggregate(t *testing.T) {
 	}
 }
 func TestOldJobAttributionStaysUnknown(t *testing.T) {
-	a := JobAcquisition(jobs.Job{State: jobs.Complete, TotalReposKnown: true, TotalRepos: 1, CompletedRepos: map[string]string{"did:plc:a": "rev"}})
+	a := JobAcquisition(jobs.Job{State: jobs.Complete, TotalReposKnown: true, TotalRepos: 1, CompletedRepos: 1})
 	require.Equal(t, Complete, a.State)
 	require.Equal(t, 1, *a.Counts.InitialInventory)
 	require.Nil(t, a.Counts.Scanned)

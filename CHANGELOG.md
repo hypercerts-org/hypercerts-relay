@@ -1,5 +1,29 @@
 <!-- hypercerts: project-owned release history; review this file during every Indigo upstream sync. -->
 
+## 0.12.0
+
+### Minor Changes
+
+- [#155](https://github.com/hypercerts-org/hypercerts-relay/pull/155) [`d98c015`](https://github.com/hypercerts-org/hypercerts-relay/commit/d98c015c1d9a59d33762e1ef92fc68d1b423466e) Thanks [@Kzoeps](https://github.com/Kzoeps)! - - Jetstream saves finished accounts in small groups, so backfill runs faster.
+  - `/status` numbers can be about a second behind while a job runs.
+  - If Jetstream crashes, accounts from the last unsaved group are downloaded again, and each uses up one of its three tries.
+  - If saving fails, Jetstream shuts down, including live data, and needs a restart. A restart picks up from the last good save.
+
+- [#155](https://github.com/hypercerts-org/hypercerts-relay/pull/155) [`dacf25e`](https://github.com/hypercerts-org/hypercerts-relay/commit/dacf25ee245f6325306fb135fade31e9d505adf5) Thanks [@Kzoeps](https://github.com/Kzoeps)! - - Jetstream backfill jobs use much less memory and `/status` answers in about a millisecond, even for very large PDSes.
+  - Jetstream now asks each PDS for 1,000 accounts at a time instead of 100.
+  - **Before upgrading, back up the Jetstream data folder.** The first start converts the saved job progress to a new format, and older versions can't read it afterwards.
+  - The first start takes a few extra seconds and some extra memory and disk space (about 1 GB of memory per 2 million accounts).
+  - Finished jobs are not cleaned up yet, so each big PDS keeps using some disk space (about 110–140 MB per 650,000 accounts).
+  - No settings change.
+
+- [#153](https://github.com/hypercerts-org/hypercerts-relay/pull/153) [`018da02`](https://github.com/hypercerts-org/hypercerts-relay/commit/018da0297f33bd04df392ec67544e21da30d5344) Thanks [@Ashex](https://github.com/Ashex)! - Jetstream now limits verifier full-repo resyncs to one per DID per `--resync-interval` (`JETSTREAM_RESYNC_INTERVAL`, default `10m`), counts refused resyncs in `jetstream_verifier_resyncs_throttled_total`, and serves committed chain state from a bounded in-memory cache. Failed-repo retries now also repair repos missing up to 32 PDS-confirmed `RecordNotFound` blocks by dropping those records (`jetstream_ingest_dropped_events_total{source="backfill",reason="record_unserved"}`) and advancing chain state, while repos with more than 32 missing paths remain retryable without automatic repair.
+
+### Patch Changes
+
+- [#154](https://github.com/hypercerts-org/hypercerts-relay/pull/154) [`7f2160c`](https://github.com/hypercerts-org/hypercerts-relay/commit/7f2160c3d6ba6bd464ae9794a96fc34b66d17616) Thanks [@Kzoeps](https://github.com/Kzoeps)! - Jetstream spends much less time holding the archive writer while it reconciles a repository, during PDS backfill and live `#sync` handling, on archives with sealed segments.
+  - Reconciliation reads only the blocks of each sealed archive segment that can contain the repository's DID, instead of every block. Live events spend less time queued behind it. The unsealed active segment is still read in full.
+  - Reconciliation results are unchanged. No operator action or configuration change is required.
+
 ## 0.11.1
 
 ### Patch Changes
