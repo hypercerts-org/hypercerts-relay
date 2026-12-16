@@ -207,6 +207,8 @@ func TestT11RateAdmissionFencesEveryRedial(t *testing.T) {
 	}
 	s, err := NewSlurper(func(context.Context, *stream.XRPCStreamEvent, string, uint64) error { return nil }, config)
 	require.NoError(t, err)
+	// hypercerts: This admission test checks the redial gate, not the no-progress backoff delay.
+	s.waitAfterHandlerPanic = func(context.Context, int) bool { return true }
 	t.Cleanup(func() { require.NoError(t, s.Shutdown()) })
 	require.NoError(t, s.Subscribe(&models.Host{ID: 1, Hostname: fixture.host, NoSSL: true}))
 	connection := fixture.next(t)

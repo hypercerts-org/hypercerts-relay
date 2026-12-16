@@ -84,6 +84,7 @@ func (r *Relay) preProcessEvent(ctx context.Context, didStr string, hostname str
 	// hypercerts: Resolve current placement even when the account still names the former source.
 	ident, err := r.Dir.LookupDID(ctx, did)
 	if err != nil || ident == nil {
+		logger.Warn("failed to load identity", "did", did, "err", err)
 		return nil, nil, ErrIdentityUnavailable
 	}
 	resolvedHost, _, err := ParseHostname(ident.PDSEndpoint())
