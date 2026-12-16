@@ -33,7 +33,7 @@ type PersistHostStatusFunc func(ctx context.Context, hostID uint64, state models
 //
 // It configures rate-limits, tracks cursors, and retries connections. It passes received messages on to the main relay via a callback function. `Slurper` does not talk to the database directly, but does have some callback to persist host state (cursors and hosting status for some error conditions).
 type Slurper struct {
-	// hypercerts: waits before redialing after the given number of consecutive handler panics; reports false if ctx ended. Replaced in tests.
+	// hypercerts: waits before redialing after the given number of consecutive no-progress source failures (including handler panics); reports false if ctx ended. Replaced in tests.
 	waitAfterHandlerPanic func(ctx context.Context, attempt int) bool
 
 	processCallback ProcessMessageFunc
@@ -365,7 +365,7 @@ func (s *Slurper) subscribeWithRedialer(ctx context.Context, host *models.Host, 
 	cursor := host.LastSeq
 
 	var backoff int
-	// hypercerts: counts consecutive handler panics without cursor progress; kept apart from dial backoff.
+	// hypercerts: counts consecutive source failures without cursor progress; kept apart from dial backoff.
 	var panicBackoff int
 	for {
 		select {
@@ -466,13 +466,14 @@ func (s *Slurper) subscribeWithRedialer(ctx context.Context, host *models.Host, 
 					logger.Warn("failed to persist cursor", "err", err)
 				}
 			}
-		} else if errors.Is(connErr, parallel.ErrHandlerPanic) {
+		} else if connErr != nil {
 			// hypercerts: the failed position is not acknowledged, so a redial with
-			// a cursor replays it; wait first so a repeating panic cannot spin.
-			// Without an acknowledged cursor a cursorless redial would resume at
-			// the live tail and skip the failed event and everything emitted during
-			// the wait, so the first sequence observed on the connection is kept as
-			// the dial boundary. The acknowledged cursor itself is not advanced.
+			// a cursor replays it; wait first so a repeating handler failure or panic
+			// cannot spin. Without an acknowledged cursor a cursorless redial would
+			// resume at the live tail and skip the failed event and everything
+			// emitted during the wait, so the first sequence observed on the
+			// connection is kept as the dial boundary. The acknowledged cursor
+			// itself is not advanced.
 			if cursor <= 0 && connFirstSeen > 1 {
 				cursor = connFirstSeen - 1
 			}
@@ -577,7 +578,8 @@ func (s *Slurper) handleConnection(ctx context.Context, conn *websocket.Conn, su
 
 	// hypercerts: remember the lowest sequence handed to the scheduler on this
 	// connection — recorded at hand-off, before dispatch, so an event whose
-	// callback never runs still bounds the panic-retry replay cursor.
+	// callback never runs still bounds the no-progress handler-failure replay
+	// cursor (including panics).
 	var firstSeenSeq atomic.Int64
 	noteSeen := func(seq int64) {
 		for {
