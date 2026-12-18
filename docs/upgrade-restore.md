@@ -46,6 +46,12 @@ Stop the old active Relay before allowing the candidate to acquire rate
 admission and begin source processing. Record the selected revision, candidate
 revision, snapshot identifier, owner paths/volumes, and cutover result.
 
+Releases that store backfill jobs per repository (TECH-1008) convert job state
+the first time they open the Jetstream data directory. The conversion cannot be
+undone, so back up that directory before the candidate first opens it (not only
+before cutover), or start the candidate on a copy. That backup is the only
+rollback.
+
 ## Restore after a failed migration or cutover
 
 1. Stop the candidate writers and Relay source processing.

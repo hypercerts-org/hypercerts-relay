@@ -1,4 +1,4 @@
-ARG VERSION=0.11.1
+ARG VERSION=0.12.0
 ARG COMMIT=unknown
 ARG DATE=unknown
 

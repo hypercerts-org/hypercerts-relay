@@ -16,14 +16,15 @@ import (
 	"github.com/bluesky-social/jetstream/internal/hypercerts/policygate"
 	"github.com/bluesky-social/jetstream/internal/hypercerts/selection"
 	"github.com/bluesky-social/jetstream/internal/store"
+	"github.com/cockroachdb/pebble"
 	"github.com/stretchr/testify/require"
 )
 
-func newManager(t *testing.T, dir string) (*Manager, *store.Store) {
+func newManager(t testing.TB, dir string) (*Manager, *store.Store) {
 	return newManagerWithOptions(t, dir)
 }
 
-func newManagerWithOptions(t *testing.T, dir string, opts ...store.Option) (*Manager, *store.Store) {
+func newManagerWithOptions(t testing.TB, dir string, opts ...store.Option) (*Manager, *store.Store) {
 	db, err := store.Open(dir, nil, opts...)
 	require.NoError(t, err)
 	policy, err := selection.Open(db, []string{"app.bsky.feed.post"})
@@ -199,14 +200,23 @@ func TestInventoryCheckpointCommitsProgressWithInventory(t *testing.T) {
 	}()
 	<-started
 
+	storedProgress := func() string {
+		value, closer, err := m.db.Get(progressKey(job.ID))
+		if errors.Is(err, pebble.ErrNotFound) {
+			return ""
+		}
+		require.NoError(t, err)
+		defer func() { require.NoError(t, closer.Close()) }()
+		return string(value)
+	}
+	progressBefore := storedProgress()
 	require.ErrorIs(t, m.CheckpointInventory(job.ID, "next", map[string]string{did: "3l3qo2vutsw2b"}, true), injected)
+	require.Equal(t, progressBefore, storedProgress(), "the stored progress record stays as it was")
 	current, err := m.Get(job.ID)
 	require.NoError(t, err)
 	require.Nil(t, current.LastProgressAt, "failed inventory batch must not publish progress")
 	require.False(t, current.TotalReposKnown)
-	inventory, err := m.readInventory(job.ID)
-	require.NoError(t, err)
-	require.Empty(t, inventory.Entries, "inventory and job progress commit together")
+	require.Empty(t, inventoryEntries(t, m, job.ID), "inventory and job progress commit together")
 	cancel()
 	require.ErrorIs(t, <-done, context.Canceled)
 }
@@ -286,7 +296,7 @@ func TestJobsCrashResumeAndUnavailableCoverage(t *testing.T) {
 	resumed, err := m.Get(j.ID)
 	require.NoError(t, err)
 	require.Equal(t, Pending, resumed.State)
-	require.Equal(t, "3l3qo2vutsw2b", resumed.CompletedRepos["did:plc:test"])
+	require.Equal(t, map[string]string{"did:plc:test": "3l3qo2vutsw2b"}, completedRepos(t, m, j.ID))
 	require.Equal(t, lastProgressAt, *resumed.LastProgressAt, "repository checkpoint time survives reopen")
 	ctx, cancel = context.WithCancel(t.Context())
 	defer cancel()
@@ -330,7 +340,7 @@ func TestJobsRepeatedQuotaRecoveryStartsFreshWork(t *testing.T) {
 	m.mu.Lock()
 	j := m.data.Jobs[first.ID]
 	j.State = Complete
-	j.CompletedRepos["did:plc:test"] = "old"
+	j.CompletedRepos = 1
 	m.data.Jobs[j.ID] = j
 	m.mu.Unlock()
 	second, err := m.Request("https://pds.example", "quota_recovery")
@@ -747,7 +757,7 @@ func TestRequestReceiptSurvivesCompletionAndRestart(t *testing.T) {
 	first, err := m.RequestOnce("https://pds.example", "backfill", "request-1")
 	require.NoError(t, err)
 	m.mu.Lock()
-	next := clone(m.data)
+	next := m.data.clone()
 	j := next.Jobs[first.ID]
 	j.State = Complete
 	next.Jobs[j.ID] = j
@@ -870,7 +880,7 @@ func TestSnapshotRejectionsPersistIdempotently(t *testing.T) {
 	dir := t.TempDir()
 	m, db := newManager(t, dir)
 	// Simulate a document from before the rejection ledger migration.
-	legacy := clone(m.data)
+	legacy := m.data.clone()
 	legacy.SnapshotRejections = nil
 	require.NoError(t, m.save(legacy))
 	require.NoError(t, db.Close())
@@ -957,7 +967,7 @@ func TestListForDiagnosticsOrdersNewestFirst(t *testing.T) {
 	for id, at := range createdAt {
 		job := m.data.Jobs[id]
 		job.CreatedAt = at
-		job.CompletedRepos["did:plc:diagnostics"] = "rev"
+		job.CompletedRepos = 1
 		m.data.Jobs[id] = job
 	}
 	m.mu.Unlock()
@@ -966,7 +976,7 @@ func TestListForDiagnosticsOrdersNewestFirst(t *testing.T) {
 	listedIDs := make([]string, 0, len(listed))
 	for _, job := range listed {
 		listedIDs = append(listedIDs, job.ID)
-		require.Nil(t, job.CompletedRepos, "diagnostic listings omit completed repository sets")
+		require.Equal(t, 1, job.CompletedRepos, "diagnostic listings carry the completed count, never the repositories")
 	}
 	require.Equal(t, []string{ids[2], ids[0], ids[1], ids[3]}, listedIDs, "newest first, ties by ascending ID, zero creation time last")
 

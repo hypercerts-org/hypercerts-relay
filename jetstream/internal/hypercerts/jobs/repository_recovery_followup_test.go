@@ -189,10 +189,10 @@ func TestRecoveryGlobalLimitsAndCoordinateConflict(t *testing.T) {
 	}
 	first := seedRecoveryJob(t, m, dids)
 	claimForSeed(t, m, first.ID)
-	before := clone(m.data)
+	before := m.data.clone()
 	_, err = m.RequestRepositoryRecovery("https://pds.example", []string{dids[0], recoveryDID1}, "cap")
 	require.ErrorIs(t, err, ErrRecoveryBusy)
-	require.Equal(t, before, clone(m.data))
+	require.Equal(t, before, m.data.clone())
 	_, err = m.RequestRepositoryRecovery("https://other.example", []string{dids[0]}, "")
 	require.ErrorIs(t, err, ErrRecoveryBusy)
 	seedRecoveryJob(t, m, []string{dids[0]})
@@ -209,7 +209,7 @@ func TestRecoveryMigrationRejectsDuplicateWithoutRewrite(t *testing.T) {
 	_, err := m.AddSource("https://pds.example")
 	require.NoError(t, err)
 	first := seedRecoveryJob(t, m, []string{recoveryDID1})
-	legacy := clone(m.data)
+	legacy := m.data.clone()
 	job := legacy.Jobs[first.ID]
 	job.RecoveryScopeSealed = nil
 	legacy.Jobs[first.ID] = job
@@ -219,16 +219,16 @@ func TestRecoveryMigrationRejectsDuplicateWithoutRewrite(t *testing.T) {
 	stored, err := reopened.Get(first.ID)
 	require.NoError(t, err)
 	require.True(t, recoverySealed(stored))
-	duplicate := clone(reopened.data)
+	duplicate := reopened.data.clone()
 	job.ID = "duplicate"
 	duplicate.Jobs[job.ID] = job
 	require.NoError(t, m.save(duplicate))
 	_, err = Open(db, m.policy)
 	require.ErrorContains(t, err, "ambiguous")
-	persisted, found, err := readPersistedData(db)
+	persisted, found, err := readPersistedDataWithProgress(db)
 	require.NoError(t, err)
 	require.True(t, found)
-	require.Equal(t, clone(duplicate), clone(persisted))
+	require.Equal(t, duplicate.clone(), persisted.clone())
 }
 
 func TestRecoveryAtomicAdmissionPromotionAndClaimFailures(t *testing.T) {
@@ -249,7 +249,7 @@ func TestRecoveryAtomicAdmissionPromotionAndClaimFailures(t *testing.T) {
 			if stage != "admission" {
 				seedRecoveryJob(t, m, []string{recoveryDID1})
 			}
-			before := clone(m.data)
+			before := m.data.clone()
 			enabled = true
 			switch stage {
 			case "admission":
@@ -268,10 +268,10 @@ func TestRecoveryAtomicAdmissionPromotionAndClaimFailures(t *testing.T) {
 				_, err = m.SetPolicy(t.Context(), m.policy.Current().Revision, []string{"app.bsky.feed.like"})
 			}
 			require.ErrorIs(t, err, injected)
-			require.Equal(t, before, clone(m.data))
-			persisted, _, err := readPersistedData(db)
+			require.Equal(t, before, m.data.clone())
+			persisted, _, err := readPersistedDataWithProgress(db)
 			require.NoError(t, err)
-			require.Equal(t, before, clone(persisted))
+			require.Equal(t, before, persisted.clone())
 		})
 	}
 }
@@ -327,7 +327,7 @@ func TestRecoveryCollisionChainPreservesHistoryAndReceipts(t *testing.T) {
 	require.NoError(t, err)
 	claimForSeed(t, m, first.ID)
 	seedRecoveryJob(t, m, []string{recoveryDID1})
-	next := clone(m.data)
+	next := m.data.clone()
 	collision := newJob(first.PDS, first.Policy, ReasonRepositoryRecovery, first.SourceRevision)
 	collision.ID = distinctRecoveryJobID(first.ID, len(next.Jobs))
 	collision.RecoveryDIDs = []string{recoveryDID3}

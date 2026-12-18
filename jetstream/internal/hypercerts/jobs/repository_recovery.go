@@ -113,7 +113,7 @@ func (m *Manager) RequestRepositoryRecovery(raw string, dids []string, requestID
 	if !m.data.Sources[pds] {
 		return Job{}, ErrConflict
 	}
-	next := clone(m.data)
+	next := m.data.clone()
 	ensureSourceRevisions(&next)
 	policy := m.policy.Current()
 	owners, err := recoveryOwners(next)
@@ -180,7 +180,7 @@ func restoreRecoveryJobs(next *data) error {
 		if err != nil || len(normalized) > recoveryScopeLimit || !slices.Equal(normalized, job.RecoveryDIDs) {
 			return fmt.Errorf("invalid persisted repository recovery scope")
 		}
-		if job.RecoveryScopeSealed == nil || job.State == Running || job.Attempts > 0 || !job.StartedAt.IsZero() || job.TotalReposKnown || job.EnumeratedRepos > 0 || len(job.CompletedRepos) > 0 {
+		if job.RecoveryScopeSealed == nil || job.State == Running || job.Attempts > 0 || !job.StartedAt.IsZero() || job.TotalReposKnown || job.EnumeratedRepos > 0 || job.CompletedRepos > 0 {
 			sealed := true
 			job.RecoveryScopeSealed = &sealed
 		}
@@ -226,9 +226,10 @@ func distinctRecoveryJobID(base string, ordinal int) string {
 
 // mergeRecoveryDIDs returns the sorted union of two normalized DID sets.
 func mergeRecoveryDIDs(existing, added []string) []string {
-	seen := make(map[string]struct{}, len(existing)+len(added))
-	out := make([]string, 0, len(existing)+len(added))
-	for _, did := range append(append([]string{}, existing...), added...) {
+	all := append(append([]string{}, existing...), added...)
+	seen := make(map[string]struct{}, len(all))
+	out := make([]string, 0, len(all))
+	for _, did := range all {
 		if _, dup := seen[did]; dup {
 			continue
 		}
@@ -331,7 +332,7 @@ func (m *Manager) recordRecoveryDiscoveryFailure(id, did string, cooldownUntil *
 	if !m.active(id) {
 		return ErrConflict
 	}
-	next := clone(m.data)
+	next := m.data.clone()
 	job := next.Jobs[id]
 	if job.Reason != ReasonRepositoryRecovery || !slices.Contains(job.RecoveryDIDs, did) {
 		return ErrConflict
