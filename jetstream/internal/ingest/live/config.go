@@ -47,6 +47,7 @@ type Config struct {
 	CollectionPolicy *selection.Manager
 	// hypercerts: Scope syncs after direct-PDS snapshot boundaries.
 	ReconcileSnapshot    func(context.Context, ingest.Snapshot) error
+	SnapshotSelector     ingest.SnapshotArchiveSelector
 	PolicyGate           *policygate.Gate
 	Attribution          *attribution.Manager
 	AttributionDomain    string

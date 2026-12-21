@@ -28,6 +28,26 @@ type Snapshot struct {
 	AppendMetadata *AttributionMetadata
 }
 
+// SnapshotBlockSelection identifies, for one sealed segment, the blocks that
+// may hold a snapshot DID according to a SnapshotArchiveSelector. Path locates
+// the segment file.
+type SnapshotBlockSelection struct {
+	Path   string
+	Blocks []int
+}
+
+// SnapshotArchiveSelector prunes snapshot reconciliation using resident sealed
+// blooms instead of opening every segment file. SelectBlocksForDID must uphold
+// the one-sided contract of segment.SelectBlocksForDID: never omit a segment or
+// block that may contain the DID; false positives only cost an extra decode.
+// ActiveSegmentPaths returns on-disk segments not yet resident in the sealed
+// view (the active segment and any just-sealed file); reconciliation scans those
+// directly.
+type SnapshotArchiveSelector interface {
+	SelectBlocksForDID(did string) ([]SnapshotBlockSelection, error)
+	ActiveSegmentPaths() ([]string, error)
+}
+
 type snapshotBoundary struct {
 	Revisions map[string]string `json:"revisions"`
 }
@@ -174,10 +194,6 @@ func (s *snapshotArchiveState) observeRecord(row segment.Event) {
 // Caller holds writer/rewrite locks throughout this scan and the later write.
 func (w *Writer) scanSnapshotArchive(ctx context.Context, snapshot Snapshot) (*snapshotArchiveState, error) {
 	state := &snapshotArchiveState{latest: map[string]segment.Event{}}
-	files, err := SegmentFilesFS(w.cfg.FS, w.cfg.SegmentsDir)
-	if err != nil {
-		return nil, err
-	}
 	visit := func(rows []segment.Event) error {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -189,17 +205,124 @@ func (w *Writer) scanSnapshotArchive(ctx context.Context, snapshot Snapshot) (*s
 		}
 		return nil
 	}
-	for _, file := range files {
-		// Checked here as well as in visit: a segment whose blooms miss the DID
-		// never calls visit, so cancellation would otherwise open every file.
+
+	selector := w.cfg.SnapshotSelector
+	if selector == nil {
+		if err := w.walkAllSnapshotSegments(ctx, snapshot.DID, visit); err != nil {
+			return nil, err
+		}
+		return state, nil
+	}
+
+	// Query active/unresident paths before sealed selections: a segment that
+	// seals between the two calls is then both walked directly and selected from
+	// the manifest, never missed. Double coverage is idempotent.
+	activePaths, err := selector.ActiveSegmentPaths()
+	if err != nil {
+		// Fail open: without the active/unresident list the safe view is the
+		// full directory scan used when no selector is configured.
+		if err := w.walkAllSnapshotSegments(ctx, snapshot.DID, visit); err != nil {
+			return nil, err
+		}
+		return state, nil
+	}
+	selections, err := selector.SelectBlocksForDID(snapshot.DID)
+	if err != nil {
+		// Fail open on selection/metadata errors rather than skipping sealed
+		// segments that may still contain the DID.
+		if err := w.walkAllSnapshotSegments(ctx, snapshot.DID, visit); err != nil {
+			return nil, err
+		}
+		return state, nil
+	}
+
+	for _, selection := range selections {
+		if len(selection.Blocks) == 0 {
+			continue
+		}
 		if err := ctx.Err(); err != nil {
 			return nil, fmt.Errorf("snapshot archive scan: %w", err)
 		}
-		if err := w.walkSnapshotSegment(file.Path, snapshot.DID, visit); err != nil {
+		if err := w.walkSnapshotSelectedBlocks(selection.Path, selection.Blocks, visit); err != nil {
+			return nil, fmt.Errorf("snapshot archive scan: %w", err)
+		}
+	}
+	for _, path := range activePaths {
+		if err := ctx.Err(); err != nil {
+			return nil, fmt.Errorf("snapshot archive scan: %w", err)
+		}
+		if err := w.walkSnapshotSegment(path, snapshot.DID, visit); err != nil {
 			return nil, fmt.Errorf("snapshot archive scan: %w", err)
 		}
 	}
 	return state, nil
+}
+
+func (w *Writer) walkAllSnapshotSegments(ctx context.Context, did string, visit func([]segment.Event) error) error {
+	files, err := SegmentFilesFS(w.cfg.FS, w.cfg.SegmentsDir)
+	if err != nil {
+		return err
+	}
+	for _, file := range files {
+		// Checked here as well as in visit: a segment whose blooms miss the DID
+		// never calls visit, so cancellation would otherwise open every file.
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("snapshot archive scan: %w", err)
+		}
+		if err := w.walkSnapshotSegment(file.Path, did, visit); err != nil {
+			return fmt.Errorf("snapshot archive scan: %w", err)
+		}
+	}
+	return nil
+}
+
+// walkSnapshotSelectedBlocks visits only the blocks a SnapshotArchiveSelector
+// chose for one sealed segment. A selector/open race that leaves the file
+// active falls back to an active scan; an out-of-range block index means the
+// selection metadata no longer matches the file, so the whole segment is
+// decoded rather than skipping rows the reconcile may need.
+func (w *Writer) walkSnapshotSelectedBlocks(path string, blocks []int, visit func([]segment.Event) error) (err error) {
+	r, err := segment.Open(segment.ReaderConfig{Path: path, FS: w.cfg.FS, SkipChecksum: true})
+	if errors.Is(err, segment.ErrActiveSegment) {
+		return segment.WalkActiveFS(w.cfg.FS, path, visit)
+	}
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if closeErr := r.Close(); err == nil {
+			err = closeErr
+		}
+	}()
+	blockCount := len(r.Blocks())
+	fallbackAll := false
+	for _, i := range blocks {
+		if i < 0 || i >= blockCount {
+			fallbackAll = true
+			break
+		}
+	}
+	decode := func(i int) error {
+		rows, decodeErr := r.DecodeBlock(i)
+		if decodeErr != nil {
+			return decodeErr
+		}
+		return visit(rows)
+	}
+	if fallbackAll {
+		for i := range blockCount {
+			if err := decode(i); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	for _, i := range blocks {
+		if err := decode(i); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // walkSnapshotSegment visits only the blocks of a sealed segment whose DID

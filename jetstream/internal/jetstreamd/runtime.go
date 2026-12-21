@@ -620,6 +620,7 @@ func Build(ctx context.Context, opts Options) (*Runtime, error) {
 		OnSegmentCompacted:             onSegmentCompacted,
 		SegmentManifestChecksums:       mft.SegmentChecksums,
 		ImportSelector:                 mft,
+		SnapshotSelector:               newManifestSnapshotSelector(mft),
 		ImportMetrics:                  orchestrator.NewImportMetrics(metrics.Registry),
 		ImportRules:                    importRules,
 		TimestampStamper:               importRules,

@@ -1,6 +1,7 @@
 package jetstreamd
 
 import (
+	"github.com/bluesky-social/jetstream/internal/ingest"
 	"github.com/bluesky-social/jetstream/internal/manifest"
 	"github.com/bluesky-social/jetstream/internal/repoexport"
 )
@@ -39,5 +40,37 @@ func (s manifestSelector) SelectBlocksForDID(did string) ([]repoexport.BlockSele
 }
 
 func (s manifestSelector) ActiveSegmentPaths() ([]string, error) {
+	return s.m.ActiveSegmentPaths()
+}
+
+// manifestSnapshotSelector adapts the manifest to the ingest snapshot
+// reconciler's selector contract. Like manifestSelector, it converts resident
+// bloom-derived block selections without opening segment files.
+type manifestSnapshotSelector struct {
+	m *manifest.Manifest
+}
+
+func newManifestSnapshotSelector(m *manifest.Manifest) ingest.SnapshotArchiveSelector {
+	return manifestSnapshotSelector{m: m}
+}
+
+var _ ingest.SnapshotArchiveSelector = manifestSnapshotSelector{}
+
+func (s manifestSnapshotSelector) SelectBlocksForDID(did string) ([]ingest.SnapshotBlockSelection, error) {
+	sel, err := s.m.SelectBlocksForDID(did)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]ingest.SnapshotBlockSelection, len(sel))
+	for i := range sel {
+		out[i] = ingest.SnapshotBlockSelection{
+			Path:   sel[i].Path,
+			Blocks: sel[i].Blocks,
+		}
+	}
+	return out, nil
+}
+
+func (s manifestSnapshotSelector) ActiveSegmentPaths() ([]string, error) {
 	return s.m.ActiveSegmentPaths()
 }

@@ -45,6 +45,10 @@ type Config struct {
 	AttributionDomain string
 	// hypercerts: Steady-state replacements share the archive rewrite lock.
 	ReconcileSnapshot func(context.Context, Snapshot) error
+	// SnapshotSelector optionally prunes ReconcileSnapshot's archive scan using
+	// the resident manifest blooms and reports active/unresident segment paths
+	// that still need a direct scan. Nil scans every segment file on disk.
+	SnapshotSelector SnapshotArchiveSelector
 	// DataDir is the root jetstream data directory. Optional outside the
 	// production orchestrator; when set it is included in fatal persistence
 	// errors such as ENOSPC.
