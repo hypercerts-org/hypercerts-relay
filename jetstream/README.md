@@ -338,6 +338,57 @@ state stops opening the job store without rewriting it; preserve the data direct
 and obtain a reviewed migration rather than editing durable metadata by hand.
 Do not downgrade while sealed scopes or followup intent remain in durable state.
 
+Backfill job state is stored per repository, so the listing and completion set
+are not held in memory and a checkpoint's write cost does not grow with the PDS.
+A large retry backlog still loads its retry rows for the next pass. `hypercerts/backfill-jobs` holds job metadata only.
+Each job's counters and cursor live in `hypercerts/backfill-job-progress/<job>`,
+each listed repository in `hypercerts/backfill-job-inventory/<job>/<did>` (its
+listed revision) and each completed repository in
+`hypercerts/backfill-job-completed/<job>/<did>` (its completed revision).
+
+A repository completion writes three small keys (the completed key, the deleted
+retry row, the job's progress record). An inventory page writes one key per new
+repository plus the progress record. Neither rewrites the job document.
+`GET /status` reads counters, never repositories. The final page of a retried
+failed job is the exception: it can scan and delete completions the new listing
+no longer covers, in proportion to the listing. `listRepos` is requested 1,000
+repositories at a time, the lexicon maximum. A repository pass reads the
+unresolved inventory one page at a time.
+
+Keys of finished jobs are kept. Each job, including one superseded by a policy
+change, retains its per-repository keys: roughly 110-140 MB for a PDS of
+650,000 repositories. There is no retention or deletion yet.
+
+The first start after upgrading from a release that kept these in the job
+document converts the old state in place: completed repositories, the JSON
+inventory values, and any repository checkpoint rows the previous release had
+not yet folded into the job document.
+
+- Time: about 8 s for 1 million listed plus 1 million completed repositories,
+  measured on a laptop-class CPU with a local SSD. Slower disks take longer.
+- Memory: about 1 GB per 2 million such entries, because the old state is read
+  into memory.
+- Logs: a final `migrated Hypercerts backfill job state to per-repository keys`
+  line with the totals.
+- Safety: the old state is validated before anything is written, so state that
+  Jetstream refuses to open is refused unchanged. The old state is untouched
+  until one final synced batch replaces it, so a crash, power loss or failed
+  start leaves it to convert again. Both layouts occupy disk until that batch,
+  so leave free space on top of the existing state for the converted state: at
+  least the per-PDS size above, scaled to your listings, and check `df` before
+  upgrading. In a test with 1 million listed plus 1 million completed
+  repositories (random DIDs) the data directory peaked 15 MB above its starting
+  size and ended 10 MB below it once compaction reclaimed the old state. A write
+  that fails for lack of space fails start-up with the old state unchanged;
+  free space and start again. If the save right after the commit fails, the new
+  layout is already on disk: restart with the upgraded binary.
+- One way: an older Jetstream cannot open the converted state. Back up the data
+  directory before upgrading, and do not downgrade afterwards.
+- Newer state: this release refuses to open job state written by a newer
+  Jetstream (a higher `version` in `hypercerts/backfill-jobs`) and changes
+  nothing. Restore the backup taken before the newer release first ran, or run
+  the newer release.
+
 Coverage is explicitly `current_state`: a PDS snapshot cannot prove historical
 event completeness. The private coverage endpoint returns schema v1 scoped to
 enabled sources and the current collection-policy revision. Its aggregate covers
@@ -451,10 +502,32 @@ repositories per second and the worker ceiling. At debug level,
 `direct PDS backfill pass stages` adds time spent on identity checks,
 `getRepo`, reconciliation and checkpoints.
 
-Repository checkpoints are written as small journal entries, and the job state
-document absorbs them at the next job state change or restart. If you
-downgrade to an earlier release, it ignores unabsorbed entries and downloads
-those repositories again.
+Repository completions commit in batches, so a running job does not pay a disk
+sync per repository. A repository is acknowledged as soon as its archive write
+succeeds (a success on a repository's last attempt commits at once). The batch
+of queued completions commits as one synced write when 256 are queued, one
+second after the first was queued, and before the job finishes, is canceled, or
+has its source or policy changed. A job is never marked complete, and its
+recovery receipt never sent, while a completion is still queued. Job counters
+and `/status` count committed repositories only, so they can trail a running job
+by about a second (lock contention and commit time can delay it).
+
+If Jetstream is killed or loses power, the repositories still queued are
+downloaded again after the restart. Each has one attempt fewer than usual (of
+3), because its attempt was recorded before the download. A repository on its
+last attempt is not downloaded again: a crash while that attempt is being
+committed marks it unresolved. Repeated crashes during one pass can likewise use
+up a healthy repository's attempts. Either way the job ends `incomplete` and an
+operator can retry it with the job retry action. Completed keys, counters and
+acquisition evidence stay exact: they commit together, so nothing is lost or counted twice.
+
+If a batch commit fails, whether it reached disk is unknown, so Jetstream
+refuses every write to job state until it is restarted: running repository
+passes fail with that error, and so do control requests that change jobs
+(cancel, retry, add or remove a source, policy change, recovery). The error
+says to check the disk and the logs and restart. The job runner then stops,
+which shuts Jetstream down, live ingestion and subscribers included, until it
+is restarted. The dropped batch is handled like a crash.
 
 ### Public status evidence
 

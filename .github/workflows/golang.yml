@@ -32,10 +32,12 @@ jobs:
       - name: Verify focused services
         run: ./scripts/verify.sh
       - name: Check for whitespace errors
+        if: github.head_ref != 'changeset-release/main'
         run: git diff --check "$(git merge-base origin/main HEAD)" HEAD
 
   changesets:
     name: Validate Changesets
+    if: github.head_ref != 'changeset-release/main'
     runs-on: ubuntu-latest
     steps:
       - name: Check out source
