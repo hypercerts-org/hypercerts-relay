@@ -33,7 +33,7 @@ type PersistHostStatusFunc func(ctx context.Context, hostID uint64, state models
 //
 // It configures rate-limits, tracks cursors, and retries connections. It passes received messages on to the main relay via a callback function. `Slurper` does not talk to the database directly, but does have some callback to persist host state (cursors and hosting status for some error conditions).
 type Slurper struct {
-	// hypercerts: waits before redialing after the given number of consecutive handler panics; reports false if ctx ended. Replaced in tests.
+	// hypercerts: waits before redialing after the given number of consecutive no-progress source failures (including handler panics); reports false if ctx ended. Replaced in tests.
 	waitAfterHandlerPanic func(ctx context.Context, attempt int) bool
 
 	processCallback ProcessMessageFunc
@@ -363,10 +363,12 @@ func (s *Slurper) subscribeWithRedialer(ctx context.Context, host *models.Host, 
 	}
 
 	cursor := host.LastSeq
+	hasCursor := cursor > 0
 
 	var backoff int
-	// hypercerts: counts consecutive handler panics without cursor progress; kept apart from dial backoff.
-	var panicBackoff int
+	// hypercerts: counts consecutive source failures without sustained progress; kept apart from dial backoff.
+	var failureBackoff int
+	var lastFailedSeq int64
 	for {
 		select {
 		case <-ctx.Done():
@@ -386,7 +388,7 @@ func (s *Slurper) subscribeWithRedialer(ctx context.Context, host *models.Host, 
 			return
 		}
 		u := host.SubscribeReposURL()
-		if cursor > 0 {
+		if hasCursor {
 			u = fmt.Sprintf("%s?cursor=%d", u, cursor)
 		}
 		hdr := make(http.Header)
@@ -434,15 +436,7 @@ func (s *Slurper) subscribeWithRedialer(ctx context.Context, host *models.Host, 
 		logger.Debug("event subscription response", "code", resp.StatusCode, "url", u)
 		sub.setState("connected")
 		connectedInbound.Inc()
-		connFirstSeen, connErr := s.handleConnection(ctx, conn, sub)
-		if err := connErr; err != nil {
-
-			// TODO: measure the last N connection error times and if they're coming too fast reconnect slower or don't reconnect and wait for requestCrawl
-			// hypercerts: Preserve stream-processing errors as well as retry context.
-			logger.Warn("host connection failed", "backoff", backoff, "err", err)
-
-			// for all other errors, keep retrying / reconnecting
-		}
+		connFirstSeen, connFailedSeq, connErr := s.handleConnection(ctx, conn, sub)
 		connectedInbound.Dec()
 		_ = conn.Close()
 		sub.setState("failing")
@@ -451,8 +445,15 @@ func (s *Slurper) subscribeWithRedialer(ctx context.Context, host *models.Host, 
 		if updatedCursor > cursor {
 			// did we make any progress?
 			cursor = updatedCursor
+			hasCursor = true
 			backoff = 0
-			panicBackoff = 0
+			// hypercerts: a failed handler position needs progress past it before the
+			// failure wait resets; a disconnect with no failed position resets on any
+			// acknowledged cursor progress.
+			if lastFailedSeq == 0 || cursor > lastFailedSeq {
+				failureBackoff = 0
+				lastFailedSeq = 0
+			}
 
 			// hypercerts: The deferred bounded flush owns cursor persistence after cancellation.
 			if ctx.Err() != nil {
@@ -466,24 +467,32 @@ func (s *Slurper) subscribeWithRedialer(ctx context.Context, host *models.Host, 
 					logger.Warn("failed to persist cursor", "err", err)
 				}
 			}
-		} else if errors.Is(connErr, parallel.ErrHandlerPanic) {
+		}
+		if connErr != nil {
 			// hypercerts: the failed position is not acknowledged, so a redial with
-			// a cursor replays it; wait first so a repeating panic cannot spin.
-			// Without an acknowledged cursor a cursorless redial would resume at
-			// the live tail and skip the failed event and everything emitted during
-			// the wait, so the first sequence observed on the connection is kept as
-			// the dial boundary. The acknowledged cursor itself is not advanced.
-			if cursor <= 0 && connFirstSeen > 1 {
+			// a cursor replays it; wait first so a repeating handler failure or panic
+			// cannot spin. Without an acknowledged cursor a cursorless redial would
+			// resume at the live tail and skip the failed event and everything
+			// emitted during the wait, so the first sequence observed on the
+			// connection is kept as the dial boundary. An explicit cursor=0 is sent
+			// when that boundary is before sequence 1. The acknowledged cursor itself
+			// is not advanced.
+			if !hasCursor && connFirstSeen > 0 {
 				cursor = connFirstSeen - 1
+				hasCursor = true
 			}
-			if panicBackoff < 10 {
-				panicBackoff++
+			if connFailedSeq > 0 {
+				lastFailedSeq = connFailedSeq
 			}
+			if failureBackoff < 10 {
+				failureBackoff++
+			}
+			logger.Warn("host connection failed", "attempt", failureBackoff, "dialBackoff", backoff, "err", connErr)
 			wait := s.waitAfterHandlerPanic
 			if wait == nil {
 				wait = waitForBackoff
 			}
-			if !wait(ctx, panicBackoff) {
+			if !wait(ctx, failureBackoff) {
 				return
 			}
 		}
@@ -514,12 +523,45 @@ func sleepForBackoff(b int) time.Duration {
 	return time.Second * 30
 }
 
+// hypercerts: collapse processing errors into bounded metric reasons.
+func processingFailureReason(err error) string {
+	var identityErr *identityUnavailableError
+	if errors.As(err, &identityErr) {
+		return "identity_" + identityErr.Kind()
+	}
+	switch {
+	case errors.Is(err, ErrIdentityUnavailable):
+		return "identity_unavailable"
+	case errors.Is(err, ErrIdentityRefresh):
+		return "identity_refresh"
+	case errors.Is(err, ErrCommitSignature), errors.Is(err, ErrFutureRev), errors.Is(err, ErrRevSequence):
+		return "commit_verification"
+	case errors.Is(err, parallel.ErrHandlerPanic):
+		return "handler_panic"
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "deadline_exceeded"
+	default:
+		return "other"
+	}
+}
+
+// hypercerts: count every processing failure by host before it stops the scheduler.
+func (s *Slurper) processEvent(ctx context.Context, evt *stream.XRPCStreamEvent, sub *Subscription) error {
+	err := s.processCallback(ctx, evt, sub.Hostname, sub.HostID)
+	if err != nil {
+		hostProcessingFailures.WithLabelValues(sub.Hostname, processingFailureReason(err)).Inc()
+	}
+	return err
+}
+
 // Configures event processing for a websocket connection, using the parallel schedule helper library, with all events processed using the configured callback function.
 //
 // hypercerts: firstSeen is the lowest source sequence handed to the scheduler
 // on the connection, or zero when none was; it is recorded at hand-off, before
 // dispatch, and read after the reader and workers have stopped.
-func (s *Slurper) handleConnection(ctx context.Context, conn *websocket.Conn, sub *Subscription) (firstSeen int64, err error) {
+func (s *Slurper) handleConnection(ctx context.Context, conn *websocket.Conn, sub *Subscription) (firstSeen int64, failedSeq int64, err error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -528,22 +570,22 @@ func (s *Slurper) handleConnection(ctx context.Context, conn *websocket.Conn, su
 			logger := s.logger.With("host", sub.Hostname, "did", evt.Repo, "seq", evt.Seq, "eventType", "commit")
 			logger.Debug("got remote repo event")
 			// hypercerts: Return processing failures before the scheduler acknowledges the source event.
-			return s.processCallback(ctx, &stream.XRPCStreamEvent{RepoCommit: evt}, sub.Hostname, sub.HostID)
+			return s.processEvent(ctx, &stream.XRPCStreamEvent{RepoCommit: evt}, sub)
 		},
 		RepoSync: func(evt *comatproto.SyncSubscribeRepos_Sync) error {
 			logger := s.logger.With("host", sub.Hostname, "did", evt.Did, "seq", evt.Seq, "eventType", "sync")
 			logger.Debug("commit event")
-			return s.processCallback(ctx, &stream.XRPCStreamEvent{RepoSync: evt}, sub.Hostname, sub.HostID)
+			return s.processEvent(ctx, &stream.XRPCStreamEvent{RepoSync: evt}, sub)
 		},
 		RepoIdentity: func(evt *comatproto.SyncSubscribeRepos_Identity) error {
 			logger := s.logger.With("host", sub.Hostname, "did", evt.Did, "seq", evt.Seq, "eventType", "identity")
 			logger.Debug("identity event")
-			return s.processCallback(ctx, &stream.XRPCStreamEvent{RepoIdentity: evt}, sub.Hostname, sub.HostID)
+			return s.processEvent(ctx, &stream.XRPCStreamEvent{RepoIdentity: evt}, sub)
 		},
 		RepoAccount: func(evt *comatproto.SyncSubscribeRepos_Account) error {
 			logger := s.logger.With("host", sub.Hostname, "did", evt.Did, "seq", evt.Seq, "eventType", "account")
 			logger.Debug("account event")
-			return s.processCallback(ctx, &stream.XRPCStreamEvent{RepoAccount: evt}, sub.Hostname, sub.HostID)
+			return s.processEvent(ctx, &stream.XRPCStreamEvent{RepoAccount: evt}, sub)
 		},
 		Error: func(evt *stream.ErrorFrame) error {
 			logger := s.logger.With("host", sub.Hostname)
@@ -577,7 +619,8 @@ func (s *Slurper) handleConnection(ctx context.Context, conn *websocket.Conn, su
 
 	// hypercerts: remember the lowest sequence handed to the scheduler on this
 	// connection — recorded at hand-off, before dispatch, so an event whose
-	// callback never runs still bounds the panic-retry replay cursor.
+	// callback never runs still bounds the no-progress handler-failure replay
+	// cursor (including panics).
 	var firstSeenSeq atomic.Int64
 	noteSeen := func(seq int64) {
 		for {
@@ -626,11 +669,12 @@ func (s *Slurper) handleConnection(ctx context.Context, conn *websocket.Conn, su
 	// apart from the stop reason, which a concurrent shutdown can leave empty.
 	if n := scheduler.HandlerPanics(); n > 0 {
 		handlerPanics.WithLabelValues(sub.Hostname).Add(float64(n))
+		hostProcessingFailures.WithLabelValues(sub.Hostname, "handler_panic").Add(float64(n))
 		if !errors.Is(err, parallel.ErrHandlerPanic) {
 			err = errors.Join(parallel.ErrHandlerPanic, err)
 		}
 	}
-	return firstSeenSeq.Load(), err
+	return firstSeenSeq.Load(), scheduler.FailedSeq(), err
 }
 
 type HostCursor struct {

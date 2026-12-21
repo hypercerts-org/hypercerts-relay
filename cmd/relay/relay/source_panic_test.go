@@ -105,6 +105,8 @@ func TestSourceHandlerPanicBacksOffAndRetries(t *testing.T) {
 func TestBackoffGrowsWithAttempts(t *testing.T) {
 	require.Greater(t, sleepForBackoff(2), sleepForBackoff(1))
 	require.Greater(t, sleepForBackoff(1), time.Duration(0))
+	require.Equal(t, 30*time.Second, sleepForBackoff(10))
+	require.Equal(t, 30*time.Second, sleepForBackoff(11))
 }
 
 // hypercerts: a panic before any acknowledged cursor must not let the redial

@@ -56,6 +56,36 @@ func TestSchedulerFailureStopsAcknowledgementAfterLaterCompletion(t *testing.T) 
 	require.ErrorIs(t, scheduler.AddWork(t.Context(), "repo-three", schedulerEvent(3)), handlerErr)
 }
 
+// hypercerts: a lower sequence failing after a higher one must not lower
+// FailedSeq, or the source would reset its failure backoff too early.
+func TestSchedulerFailedSeqKeepsHighestSequence(t *testing.T) {
+	lowStarted := make(chan struct{})
+	releaseLow := make(chan struct{})
+
+	scheduler := NewScheduler(2, 0, t.Name(), func(_ context.Context, event *stream.XRPCStreamEvent) error {
+		switch event.Sequence() {
+		case 10:
+			close(lowStarted)
+			<-releaseLow
+			return errors.New("low sequence failed")
+		case 20:
+			return errors.New("high sequence failed")
+		}
+		return nil
+	})
+	defer scheduler.Shutdown()
+
+	require.NoError(t, scheduler.AddWork(t.Context(), "repo-low", schedulerEvent(10)))
+	requireReceive(t, lowStarted)
+	require.NoError(t, scheduler.AddWork(t.Context(), "repo-high", schedulerEvent(20)))
+	requireReceive(t, scheduler.Done())
+	require.Equal(t, int64(20), scheduler.FailedSeq())
+
+	close(releaseLow)
+	scheduler.workers.Wait()
+	require.Equal(t, int64(20), scheduler.FailedSeq())
+}
+
 func TestSchedulerFailureDropsQueuedWorkForSameRepository(t *testing.T) {
 	handlerErr := errors.New("handler failed")
 	firstStarted := make(chan struct{})
