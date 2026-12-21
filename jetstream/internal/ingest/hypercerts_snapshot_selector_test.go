@@ -23,18 +23,22 @@ type snapshotSelectorStub struct {
 	selectCalls int
 	activeCalls int
 	lastDID     string
+	selectFunc  func(context.Context, string) ([]SnapshotBlockSelection, error)
 }
 
-func (s *snapshotSelectorStub) SelectBlocksForDID(did string) ([]SnapshotBlockSelection, error) {
+func (s *snapshotSelectorStub) SelectBlocksForDID(ctx context.Context, did string) ([]SnapshotBlockSelection, error) {
 	s.selectCalls++
 	s.lastDID = did
+	if s.selectFunc != nil {
+		return s.selectFunc(ctx, did)
+	}
 	if s.selectErr != nil {
 		return nil, s.selectErr
 	}
 	return s.selections, nil
 }
 
-func (s *snapshotSelectorStub) ActiveSegmentPaths() ([]string, error) {
+func (s *snapshotSelectorStub) ActiveSegmentPaths(ctx context.Context) ([]string, error) {
 	s.activeCalls++
 	if s.activeErr != nil {
 		return nil, s.activeErr
@@ -165,6 +169,47 @@ func TestReconcileSnapshotSelectorSkipsSealedMissesAndWalksActiveAndUnresident(t
 	require.Equal(t, segment.KindUpdate, got["present"])
 	require.Equal(t, segment.KindDelete, got["sealed-old"])
 	require.Equal(t, segment.KindDelete, got["active-old"])
+}
+
+func TestReconcileSnapshotSelectorCancellationStopsWaitWithoutFallbackScan(t *testing.T) {
+	const (
+		did        = "did:plc:selector-cancel"
+		collection = "app.bsky.feed.post"
+		revOld     = "3l3qo2vutsw2b"
+		revSnap    = "3l3qo2vutsw2c"
+	)
+	baseFS := vfs.NewMem()
+	trackingFS := newSnapshotOpenTrackingFS(baseFS)
+	w := newSnapshotSelectorTestWriter(t, Config{FS: trackingFS, MaxEventsPerBlock: 1})
+	dir := w.cfg.SegmentsDir
+
+	row := segment.Event{Kind: segment.KindCreate, DID: "did:plc:noise", Collection: collection, Rkey: "noise", Rev: revOld}
+	require.NoError(t, w.Append(t.Context(), &row))
+	require.NoError(t, w.ForceRotate(t.Context()))
+	sealedPath := filepath.Join(dir, SegmentFilename(0))
+
+	started := make(chan struct{})
+	selector := &snapshotSelectorStub{selectFunc: func(ctx context.Context, _ string) ([]SnapshotBlockSelection, error) {
+		close(started)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}}
+	w.cfg.SnapshotSelector = selector
+	trackingFS.reset()
+	trackingFS.failPath(sealedPath)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- w.ReconcileSnapshot(ctx, Snapshot{
+			DID: did, Rev: revSnap, Collections: []string{collection},
+			Records: []segment.Event{{Kind: segment.KindCreateResync, DID: did, Rev: revSnap, Collection: collection, Rkey: "present"}},
+		})
+	}()
+	<-started
+	cancel()
+	require.ErrorIs(t, <-done, context.Canceled)
+	require.Zero(t, trackingFS.openCount(sealedPath), "cancelled selector wait must not fall back to opening sealed segments")
 }
 
 func TestReconcileSnapshotSelectorReadsBloomSelectedBlocks(t *testing.T) {

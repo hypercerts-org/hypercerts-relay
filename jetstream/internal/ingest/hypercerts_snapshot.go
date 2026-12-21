@@ -44,9 +44,15 @@ type SnapshotBlockSelection struct {
 // view (the active segment and any just-sealed file); reconciliation scans those
 // directly.
 type SnapshotArchiveSelector interface {
-	SelectBlocksForDID(did string) ([]SnapshotBlockSelection, error)
-	ActiveSegmentPaths() ([]string, error)
+	SelectBlocksForDID(ctx context.Context, did string) ([]SnapshotBlockSelection, error)
+	ActiveSegmentPaths(ctx context.Context) ([]string, error)
 }
+
+// ErrSnapshotSelectorUnavailable reports that a configured selector cannot
+// provide a complete view yet, for example while the manifest warms up.
+// Snapshot reconciliation treats it as a signal to use the direct full scan
+// instead of waiting for readiness.
+var ErrSnapshotSelectorUnavailable = errors.New("ingest: snapshot selector unavailable")
 
 type snapshotBoundary struct {
 	Revisions map[string]string `json:"revisions"`
@@ -205,57 +211,71 @@ func (w *Writer) scanSnapshotArchive(ctx context.Context, snapshot Snapshot) (*s
 		}
 		return nil
 	}
+	if err := w.scanSnapshotArchiveWithSelector(ctx, snapshot.DID, visit); err != nil {
+		return nil, err
+	}
+	return state, nil
+}
 
+// scanSnapshotArchiveWithSelector walks only segments the selector attributes to
+// the DID, falling back to the full directory scan when the selector has no
+// usable view or is not ready. Context cancellation never falls back.
+func (w *Writer) scanSnapshotArchiveWithSelector(ctx context.Context, did string, visit func([]segment.Event) error) error {
 	selector := w.cfg.SnapshotSelector
 	if selector == nil {
-		if err := w.walkAllSnapshotSegments(ctx, snapshot.DID, visit); err != nil {
-			return nil, err
-		}
-		return state, nil
+		return w.walkAllSnapshotSegments(ctx, did, visit)
 	}
-
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("snapshot archive scan: %w", err)
+	}
 	// Query active/unresident paths before sealed selections: a segment that
 	// seals between the two calls is then both walked directly and selected from
 	// the manifest, never missed. Double coverage is idempotent.
-	activePaths, err := selector.ActiveSegmentPaths()
-	if err != nil {
-		// Fail open: without the active/unresident list the safe view is the
-		// full directory scan used when no selector is configured.
-		if err := w.walkAllSnapshotSegments(ctx, snapshot.DID, visit); err != nil {
-			return nil, err
-		}
-		return state, nil
+	activePaths, activeErr := selector.ActiveSegmentPaths(ctx)
+	var selections []SnapshotBlockSelection
+	var selectionErr error
+	if activeErr == nil {
+		selections, selectionErr = selector.SelectBlocksForDID(ctx, did)
 	}
-	selections, err := selector.SelectBlocksForDID(snapshot.DID)
-	if err != nil {
-		// Fail open on selection/metadata errors rather than skipping sealed
-		// segments that may still contain the DID.
-		if err := w.walkAllSnapshotSegments(ctx, snapshot.DID, visit); err != nil {
-			return nil, err
-		}
-		return state, nil
+	if activeErr != nil || selectionErr != nil {
+		return w.scanSnapshotArchiveFallback(ctx, did, visit)
 	}
+	return w.walkSelectedSnapshotArchive(ctx, did, selections, activePaths, visit)
+}
 
+// scanSnapshotArchiveFallback runs the full directory scan when the selector
+// cannot provide a complete view, but never masks context cancellation.
+func (w *Writer) scanSnapshotArchiveFallback(ctx context.Context, did string, visit func([]segment.Event) error) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("snapshot archive scan: %w", err)
+	}
+	return w.walkAllSnapshotSegments(ctx, did, visit)
+}
+
+func (w *Writer) walkSelectedSnapshotArchive(ctx context.Context, did string, selections []SnapshotBlockSelection, activePaths []string, visit func([]segment.Event) error) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("snapshot archive scan: %w", err)
+	}
 	for _, selection := range selections {
 		if len(selection.Blocks) == 0 {
 			continue
 		}
 		if err := ctx.Err(); err != nil {
-			return nil, fmt.Errorf("snapshot archive scan: %w", err)
+			return fmt.Errorf("snapshot archive scan: %w", err)
 		}
 		if err := w.walkSnapshotSelectedBlocks(selection.Path, selection.Blocks, visit); err != nil {
-			return nil, fmt.Errorf("snapshot archive scan: %w", err)
+			return fmt.Errorf("snapshot archive scan: %w", err)
 		}
 	}
 	for _, path := range activePaths {
 		if err := ctx.Err(); err != nil {
-			return nil, fmt.Errorf("snapshot archive scan: %w", err)
+			return fmt.Errorf("snapshot archive scan: %w", err)
 		}
-		if err := w.walkSnapshotSegment(path, snapshot.DID, visit); err != nil {
-			return nil, fmt.Errorf("snapshot archive scan: %w", err)
+		if err := w.walkSnapshotSegment(path, did, visit); err != nil {
+			return fmt.Errorf("snapshot archive scan: %w", err)
 		}
 	}
-	return state, nil
+	return nil
 }
 
 func (w *Writer) walkAllSnapshotSegments(ctx context.Context, did string, visit func([]segment.Event) error) error {
