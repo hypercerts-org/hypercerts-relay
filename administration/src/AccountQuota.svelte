@@ -46,7 +46,7 @@
     void save();
   }}
 >
-  <label for="account-quota">Admission quota</label>
+  <label for="account-quota">Account limit</label>
   <input
     id="account-quota"
     bind:this={input}
@@ -57,20 +57,19 @@
     aria-invalid={!!error}
   />
   <p id="account-quota-help" class="note">
-    Maximum accounts admitted from {source.Hostname}. Zero stops new account
-    admission. Lowering the quota does not remove existing accounts. Increasing
-    it can reactivate accounts previously blocked by this quota; historical
-    recovery is tracked separately in backfill jobs.
+    Maximum accounts Relay will crawl from {source.Hostname}. Zero blocks new
+    accounts. Lowering the limit does not remove existing accounts; raising it
+    can release accounts previously blocked and queues quota recovery.
   </p>
   <div id="account-quota-error" role="alert">
     {#if error}<p class="error">{error}</p>{/if}
   </div>
   {#if changedElsewhere}
     <p role="status">
-      The applied quota is now {source.AccountQuota.Limit} accounts. Your draft is
+      The applied account limit is now {source.AccountQuota.Limit}. Your draft is
       preserved.
     </p>
-    <button type="button" onclick={useCurrent}>Use current quota</button>
+    <button type="button" onclick={useCurrent}>Use current limit</button>
   {/if}
   <button
     class="primary"
@@ -79,6 +78,6 @@
       changedElsewhere ||
       draft === String(expectedLimit)}
   >
-    Update quota
+    Update limit
   </button>
 </form>

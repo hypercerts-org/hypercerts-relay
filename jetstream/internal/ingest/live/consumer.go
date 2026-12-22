@@ -125,6 +125,7 @@ func Open(cfg Config) (*Consumer, error) {
 		// hypercerts: The writer also gates sync replacements and retry materializations.
 		CollectionPolicy:      cfg.CollectionPolicy,
 		ReconcileSnapshot:     cfg.ReconcileSnapshot,
+		SnapshotSelector:      cfg.SnapshotSelector,
 		Attribution:           cfg.Attribution,
 		AttributionDomain:     cfg.AttributionDomain,
 		SegmentsDir:           cfg.SegmentsDir,

@@ -53,7 +53,7 @@
       items: [
         ["collections", "Collections"],
         ["jobs", "Backfill jobs"],
-        ["coverage", "Coverage"],
+        ["coverage", "Collection coverage"],
         ["archive-keys", "Consumer API keys"],
       ],
     },
@@ -501,6 +501,11 @@
       <header class="toolbar">
         <span>Administration</span>
         <div class="actions">
+          <div class="legend" aria-label="Value legend">
+            <span><span class="missing">—</span> Not recorded</span>
+            <span><strong>0</strong> Measured zero</span>
+            <span><strong>Unknown</strong> Not measured</span>
+          </div>
           {#if loading}<span class="refresh-status" role="status"
               >Refreshing…</span
             >{/if}<button

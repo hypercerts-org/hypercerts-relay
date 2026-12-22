@@ -527,6 +527,35 @@ func (m *Manager) DiagnosticSnapshots(jobIDs []string) ([]JobDiagnosticSnapshot,
 	return deriveDiagnosticSnapshots(inputs, databaseSnapshot, now)
 }
 
+// ListDiagnosticSnapshots captures all job fields and their diagnostics at one
+// manager boundary, newest run first. Ordering keys and returned job fields come
+// from the same captured snapshot, so later progress or failure activity cannot
+// reorder returned timestamps between sorting and projection.
+func (m *Manager) ListDiagnosticSnapshots() ([]JobDiagnosticSnapshot, error) {
+	m.mu.Lock()
+	inputs := make([]diagnosticJobInput, 0, len(m.data.Jobs))
+	for _, job := range m.data.Jobs {
+		inputs = append(inputs, captureDiagnosticJob(job))
+	}
+	var databaseSnapshot *pebble.Snapshot
+	if len(inputs) > 0 {
+		databaseSnapshot = m.db.NewSnapshot()
+	}
+	now := time.Now().UTC()
+	m.mu.Unlock()
+	if databaseSnapshot == nil {
+		return []JobDiagnosticSnapshot{}, nil
+	}
+	defer databaseSnapshot.Close()
+
+	snapshots, err := deriveDiagnosticSnapshots(inputs, databaseSnapshot, now)
+	if err != nil {
+		return nil, err
+	}
+	slices.SortFunc(snapshots, func(a, b JobDiagnosticSnapshot) int { return compareLatestRun(a.Job, b.Job) })
+	return snapshots, nil
+}
+
 func deriveDiagnosticSnapshots(inputs []diagnosticJobInput, databaseSnapshot *pebble.Snapshot, now time.Time) ([]JobDiagnosticSnapshot, error) {
 	snapshots := make([]JobDiagnosticSnapshot, 0, len(inputs))
 	for _, input := range inputs {

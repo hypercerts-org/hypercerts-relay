@@ -12,7 +12,7 @@ type rateScheduler struct {
 	host string
 	// hypercerts: records the lowest sequence handed to the scheduler, before
 	// dispatch; an event taken from the feeder whose callback never runs must
-	// still bound the panic-retry replay cursor.
+	// still bound the no-progress handler-failure replay cursor (including panics).
 	noteSeq func(int64)
 }
 

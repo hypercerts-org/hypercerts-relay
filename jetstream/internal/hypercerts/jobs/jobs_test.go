@@ -987,3 +987,77 @@ func TestListForDiagnosticsOrdersNewestFirst(t *testing.T) {
 	}
 	require.Equal(t, ids, unchangedIDs, "List keeps job-ID order")
 }
+
+func TestListForDiagnosticsOrdersByLatestRun(t *testing.T) {
+	m, db := newManager(t, t.TempDir())
+	defer db.Close()
+	for _, pds := range []string{"https://a.example", "https://b.example", "https://c.example", "https://d.example", "https://e.example"} {
+		_, err := m.AddSource(pds)
+		require.NoError(t, err)
+	}
+	diagnosticIDs := make([]string, 0, 5)
+	for _, job := range m.List() {
+		diagnosticIDs = append(diagnosticIDs, job.ID)
+	}
+	require.Len(t, diagnosticIDs, 5)
+
+	base := time.Date(2026, 2, 3, 4, 5, 6, 0, time.UTC)
+	pointer := func(at time.Time) *time.Time { return &at }
+	m.mu.Lock()
+	jobs := m.data.Jobs
+	byID := func(id string) Job { return jobs[id] }
+
+	// Latest run is the newest of progress and failure, not creation time.
+	job := byID(diagnosticIDs[0])
+	job.CreatedAt = base.Add(2 * time.Hour)
+	job.LastProgressAt = pointer(base.Add(5 * time.Hour))
+	job.LastFailure = &JobFailure{Stage: pdsStageListRepos, Category: pdsCauseHTTP, HTTPStatus: 503, FailedAt: base.Add(3 * time.Hour)}
+	jobs[job.ID] = job
+
+	// With no activity, creation time is the fallback.
+	job = byID(diagnosticIDs[1])
+	job.CreatedAt = base.Add(6 * time.Hour)
+	job.LastProgressAt = nil
+	job.LastFailure = nil
+	jobs[job.ID] = job
+
+	// A failure newer than progress wins, and this ties the first job's key.
+	job = byID(diagnosticIDs[2])
+	job.CreatedAt = base.Add(time.Hour)
+	job.LastProgressAt = pointer(base.Add(4 * time.Hour))
+	job.LastFailure = &JobFailure{Stage: pdsStageListRepos, Category: pdsCauseTimeout, FailedAt: base.Add(5 * time.Hour)}
+	jobs[job.ID] = job
+
+	job = byID(diagnosticIDs[3])
+	job.CreatedAt = base.Add(7 * time.Hour)
+	job.LastProgressAt = nil
+	job.LastFailure = nil
+	jobs[job.ID] = job
+
+	job = byID(diagnosticIDs[4])
+	job.CreatedAt = time.Time{}
+	job.LastProgressAt = nil
+	job.LastFailure = nil
+	jobs[job.ID] = job
+	m.mu.Unlock()
+
+	tie := []string{diagnosticIDs[0], diagnosticIDs[2]}
+	if tie[1] < tie[0] {
+		tie[0], tie[1] = tie[1], tie[0]
+	}
+	expected := append([]string{diagnosticIDs[3], diagnosticIDs[1]}, tie...)
+	expected = append(expected, diagnosticIDs[4])
+	listed := m.ListForDiagnostics()
+	listedIDs := make([]string, 0, len(listed))
+	for _, job := range listed {
+		listedIDs = append(listedIDs, job.ID)
+	}
+	require.Equal(t, expected, listedIDs, "newest progress/failure first, creation fallback, tie by ascending ID, zero last")
+	snapshots, err := m.ListDiagnosticSnapshots()
+	require.NoError(t, err)
+	snapshotIDs := make([]string, 0, len(snapshots))
+	for _, snapshot := range snapshots {
+		snapshotIDs = append(snapshotIDs, snapshot.Job.ID)
+	}
+	require.Equal(t, expected, snapshotIDs, "diagnostic snapshots use the same newest-run order")
+}

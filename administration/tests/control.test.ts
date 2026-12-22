@@ -445,6 +445,19 @@ test("job and coverage projections preserve bounded diagnostics and leave legacy
       lastProgressAt: "0001-01-01T00:00:00Z",
       coverage: currentJob.coverage,
       diagnostics: currentJob.diagnostics,
+    }, {
+      pds: "https://legacy.example",
+      policy: legacyJob.policy,
+      jobId: legacyJob.id,
+      reason: legacyJob.reason,
+      state: legacyJob.state,
+      completedRepos: legacyJob.completedRepos,
+      totalRepos: legacyJob.totalRepos,
+      totalReposKnown: legacyJob.totalReposKnown,
+      createdAt: "0001-01-01T00:00:00Z",
+      lastProgressAt: "0001-01-01T00:00:00Z",
+      coverage: legacyJob.coverage,
+      diagnostics: legacyJob.diagnostics,
     }] }));
   }).listen(0, "127.0.0.1");
   await new Promise<void>((resolve) => server.once("listening", resolve));
@@ -482,8 +495,11 @@ test("job and coverage projections preserve bounded diagnostics and leave legacy
   assert.equal(details.repositories[1].failedAt, undefined);
 
   const coverage = await services.coverage();
+  assert.equal(coverage.items[0].createdAt, currentJob.createdAt);
   assert.equal(coverage.items[0].lastProgressAt, undefined);
+  assert.equal(coverage.items[1].createdAt, undefined);
   const summaries = await services.coverageFor(["https://pds.example"]);
+  assert.equal(summaries.items[1].createdAt, undefined);
   assert.equal(summaries.items[1].lastProgressAt, undefined);
   assert.equal(summaries.items[1].lastFailure, undefined);
   assert.equal(summaries.items[2].lastFailure, undefined);
@@ -729,6 +745,7 @@ test("T10 coverage preserves current-state limits, unknown historical provenance
     failedAt: "2026-09-15T00:02:00.000Z",
   });
   assert.equal(page.items[0].coverage, "current_state");
+  assert.equal(page.items[0].createdAt, "2026-09-15T00:00:00.000Z");
   assert.equal(page.items[0].historicalPDSAttribution, "unknown");
   assert.equal(page.items[0].diagnostics.unresolvedRepos, 7);
   assert.equal(page.items[0].diagnostics.maxRepositoryAttempts, 3);

@@ -74,6 +74,7 @@ func (o *Orchestrator) openBootstrapWriter(segmentsDir string) (*ingest.Writer, 
 		AttributionDomain: o.cfg.AttributionDomain,
 		// hypercerts: Gate direct-PDS bootstrap materialization before durable storage.
 		CollectionPolicy:       o.cfg.CollectionPolicy,
+		SnapshotSelector:       o.cfg.SnapshotSelector,
 		SegmentsDir:            segmentsDir,
 		DataDir:                o.cfg.DataDir,
 		FS:                     o.cfg.FS,

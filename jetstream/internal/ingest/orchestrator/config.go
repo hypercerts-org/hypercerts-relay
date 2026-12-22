@@ -270,6 +270,12 @@ type Config struct {
 	// disables import (RunImport returns ErrImportUnavailable).
 	ImportSelector timestamp.Selector
 
+	// SnapshotSelector resolves snapshot reconciliation to the manifest's
+	// resident sealed blooms plus active/unresident segment paths. Wired by the
+	// runtime to the same manifest used for status and compaction; nil falls
+	// back to scanning every segment file on disk.
+	SnapshotSelector ingest.SnapshotArchiveSelector
+
 	// ImportMetrics observes timestamp-import job progress and outcomes
 	// (design §6 J). Optional; nil means no import counters increment.
 	ImportMetrics *ImportMetrics
