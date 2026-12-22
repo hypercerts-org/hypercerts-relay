@@ -539,7 +539,7 @@ func (h *Handler) listJobs(w http.ResponseWriter, r *http.Request) {
 		reply(w, 400, map[string]string{"error": "invalid_state"})
 		return
 	}
-	// Jobs are listed newest first, so the cursor is resolved by the position
+	// Jobs are listed newest run first, so the cursor is resolved by the position
 	// of the last returned job ID rather than by comparing IDs.
 	all := h.jobs.ListForDiagnostics()
 	start := 0

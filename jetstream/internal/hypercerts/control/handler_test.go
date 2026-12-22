@@ -1674,12 +1674,26 @@ type jobListPage struct {
 }
 
 // newestFirstJobIDs computes the expected job-list order independently of the
-// handler: creation time descending, then ascending job ID.
+// handler: newest run (last progress or last failure) descending, then creation
+// time when neither exists, then ascending job ID.
 func newestFirstJobIDs(manager *jobs.Manager, keep func(jobs.Job) bool) []string {
+	latestRun := func(job jobs.Job) time.Time {
+		latest := time.Time{}
+		if job.LastProgressAt != nil && job.LastProgressAt.After(latest) {
+			latest = *job.LastProgressAt
+		}
+		if job.LastFailure != nil && job.LastFailure.FailedAt.After(latest) {
+			latest = job.LastFailure.FailedAt
+		}
+		if latest.IsZero() {
+			latest = job.CreatedAt
+		}
+		return latest
+	}
 	all := manager.List()
 	sort.SliceStable(all, func(i, j int) bool {
-		if !all[i].CreatedAt.Equal(all[j].CreatedAt) {
-			return all[i].CreatedAt.After(all[j].CreatedAt)
+		if !latestRun(all[i]).Equal(latestRun(all[j])) {
+			return latestRun(all[i]).After(latestRun(all[j]))
 		}
 		return all[i].ID < all[j].ID
 	})
@@ -1734,7 +1748,16 @@ func walkJobPages(t *testing.T, h http.Handler, filters url.Values, limit int) [
 // depend on wall-clock resolution or hashed job IDs.
 func openWithJobCreationTimes(t *testing.T, dir string, createdAt map[string]time.Time) (*Handler, *jobs.Manager) {
 	t.Helper()
+	return openWithJobOrdering(t, dir, createdAt, nil, nil)
+}
+
+// openWithJobOrdering rewrites persisted run activity as well as creation
+// times before reopening the manager, so list ordering can be tested without
+// waiting for checkpoint or failure wall-clock resolution.
+func openWithJobOrdering(t *testing.T, dir string, createdAt, lastProgressAt, lastFailureAt map[string]time.Time) (*Handler, *jobs.Manager) {
+	t.Helper()
 	const jobStateKey = "hypercerts/backfill-jobs"
+	const progressKeyPrefix = "hypercerts/backfill-job-progress/"
 	db, err := store.Open(dir, nil)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, db.Close()) })
@@ -1749,9 +1772,28 @@ func openWithJobCreationTimes(t *testing.T, dir string, createdAt map[string]tim
 	for id, at := range createdAt {
 		persistedJobs[id].(map[string]any)["createdAt"] = at.Format(time.RFC3339Nano)
 	}
+	for id, at := range lastFailureAt {
+		persistedJobs[id].(map[string]any)["lastFailure"] = map[string]any{
+			"stage":      "listRepos",
+			"category":   "http",
+			"httpStatus": 503,
+			"failedAt":   at.Format(time.RFC3339Nano),
+		}
+	}
 	rewritten, err := json.Marshal(state)
 	require.NoError(t, err)
 	require.NoError(t, db.Set([]byte(jobStateKey), rewritten, store.SyncWrites))
+	for id, at := range lastProgressAt {
+		value, progressCloser, err := db.Get([]byte(progressKeyPrefix + id))
+		require.NoError(t, err)
+		var progress map[string]any
+		require.NoError(t, json.Unmarshal(value, &progress))
+		require.NoError(t, progressCloser.Close())
+		progress["lastProgressAt"] = at.Format(time.RFC3339Nano)
+		progressEncoded, err := json.Marshal(progress)
+		require.NoError(t, err)
+		require.NoError(t, db.Set([]byte(progressKeyPrefix+id), progressEncoded, store.SyncWrites))
+	}
 	policy, err := selection.Open(db, []string{"app.bsky.feed.post"})
 	require.NoError(t, err)
 	manager, err := jobs.Open(db, policy)
@@ -1834,6 +1876,50 @@ func TestPrivateJobListPagesNewestFirst(t *testing.T) {
 	fresh := fetchJobPage(t, h, url.Values{"limit": {"1"}})
 	require.Equal(t, added.ID, fresh.Jobs[0].ID, "a new job is listed first on a fresh listing")
 	require.Equal(t, append([]string{added.ID}, expected...), newestFirstJobIDs(manager, nil))
+}
+
+func TestPrivateJobListPagesByLatestRun(t *testing.T) {
+	dir := t.TempDir()
+	db, err := store.Open(dir, nil)
+	require.NoError(t, err)
+	policy, err := selection.Open(db, []string{"app.bsky.feed.post"})
+	require.NoError(t, err)
+	created, err := jobs.Open(db, policy)
+	require.NoError(t, err)
+	for _, pds := range []string{"https://a.example", "https://b.example", "https://c.example", "https://d.example"} {
+		_, err := created.AddSource(pds)
+		require.NoError(t, err)
+	}
+	byID := created.List()
+	require.Len(t, byID, 4)
+	require.NoError(t, db.Close())
+
+	base := time.Date(2021, 3, 4, 5, 6, 7, 0, time.UTC)
+	h, manager := openWithJobOrdering(t, dir,
+		map[string]time.Time{
+			byID[0].ID: base.Add(time.Hour),
+			byID[1].ID: base.Add(8 * time.Hour),
+			byID[2].ID: base.Add(5 * time.Hour),
+			byID[3].ID: base.Add(2 * time.Hour),
+		},
+		map[string]time.Time{
+			byID[0].ID: base.Add(6 * time.Hour),
+			byID[3].ID: base.Add(3 * time.Hour),
+		},
+		map[string]time.Time{
+			byID[1].ID: base.Add(4 * time.Hour),
+			byID[3].ID: base.Add(7 * time.Hour),
+		},
+	)
+	expected := []string{byID[3].ID, byID[0].ID, byID[2].ID, byID[1].ID}
+	require.Equal(t, expected, newestFirstJobIDs(manager, nil))
+	for _, limit := range []int{1, 2, 3, 100} {
+		require.Equal(t, expected, walkJobPages(t, h, nil, limit), "limit %d", limit)
+	}
+	// The PDS filter keeps the same latest-run order.
+	for _, job := range byID {
+		require.Equal(t, []string{job.ID}, walkJobPages(t, h, url.Values{"pds": {job.PDS}}, 1), job.PDS)
+	}
 }
 
 func TestPrivateJobListFiltersByState(t *testing.T) {
