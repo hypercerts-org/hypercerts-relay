@@ -2015,33 +2015,6 @@ func TestPrivateJobListFiltersByState(t *testing.T) {
 	require.JSONEq(t, `{"error":"invalid_state"}`, invalid.Body.String())
 }
 
-func TestSnapshotsInStatesRechecksFilteredState(t *testing.T) {
-	snapshot := func(id string, state jobs.State) jobs.JobDiagnosticSnapshot {
-		return jobs.JobDiagnosticSnapshot{Job: jobs.Job{ID: id, State: state}}
-	}
-	ids := func(snapshots []jobs.JobDiagnosticSnapshot) []string {
-		out := []string{}
-		for _, entry := range snapshots {
-			out = append(out, entry.Job.ID)
-		}
-		return out
-	}
-	captured := func() []jobs.JobDiagnosticSnapshot {
-		// Listed as active, but "claimed" became running and "finished"
-		// completed before the diagnostic snapshot was taken.
-		return []jobs.JobDiagnosticSnapshot{snapshot("pending", jobs.Pending), snapshot("claimed", jobs.Running), snapshot("finished", jobs.Complete)}
-	}
-	active, ok := jobStateFilter("active")
-	require.True(t, ok)
-	require.Equal(t, []string{"pending", "claimed"}, ids(snapshotsInStates(captured(), active)))
-	pending, ok := jobStateFilter("pending")
-	require.True(t, ok)
-	require.Equal(t, []string{"pending"}, ids(snapshotsInStates(captured(), pending)))
-	unfiltered, ok := jobStateFilter("")
-	require.True(t, ok)
-	require.Equal(t, []string{"pending", "claimed", "finished"}, ids(snapshotsInStates(captured(), unfiltered)))
-}
-
 func requireRepositoryState(t *testing.T, manager *jobs.Manager, jobID, did string, state jobs.RepositoryRetryState) {
 	t.Helper()
 	retry, err := manager.GetRepositoryRetry(jobID, did)

@@ -540,11 +540,16 @@ func (h *Handler) listJobs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Jobs are listed newest run first, so the cursor is resolved by the position
-	// of the last returned job ID rather than by comparing IDs.
-	all := h.jobs.ListForDiagnostics()
+	// of the last returned job ID rather than by comparing IDs. Ordering keys
+	// and returned job fields share one manager snapshot.
+	snapshots, err := h.jobs.ListDiagnosticSnapshots()
+	if err != nil {
+		failure(w, err)
+		return
+	}
 	start := 0
 	if after := r.URL.Query().Get("after"); after != "" {
-		position := slices.IndexFunc(all, func(j jobs.Job) bool { return j.ID == after })
+		position := slices.IndexFunc(snapshots, func(snapshot jobs.JobDiagnosticSnapshot) bool { return snapshot.Job.ID == after })
 		if position < 0 {
 			reply(w, 400, map[string]string{"error": "invalid_cursor"})
 			return
@@ -552,9 +557,10 @@ func (h *Handler) listJobs(w http.ResponseWriter, r *http.Request) {
 		start = position + 1
 	}
 	pds := r.URL.Query().Get("pds")
-	selected := make([]jobs.Job, 0, limit)
+	selected := make([]jobs.JobDiagnosticSnapshot, 0, limit)
 	next := ""
-	for _, j := range all[start:] {
+	for _, snapshot := range snapshots[start:] {
+		j := snapshot.Job
 		if pds != "" && j.PDS != pds {
 			continue
 		}
@@ -562,41 +568,19 @@ func (h *Handler) listJobs(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		if len(selected) == limit {
-			next = selected[len(selected)-1].ID
+			next = selected[len(selected)-1].Job.ID
 			break
 		}
-		selected = append(selected, j)
+		selected = append(selected, snapshot)
 	}
-	ids := make([]string, 0, len(selected))
-	for _, j := range selected {
-		ids = append(ids, j.ID)
-	}
-	snapshots, err := h.jobs.DiagnosticSnapshots(ids)
-	if err != nil {
-		failure(w, err)
-		return
-	}
-	// A job can be claimed or finish between the listing capture and the
-	// diagnostic snapshot, so recheck the state filter on the snapshot. The page
-	// may then be short; nextCursor still resolves by position.
-	snapshots = snapshotsInStates(snapshots, states)
-	out := make([]jobView, 0, len(snapshots))
-	for _, snapshot := range snapshots {
+	out := make([]jobView, 0, len(selected))
+	for _, snapshot := range selected {
 		out = append(out, view(snapshot.Job, snapshot.CompletedRepos, snapshot.Diagnostics))
 	}
 	reply(w, 200, struct {
 		Jobs       []jobView `json:"jobs"`
 		NextCursor string    `json:"nextCursor,omitempty"`
 	}{out, next})
-}
-
-// snapshotsInStates keeps the snapshots whose job state the filter selects. A nil
-// filter selects every state.
-func snapshotsInStates(snapshots []jobs.JobDiagnosticSnapshot, states map[jobs.State]bool) []jobs.JobDiagnosticSnapshot {
-	if states == nil {
-		return snapshots
-	}
-	return slices.DeleteFunc(snapshots, func(snapshot jobs.JobDiagnosticSnapshot) bool { return !states[snapshot.Job.State] })
 }
 
 // jobStateFilter maps the optional job-list state query to the durable job

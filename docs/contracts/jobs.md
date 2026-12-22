@@ -47,9 +47,9 @@ may create a new job.
 of its recorded `lastProgressAt` and `lastFailure.failedAt`; when neither activity
 time exists, its recorded creation time is the fallback. Ascending job ID breaks
 ties, and a job with no activity or creation time sorts last. The optional exact
-`pds` filter keeps that order. `nextCursor` is the ID of the last job considered
-for the page (usually the last returned job; a `state` filter can drop a job
-whose state changed while the page was built), and an `after` value that names no job returns `400` with `invalid_cursor`. A cursor resolves by the named
+`pds` filter keeps that order. `nextCursor` is the ID of the last returned job
+when the page is full, and an `after` value that names no job returns `400` with
+`invalid_cursor`. A cursor resolves by the named
 job's current position: progress or failure activity can move a job on a fresh
 listing, and an existing job ID remains a valid cursor. Jobs created or moved
 before the cursor appear on a fresh listing.

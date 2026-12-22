@@ -2149,6 +2149,13 @@ func latestRunAt(job Job) time.Time {
 	return latest
 }
 
+func compareLatestRun(a, b Job) int {
+	if byRecency := latestRunAt(b).Compare(latestRunAt(a)); byRecency != 0 {
+		return byRecency
+	}
+	return strings.Compare(a.ID, b.ID)
+}
+
 // ListForDiagnostics returns job snapshots without completed repository sets,
 // newest run first. The sort key is the newest of LastProgressAt and
 // LastFailure.FailedAt, falling back to CreatedAt; ascending job ID breaks
@@ -2162,12 +2169,7 @@ func (m *Manager) ListForDiagnostics() []Job {
 		out = append(out, job.clone())
 	}
 	m.mu.Unlock()
-	slices.SortFunc(out, func(a, b Job) int {
-		if byRecency := latestRunAt(b).Compare(latestRunAt(a)); byRecency != 0 {
-			return byRecency
-		}
-		return strings.Compare(a.ID, b.ID)
-	})
+	slices.SortFunc(out, compareLatestRun)
 	return out
 }
 

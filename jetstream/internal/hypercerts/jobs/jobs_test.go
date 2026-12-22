@@ -1053,4 +1053,11 @@ func TestListForDiagnosticsOrdersByLatestRun(t *testing.T) {
 		listedIDs = append(listedIDs, job.ID)
 	}
 	require.Equal(t, expected, listedIDs, "newest progress/failure first, creation fallback, tie by ascending ID, zero last")
+	snapshots, err := m.ListDiagnosticSnapshots()
+	require.NoError(t, err)
+	snapshotIDs := make([]string, 0, len(snapshots))
+	for _, snapshot := range snapshots {
+		snapshotIDs = append(snapshotIDs, snapshot.Job.ID)
+	}
+	require.Equal(t, expected, snapshotIDs, "diagnostic snapshots use the same newest-run order")
 }
