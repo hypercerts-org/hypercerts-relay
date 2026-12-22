@@ -1,5 +1,21 @@
 <!-- hypercerts: project-owned release history; review this file during every Indigo upstream sync. -->
 
+## 0.13.0
+
+### Minor Changes
+
+- [#170](https://github.com/hypercerts-org/hypercerts-relay/pull/170) [`19ba917`](https://github.com/hypercerts-org/hypercerts-relay/commit/19ba9176f9843e82fe8da451b0f2b7c6f51ec015) Thanks [@Kzoeps](https://github.com/Kzoeps)! - The administration UI now uses the simplified Backfill jobs, Collection coverage and PDS sources layouts: backfill targets collapse collections into a disclosure, coverage shows one summary per PDS without repeated per-collection rows, source detail keeps one Backfill summary, labels use Backfill summary, Repositories in inventory, Repositories scanned, Connection check and Account limit, and missing values show — / Not recorded. Jobs are ordered by latest run across pages (newest last progress or failure, falling back to creation time).
+
+- [#169](https://github.com/hypercerts-org/hypercerts-relay/pull/169) [`6a0367a`](https://github.com/hypercerts-org/hypercerts-relay/commit/6a0367aa44f0039427ecc85d5a30dc0c592518a2) Thanks [@Kzoeps](https://github.com/Kzoeps)! - Jetstream snapshot reconciliation uses the resident archive manifest instead of reopening every sealed segment for each backfill snapshot or live resync.
+  
+  - Reconciles skip sealed segments and blocks the manifest blooms rule out, while still walking active and unresident segments; reconciliation results are unchanged.
+  - Live resyncs no longer stall ingestion while every sealed segment's metadata is re-read.
+
+- [#164](https://github.com/hypercerts-org/hypercerts-relay/pull/164) [`56aa0dc`](https://github.com/hypercerts-org/hypercerts-relay/commit/56aa0dcc8092d9bd7cac19b9958f2add1c841a73) Thanks [@Kzoeps](https://github.com/Kzoeps)! - - Relay waits with growing, capped backoff before redialing after a source processing failure instead of tight-loop retrying the same event. A handler-failure wait resets only after the cursor advances past the failed position; a disconnect with no failed handler position resets when cursor progress is acknowledged.
+  - A source with no acknowledged cursor keeps the first observed sequence as its replay boundary and sends an explicit `cursor=0` when sequence 1 is the failed event, so the failed event is replayed instead of skipped. Failed events stay unacknowledged.
+  - Identity lookup failures log the affected DID, underlying cause, and classified kind (`not_found`, `transient`, or `no_endpoint`).
+  - Processing failures are counted per host with a bounded reason label in `relay_host_processing_failures_total`, and reconnect warnings log the retry attempt.
+
 ## 0.12.0
 
 ### Minor Changes
