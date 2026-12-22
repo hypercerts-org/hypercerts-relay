@@ -1,5 +1,5 @@
 ---
-'hypercerts-relay': patch
+'hypercerts-relay': minor
 ---
 
 - Relay waits with growing, capped backoff before redialing after a source processing failure instead of tight-loop retrying the same event. A handler-failure wait resets only after the cursor advances past the failed position; a disconnect with no failed handler position resets when cursor progress is acknowledged.
