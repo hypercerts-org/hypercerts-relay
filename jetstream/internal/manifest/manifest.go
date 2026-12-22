@@ -253,6 +253,18 @@ func (m *Manifest) finishLoad(err error) {
 	close(m.ready)
 }
 
+// Ready reports whether the initial load has finished, successfully or not.
+// It never blocks. Callers that must not wait during warmup can use Ready
+// before calling a manifest query.
+func (m *Manifest) Ready() bool {
+	select {
+	case <-m.ready:
+		return true
+	default:
+		return false
+	}
+}
+
 // Wait blocks until the initial manifest load finishes. It returns the
 // load error, if any, or ctx.Err() if the caller stops waiting first.
 func (m *Manifest) Wait(ctx context.Context) error {
@@ -267,10 +279,11 @@ func (m *Manifest) Wait(ctx context.Context) error {
 }
 
 func (m *Manifest) waitReady() error {
-	<-m.ready
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	return m.loadErr
+	return m.Wait(context.Background())
+}
+
+func (m *Manifest) waitReadyContext(ctx context.Context) error {
+	return m.Wait(ctx)
 }
 
 func manifestLoadConcurrency() int {
@@ -885,7 +898,13 @@ type SegmentBlockSelection struct {
 // misses are omitted entirely. Results are ascending by segment Idx;
 // the returned slices are fresh and safe for the caller to retain.
 func (m *Manifest) SelectBlocksForDID(did string) ([]SegmentBlockSelection, error) {
-	if err := m.waitReady(); err != nil {
+	return m.SelectBlocksForDIDContext(context.Background(), did)
+}
+
+// SelectBlocksForDIDContext is SelectBlocksForDID but stops waiting for the
+// initial manifest load when ctx is done.
+func (m *Manifest) SelectBlocksForDIDContext(ctx context.Context, did string) ([]SegmentBlockSelection, error) {
+	if err := m.waitReadyContext(ctx); err != nil {
 		return nil, err
 	}
 	m.mu.RLock()
@@ -921,7 +940,13 @@ func (m *Manifest) SelectBlocksForDID(did string) ([]SegmentBlockSelection, erro
 // missed block. Ascending by path; empty when every on-disk segment is
 // resident.
 func (m *Manifest) ActiveSegmentPaths() ([]string, error) {
-	if err := m.waitReady(); err != nil {
+	return m.ActiveSegmentPathsContext(context.Background())
+}
+
+// ActiveSegmentPathsContext is ActiveSegmentPaths but stops waiting for the
+// initial manifest load when ctx is done.
+func (m *Manifest) ActiveSegmentPathsContext(ctx context.Context) ([]string, error) {
+	if err := m.waitReadyContext(ctx); err != nil {
 		return nil, err
 	}
 	files, err := ingest.SegmentFilesFS(m.opts.FS, m.opts.SegmentsDir)

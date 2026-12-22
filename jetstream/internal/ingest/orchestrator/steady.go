@@ -59,6 +59,7 @@ func (o *Orchestrator) runSteadyState(ctx context.Context) error {
 			// hypercerts: Bootstrap and restart share the same persisted collection policy.
 			CollectionPolicy:     o.cfg.CollectionPolicy,
 			ReconcileSnapshot:    o.ReconcileSnapshot,
+			SnapshotSelector:     o.cfg.SnapshotSelector,
 			PolicyGate:           o.currentPolicyGate(),
 			Attribution:          o.cfg.Attribution,
 			AttributionDomain:    o.cfg.AttributionDomain,
