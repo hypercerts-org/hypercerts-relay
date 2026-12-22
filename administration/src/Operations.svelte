@@ -222,13 +222,16 @@
       if (job.diagnostics.pdsCooldownUntil) {
         return `Paused — PDS cooldown until ${timeLabel(job.diagnostics.pdsCooldownUntil)}.`;
       }
-      if (job.diagnostics.retryAt) {
+      if (job.diagnostics.retryAt && job.diagnostics.execution === "waiting") {
         return `Waiting for repository retry until ${timeLabel(job.diagnostics.retryAt)}.`;
       }
       if (reason) return `Reason: ${reason}`;
-      return job.state === "running"
-        ? "Listing repositories from the PDS."
-        : "Queued.";
+      if (job.state === "running") {
+        return job.totalReposKnown
+          ? "Processing repositories."
+          : "Listing repositories from the PDS.";
+      }
+      return "Queued.";
     }
     if (job.state === "complete") return "All repositories processed.";
     if (job.state === "canceled") return "Canceled.";

@@ -1005,7 +1005,7 @@ test("job execution diagnostics stay distinct from durable state and lazy detail
       within(pendingRow!).getByText(/Waiting for repository retry/),
     ).toBeTruthy();
     expect(
-      within(runningRow!).getByText("Listing repositories from the PDS."),
+      within(runningRow!).getByText("Processing repositories."),
     ).toBeTruthy();
     expect(within(stoppedRow!).getByText("Canceled.")).toBeTruthy();
     const completeRow = screen.getByText("complete-job").closest("tr");
@@ -1141,6 +1141,68 @@ test("job execution diagnostics stay distinct from durable state and lazy detail
     cleanup();
     vi.unstubAllGlobals();
   }
+});
+
+test("job status reason marks processing only once inventory is known", () => {
+  renderJobs([
+    repositoryJob("listing-job", "https://listing.example", {
+      state: "running",
+      completedRepos: 0,
+      totalRepos: 0,
+      totalReposKnown: false,
+      diagnostics: { execution: "running" },
+    }),
+    repositoryJob("processing-job", "https://processing.example", {
+      state: "running",
+      completedRepos: 2,
+      totalRepos: 4,
+      diagnostics: {
+        execution: "running",
+        retryAt: "2026-09-09T00:00:01.000Z",
+      },
+    }),
+    repositoryJob("queued-job", "https://queued.example", {
+      state: "pending",
+      diagnostics: {
+        execution: "queued",
+        retryAt: "2026-09-09T00:00:01.000Z",
+      },
+    }),
+    repositoryJob("waiting-job", "https://waiting.example", {
+      state: "pending",
+      diagnostics: {
+        execution: "waiting",
+        reason: "repository_retry",
+        retryAt: "2026-09-09T00:00:01.000Z",
+      },
+    }),
+    repositoryJob("cooldown-job", "https://cooldown.example", {
+      state: "running",
+      diagnostics: {
+        execution: "running",
+        pdsCooldownUntil: "2026-09-09T00:00:01.000Z",
+      },
+    }),
+  ]);
+  const row = (id: string) => screen.getByText(id).closest("tr")!;
+  expect(
+    within(row("listing-job")).getByText(
+      "Listing repositories from the PDS.",
+    ),
+  ).toBeTruthy();
+  expect(
+    within(row("processing-job")).getByText("Processing repositories."),
+  ).toBeTruthy();
+  expect(
+    within(row("processing-job")).queryByText(/Waiting for repository retry/),
+  ).toBeNull();
+  expect(within(row("queued-job")).getByText("Queued.")).toBeTruthy();
+  expect(
+    within(row("waiting-job")).getByText(/Waiting for repository retry/),
+  ).toBeTruthy();
+  expect(
+    within(row("cooldown-job")).getByText(/Paused — PDS cooldown/),
+  ).toBeTruthy();
 });
 
 test("expired repository snapshot resets accumulated rows and offers a first-page restart", async () => {
