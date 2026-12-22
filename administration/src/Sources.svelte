@@ -1,7 +1,7 @@
 <script lang="ts">
   import { afterUpdate } from "svelte";
   import State from "./State.svelte";
-  import AcquisitionEvidence from "./AcquisitionEvidence.svelte";
+  import BackfillSummary from "./BackfillSummary.svelte";
   import AccountQuota from "./AccountQuota.svelte";
   import {
     api,
@@ -410,7 +410,7 @@
               jetstreamStats,
               coverageUnavailable && !jetstreamStats,
             )}<small
-              >Verified repositories scanned in current-policy acquisition.</small
+              >Verified repositories scanned in the current backfill.</small
             >
           </dd>
         </div>
@@ -419,7 +419,7 @@
             <dt>Backfill progress</dt>
             <dd>
               <div class="acq-evidence-inline">
-                <AcquisitionEvidence
+                <BackfillSummary
                   variant="summary"
                   showDisclosure={false}
                   acquisition={jetstreamStats.acquisition}
@@ -427,7 +427,7 @@
                 />
                 <details class="acq-inline-details">
                   <summary>Details</summary>
-                  <AcquisitionEvidence
+                  <BackfillSummary
                     variant="details"
                     showDisclosure={false}
                     acquisition={jetstreamStats.acquisition}
@@ -480,8 +480,8 @@
                     jetstreamStats.diagnostics?.pdsCooldownUntil,
                   ).toLocaleString()}</small
                 >{:else if !jetstreamStats.diagnostics?.retryAt}<small
-                  >No legacy execution retry deadline reported; see acquisition
-                  diagnostics for recorded timing.</small
+                  >No legacy execution retry deadline reported; see backfill
+                  details for recorded timing.</small
                 >{/if}
             </dd>
           </div>
@@ -491,7 +491,7 @@
               <State
                 value={jetstreamStats.acquisition?.state ?? "unknown"}
               /><small
-                >Current acquisition snapshot only; history and live freshness
+                >Current backfill snapshot only; history and live freshness
                 are independently unknown.</small
               >
             </dd>

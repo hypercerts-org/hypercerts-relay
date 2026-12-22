@@ -560,7 +560,7 @@ test("jobs explain recovery types and use operator-facing progress labels", asyn
   expect(screen.getByText("Collections")).toBeTruthy();
   expect(screen.getAllByText("Purpose")).toHaveLength(2);
   expect(screen.getAllByText("Quota recovery")).toHaveLength(2);
-  expect(screen.getByText("Acquisition evidence")).toBeTruthy();
+  expect(screen.getByText("Backfill summary")).toBeTruthy();
   expect(screen.getByText("Status")).toBeTruthy();
   expect(screen.getByText("3 of 10 repositories processed")).toBeTruthy();
   expect(screen.queryByText("Progress scope: job inventory")).toBeNull();
@@ -1505,7 +1505,7 @@ test("selected source detail is loaded on demand without background polling", as
       "Up to 3 attempts per repository",
     );
     expect(document.body.textContent).toContain(
-      "Current acquisition snapshot only; history and live freshness",
+      "Current backfill snapshot only; history and live freshness",
     );
     expect(document.body.textContent).toContain(
       "History: unknown; live freshness: unknown",

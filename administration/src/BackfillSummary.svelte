@@ -81,10 +81,10 @@
     ? summaryCounters.filter(([key]) => isKnown(acquisition?.counts?.[key]))
     : [];
   $: stateCopy = !acquisition
-    ? "Acquisition evidence not recorded"
+    ? "Backfill not recorded"
     : hasKnownCounters
       ? ""
-      : "Acquisition evidence not recorded yet";
+      : "Backfill not recorded yet";
   $: unresolvedRepos = context?.diagnostics?.unresolvedRepos;
   $: showUnresolvedWarning =
     isKnown(unresolvedRepos) &&
@@ -233,12 +233,12 @@
   <section
     class="evidence-panel"
     id={controls}
-    aria-label={`Acquisition evidence details${label ? ` for ${label}` : ""}`}
+    aria-label={`Backfill summary details${label ? ` for ${label}` : ""}`}
   >
     <div class="evidence-head">
       <div>
-        <p class="eyebrow">Acquisition evidence details</p>
-        <h3>Current-policy acquisition</h3>
+        <p class="eyebrow">Backfill summary details</p>
+        <h3>Current backfill</h3>
       </div>
       <div class="evidence-head-actions">
         <State value={state} />
@@ -275,15 +275,15 @@
         </div>
         {#if !acquisition}
           <p class="evidence-callout">
-            <strong>Acquisition evidence not returned.</strong> Jetstream recorded
-            job progress and repository diagnostics, but no current-policy
-            acquisition counters for this job. Every counter below is
+            <strong>Backfill summary not returned.</strong> Jetstream recorded
+            job progress and repository diagnostics, but no current backfill
+            counters for this job. Every counter below is
             <em>Unknown</em> — not recorded, not zero.
           </p>
         {:else if !hasKnownCounters}
           <p class="evidence-callout">
-            <strong>Acquisition evidence not recorded yet.</strong> Jetstream has
-            not recorded durable current-policy counters for this job. Every
+            <strong>Backfill summary not recorded yet.</strong> Jetstream has
+            not recorded durable current backfill counters for this job. Every
             counter below is <em>Unknown</em> — not recorded, not zero.
           </p>
         {/if}
@@ -381,7 +381,7 @@
           </div>
         </dl>
         <p class="evidence-note">
-          Independently unknown; completed acquisition does not establish
+          Independently unknown; a completed backfill does not establish
           either.
         </p>
       </div>
@@ -390,7 +390,7 @@
           <h4>Job-level context</h4>
           <p class="evidence-note">
             Job progress and repository diagnostics are job-level fields,
-            separate from the acquisition counters.
+            separate from the backfill counters.
           </p>
           <dl class="field-list">
             <div>

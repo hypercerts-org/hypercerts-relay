@@ -6,7 +6,7 @@ import {
   screen,
   within,
 } from "@testing-library/svelte";
-import AcquisitionEvidence from "../src/AcquisitionEvidence.svelte";
+import BackfillSummary from "../src/BackfillSummary.svelte";
 import Operations from "../src/Operations.svelte";
 afterEach(cleanup);
 function fieldValue(label: string) {
@@ -26,7 +26,7 @@ const complete = {
   diagnostics: { lastProgressAt: "2026-10-22T12:00:00Z", attempts: 0 },
 };
 test("sparse complete evidence distinguishes successful no-match work and zero", () => {
-  render(AcquisitionEvidence, { acquisition: complete });
+  render(BackfillSummary, { acquisition: complete });
   expect(screen.getByText("complete")).toBeTruthy();
   expect(screen.getByText((14539).toLocaleString())).toBeTruthy();
   expect(fieldValue("Unresolved repositories")).toBe("0");
@@ -49,7 +49,7 @@ test("unknown acquisition and null values never become zero", () => {
     },
     diagnostics: { lastProgressAt: "invalid", attempts: 0 },
   };
-  render(AcquisitionEvidence, { acquisition: unknown });
+  render(BackfillSummary, { acquisition: unknown });
   expect(screen.getAllByText("Unknown").length).toBeGreaterThanOrEqual(6);
   expect(fieldValue("Attempts")).toBe("0");
   expect(fieldValue("Last progress")).toBe("Unknown");
@@ -138,7 +138,7 @@ test("failed partial shows explicit retry and bounded diagnostics without health
       retryAction: "explicit_retry",
     },
   };
-  const { container } = render(AcquisitionEvidence, { acquisition });
+  const { container } = render(BackfillSummary, { acquisition });
   expect(screen.getByText((5980).toLocaleString())).toBeTruthy();
   expect(screen.getByText(/Explicit retry required/)).toBeTruthy();
   expect(screen.getByText(/did:plc:example/)).toBeTruthy();
@@ -190,7 +190,7 @@ test("jobs show authoritative acquisition independently from execution controls"
     submit,
     action: async () => {},
   });
-  expect(screen.getByText(/Acquisition evidence/)).toBeTruthy();
+  expect(screen.getByText(/Backfill summary/)).toBeTruthy();
   expect(screen.getByText((5978).toLocaleString())).toBeTruthy();
   expect(screen.getByText((8561).toLocaleString())).toBeTruthy();
   expect(screen.queryByText(/Failure category/)).toBeNull();
@@ -208,7 +208,7 @@ test("jobs show authoritative acquisition independently from execution controls"
   expect(fieldValue("Live freshness")).toBe("Unknown");
   const hideDetails = within(
     screen.getByRole("region", {
-      name: "Acquisition evidence details for https://failed.example",
+      name: "Backfill summary details for https://failed.example",
     }),
   ).getByRole("button", {
     name: "Hide details for https://failed.example",
@@ -221,7 +221,7 @@ test("jobs show authoritative acquisition independently from execution controls"
   );
 });
 test("failed summary shows progress for processed repositories", () => {
-  const { container } = render(AcquisitionEvidence, {
+  const { container } = render(BackfillSummary, {
     props: {
       variant: "summary",
       acquisition: { ...complete, state: "failed" },
@@ -246,7 +246,7 @@ test("failed summary shows progress for processed repositories", () => {
   expect(container.querySelector(".progress-fill")).toBeTruthy();
 });
 test("retry waiting conveys no timing", () => {
-  render(AcquisitionEvidence, {
+  render(BackfillSummary, {
     acquisition: {
       state: "retry_waiting",
       progressScope: "job_inventory",
@@ -266,7 +266,7 @@ test("retry waiting conveys no timing", () => {
 });
 
 test("retry waiting renders recorded deadlines and classified failure without inventing timing", () => {
-  render(AcquisitionEvidence, {
+  render(BackfillSummary, {
     acquisition: {
       ...complete,
       state: "retry_waiting",

@@ -1,7 +1,7 @@
 <script lang="ts">
   import { tick } from "svelte";
   import State from "./State.svelte";
-  import AcquisitionEvidence from "./AcquisitionEvidence.svelte";
+  import BackfillSummary from "./BackfillSummary.svelte";
   import type { CoveragePage } from "./api";
   import {
     api,
@@ -235,7 +235,7 @@
       catches up accounts that become admitted after a quota increase. Each PDS
       backfill inventories active repositories directly from that PDS;
       Relay-observed account counts do not limit it. Job status comes from
-      Jetstream. Acquisition progress is job-wide, not measured per collection.
+      Jetstream. Backfill progress is job-wide, not measured per collection.
       Newest jobs are listed first.
     </p>
   </div>
@@ -291,7 +291,7 @@
       <caption>Jetstream jobs</caption><thead
         ><tr
           ><th>PDS / Job id / Created</th><th>Collections</th><th>Purpose</th
-          ><th>Acquisition evidence</th><th>Status</th><th>Actions</th></tr
+          ><th>Backfill summary</th><th>Status</th><th>Actions</th></tr
         ></thead
       ><tbody
         >{#each jobs as job}{@const currentJob =
@@ -307,7 +307,7 @@
               >{currentJob.policy.collections.join(", ") ||
                 "No collections"}</td
             ><td>{jobPurpose(currentJob)}</td><td
-              ><AcquisitionEvidence
+              ><BackfillSummary
                 variant="summary"
                 acquisition={currentJob.acquisition}
                 context={currentJob}
@@ -369,7 +369,7 @@
             ></tr
           >{#if openEvidenceJob === currentJob.id}<tr class="evidence-row"
               ><td colspan="6">
-                <AcquisitionEvidence
+                <BackfillSummary
                   variant="details"
                   acquisition={currentJob.acquisition}
                   context={currentJob}
@@ -485,8 +485,8 @@
     <p class="eyebrow">Retention evidence</p>
     <h1>Collection coverage</h1>
     <p>
-      Coverage is grouped by PDS and selected collections. Acquisition evidence
-      and progress come from the matching backfill job and are job-wide, not
+      Coverage is grouped by PDS and selected collections. Backfill progress and
+      diagnostics come from the matching backfill job and are job-wide, not
       measured separately for each collection. Expand a PDS to see the selected
       collections and the current-state coverage known for that source.
     </p>
@@ -525,7 +525,7 @@
             No collections selected by this empty policy.
           </p>{/if}
         <div class="acq-evidence-inline">
-          <AcquisitionEvidence
+          <BackfillSummary
             variant="summary"
             showDisclosure={false}
             acquisition={group.item.acquisition}
@@ -534,7 +534,7 @@
           />
           <details class="acq-inline-details">
             <summary>Details</summary>
-            <AcquisitionEvidence
+            <BackfillSummary
               variant="details"
               showDisclosure={false}
               acquisition={group.item.acquisition}
@@ -570,7 +570,7 @@
                       freshness: {group.item.live?.state ?? "Unknown"}</small
                     ></td
                   ><td
-                    >Acquisition progress is job-wide; not measured per
+                    >Backfill progress is job-wide; not measured per
                     collection.</td
                   ></tr
                 >
