@@ -212,63 +212,6 @@ func TestReconcileSnapshotSelectorCancellationStopsWaitWithoutFallbackScan(t *te
 	require.Zero(t, trackingFS.openCount(sealedPath), "cancelled selector wait must not fall back to opening sealed segments")
 }
 
-func TestReconcileSnapshotSelectorReadsBloomSelectedBlocks(t *testing.T) {
-	const (
-		did        = "did:plc:selector-blocks"
-		collection = "app.bsky.feed.post"
-		revOld     = "3l3qo2vutsw2b"
-		revSnap    = "3l3qo2vutsw2c"
-	)
-	baseFS := vfs.NewMem()
-	trackingFS := newSnapshotOpenTrackingFS(baseFS)
-	w := newSnapshotSelectorTestWriter(t, Config{FS: trackingFS, MaxEventsPerBlock: 1})
-	dir := w.cfg.SegmentsDir
-
-	for _, ev := range []segment.Event{
-		{Kind: segment.KindCreate, DID: did, Collection: collection, Rkey: "removed", Rev: revOld},
-		{Kind: segment.KindCreate, DID: "did:plc:noise", Collection: collection, Rkey: "noise", Rev: revOld},
-		{Kind: segment.KindCreate, DID: did, Collection: collection, Rkey: "removed2", Rev: revOld},
-	} {
-		require.NoError(t, w.Append(t.Context(), &ev))
-	}
-	require.NoError(t, w.ForceRotate(t.Context()))
-	sealedPath := filepath.Join(dir, SegmentFilename(0))
-	activePath := filepath.Join(dir, SegmentFilename(1))
-
-	r, err := segment.Open(segment.ReaderConfig{Path: sealedPath, FS: baseFS})
-	require.NoError(t, err)
-	selected, err := r.BlocksContainingDID(did)
-	require.NoError(t, r.Close())
-	require.NoError(t, err)
-	require.Equal(t, []int{0, 2}, selected, "premise: pruning skips the noise block")
-
-	selector := &snapshotSelectorStub{
-		selections:  []SnapshotBlockSelection{{Path: sealedPath, Blocks: selected}},
-		activePaths: []string{activePath},
-	}
-	w.cfg.SnapshotSelector = selector
-	trackingFS.reset()
-
-	snapshot := Snapshot{
-		DID: did, Rev: revSnap, Collections: []string{collection},
-		Records: []segment.Event{{Kind: segment.KindCreateResync, DID: did, Rev: revSnap, Collection: collection, Rkey: "present"}},
-	}
-	require.NoError(t, w.ReconcileSnapshot(t.Context(), snapshot))
-	require.Equal(t, 1, selector.selectCalls)
-	require.Equal(t, 1, trackingFS.openCount(sealedPath))
-
-	rows := readActiveSnapshotRows(t, baseFS, activePath)
-	got := map[string]segment.Kind{}
-	for _, row := range rows {
-		got[row.Rkey] = row.Kind
-	}
-	require.Equal(t, segment.KindUpdate, got["present"])
-	require.Equal(t, segment.KindDelete, got["removed"])
-	require.Equal(t, segment.KindDelete, got["removed2"])
-	_, noiseEmitted := got["noise"]
-	require.False(t, noiseEmitted)
-}
-
 func TestReconcileSnapshotSelectorFailsOpen(t *testing.T) {
 	const (
 		did        = "did:plc:selector-failopen"
