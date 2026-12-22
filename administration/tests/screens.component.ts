@@ -12,10 +12,12 @@ import Operations from "../src/Operations.svelte";
 import Limits from "../src/Limits.svelte";
 import AccountQuota from "../src/AccountQuota.svelte";
 import type {
+  CoverageSource,
   Job,
   JobDiagnostics,
   JobStateFilter,
 } from "../server/contracts.ts";
+import type { Source } from "../src/api";
 
 type RepositoryJobOverrides = Partial<
   Omit<Job, "id" | "pds" | "policy" | "diagnostics">
@@ -71,6 +73,115 @@ function deferred<T>() {
     reject = rej;
   });
   return { promise, resolve, reject };
+}
+
+type CoverageItemFixture = Omit<CoverageSource, "reason"> & {
+  reason?: string | null;
+};
+
+function sourceRow(hostname: string, overrides: Partial<Source> = {}): Source {
+  return {
+    HostID: 1,
+    Hostname: hostname,
+    NoSSL: false,
+    DesiredState: "enabled",
+    RuntimeState: "connected",
+    Revision: 1,
+    RecoveryRequired: false,
+    LastDurableCursor: 12,
+    Validation: { Status: "passed", Reason: "" },
+    AccountQuota: { Count: 0, Limit: 100 },
+    ...overrides,
+  };
+}
+
+function coverageItem(
+  matchingJob: boolean,
+  overrides: Partial<CoverageItemFixture> = {},
+): CoverageItemFixture {
+  return {
+    pds: "https://outside.example",
+    sourceRevision: 1,
+    matchingJob,
+    acquisition: {
+      state: "complete",
+      progressScope: "job_inventory",
+      counts: {
+        initialInventory: 13895,
+        scanned: 13895,
+        matching: 2,
+        noMatch: 13893,
+        unresolved: 0,
+        attributableRecords: 43,
+      },
+      diagnostics: { lastProgressAt: null, attempts: 1 },
+    },
+    history: { state: "unknown" },
+    live: { state: "unknown" },
+    policy: { revision: 2, collections: ["app.bsky.feed.post"] },
+    ...(matchingJob
+      ? {
+          jobId: "job-1",
+          state: "complete",
+          completedRepos: 43,
+          totalRepos: 13895,
+          totalReposKnown: true,
+          createdAt: "2026-09-09T00:00:00.000Z",
+          lastProgressAt: "2026-09-09T00:00:30.000Z",
+          reason: null,
+          coverage: "current_state",
+          diagnostics: {
+            execution: "complete" as const,
+            unresolvedRepos: 0,
+            retryingRepos: 0,
+            maxRepositoryAttempts: 3,
+          },
+        }
+      : {}),
+    ...overrides,
+  };
+}
+
+function sourceCoverageFetcher(source: Source, item: CoverageItemFixture) {
+  return vi.fn((url: string) =>
+    Promise.resolve(
+      url.includes("/coverage")
+        ? {
+            ok: true,
+            status: 200,
+            json: () =>
+              Promise.resolve({
+                schemaVersion: 1,
+                scope: "enabled_sources_current_policy",
+                policy: { revision: 2, collections: ["app.bsky.feed.post"] },
+                aggregate: {
+                  scope: "enabled_sources_current_policy",
+                  policy: {
+                    revision: 2,
+                    collections: ["app.bsky.feed.post"],
+                  },
+                  enabledSources: 1,
+                  state: "complete",
+                },
+                items: [item],
+              }),
+          }
+        : { ok: true, status: 200, json: () => Promise.resolve(source) },
+    ),
+  );
+}
+
+async function loadSourceDetail(source: Source, item: CoverageItemFixture) {
+  const fetcher = sourceCoverageFetcher(source, item);
+  vi.stubGlobal("fetch", fetcher);
+  render(Sources, { rows: [], submit: vi.fn() });
+  await fireEvent.input(screen.getByLabelText("Filter to PDS"), {
+    target: { value: `https://${source.Hostname}` },
+  });
+  await fireEvent.click(screen.getByRole("button", { name: "Filter" }));
+  expect(await screen.findByText("connected")).toBeTruthy();
+  expect((await screen.findAllByText("13895")).length).toBeGreaterThan(0);
+  return fetcher;
 }
 afterEach(cleanup);
 test.each([
@@ -397,7 +508,7 @@ test("rate limits show current globals and PDS typeahead suggestions", async () 
   ).toBeTruthy();
 });
 
-test("jobs explain recovery types and use operator-facing progress labels", () => {
+test("jobs explain recovery types and use operator-facing progress labels", async () => {
   render(Operations, {
     screen: "jobs",
     submit: vi.fn(),
@@ -451,14 +562,19 @@ test("jobs explain recovery types and use operator-facing progress labels", () =
   expect(screen.getAllByText("Quota recovery")).toHaveLength(2);
   expect(screen.getByText("Acquisition evidence")).toBeTruthy();
   expect(screen.getByText("Status")).toBeTruthy();
-  expect(screen.getByText("3", { selector: "dd" })).toBeTruthy();
-  expect(screen.getByText("Progress scope: job inventory")).toBeTruthy();
   expect(screen.getByText("3 of 10 repositories processed")).toBeTruthy();
+  expect(screen.queryByText("Progress scope: job inventory")).toBeNull();
   expect(screen.queryByText(/Revision/)).toBeNull();
+  expect(screen.getByText(/Last progress/)).toBeTruthy();
   expect(
-    screen.getByText(
-      `Last progress: ${new Date("2026-09-09T00:00:30.000Z").toLocaleString()}`,
-    ),
+    screen.getByText(new Date("2026-09-09T00:00:30.000Z").toLocaleString()),
+  ).toBeTruthy();
+  await fireEvent.click(
+    screen.getByRole("button", { name: "Details for https://pds.example" }),
+  );
+  expect(screen.getByText("Progress scope: job inventory")).toBeTruthy();
+  expect(
+    within(screen.getByText("Verified scanned").closest("div")!).getByText("3"),
   ).toBeTruthy();
   expect(
     screen.getByText("Could not list repositories: the PDS returned HTTP 503."),
@@ -791,9 +907,10 @@ test("job execution diagnostics stay distinct from durable state and lazy detail
     expect(
       within(completeRow!).queryByRole("button", { name: "Retry job" }),
     ).toBeNull();
+    expect(within(completeRow!).getByText(/Last progress/)).toBeTruthy();
     expect(
       within(completeRow!).getByText(
-        `Last progress: ${new Date("2026-09-09T00:00:30.000Z").toLocaleString()}`,
+        new Date("2026-09-09T00:00:30.000Z").toLocaleString(),
       ),
     ).toBeTruthy();
     expect(
@@ -802,7 +919,7 @@ test("job execution diagnostics stay distinct from durable state and lazy detail
     // A finished, single-run job omits redundant execution diagnostics.
     for (const noise of [
       /historical coverage/,
-      /Job runs/,
+      /job runs/i,
       /attempts per repository/,
       /unresolved$/,
     ]) {
@@ -815,8 +932,8 @@ test("job execution diagnostics stay distinct from durable state and lazy detail
       within(stoppedRow!).getByText("1 repositories unresolved"),
     ).toBeTruthy();
     expect(
-      within(stoppedRow!).getByText("Up to 3 attempts per repository"),
-    ).toBeTruthy();
+      within(stoppedRow!).queryByText(/Up to 3 attempts per repository/),
+    ).toBeNull();
     expect(
       within(stoppedRow!).getByRole("button", { name: "Retry job" }),
     ).toBeTruthy();
@@ -824,10 +941,14 @@ test("job execution diagnostics stay distinct from durable state and lazy detail
       screen.getByRole("button", { name: "Repository list unavailable" }),
     ).toBeTruthy();
     expect(screen.queryByText("12 repositories processed")).toBeNull();
-    expect(screen.getByText("Job runs: 4")).toBeTruthy();
+    expect(within(pendingRow!).getByText("4 job runs")).toBeTruthy();
     expect(
-      within(pendingRow!).getByText(/Up to 3 attempts per repository/),
-    ).toBeTruthy();
+      within(pendingRow!).queryByText(/Up to 3 attempts per repository/),
+    ).toBeNull();
+    await fireEvent.click(
+      screen.getByRole("button", { name: "Details for https://stopped.example" }),
+    );
+    expect(screen.getByText(/Up to 3 attempts per repository/)).toBeTruthy();
     expect(document.body.textContent).toContain(
       "Diagnostics describe current execution, not historical completeness",
     );
@@ -1370,84 +1491,9 @@ test("coverage groups collections by collapsed PDS and explains unknown history"
 });
 
 test("selected source detail is loaded on demand without background polling", async () => {
-  const source = {
-    HostID: 1,
-    Hostname: "outside.example",
-    NoSSL: false,
-    DesiredState: "enabled",
-    RuntimeState: "connected",
-    Revision: 1,
-    RecoveryRequired: true,
-    LastDurableCursor: 12,
-    Validation: { Status: "passed", Reason: "" },
-    AccountQuota: { Count: 0, Limit: 100 },
-  };
-  const fetcher = vi.fn().mockImplementation(async (url: string) =>
-    url.includes("/coverage")
-      ? {
-          ok: true,
-          status: 200,
-          json: async () => ({
-            schemaVersion: 1,
-            scope: "enabled_sources_current_policy",
-            policy: { revision: 2, collections: ["app.bsky.feed.post"] },
-            aggregate: {
-              scope: "enabled_sources_current_policy",
-              policy: { revision: 2, collections: ["app.bsky.feed.post"] },
-              enabledSources: 1,
-              state: "complete",
-            },
-            items: [
-              {
-                pds: "https://outside.example",
-                sourceRevision: 1,
-                matchingJob: true,
-                acquisition: {
-                  state: "complete",
-                  progressScope: "job_inventory",
-                  counts: {
-                    initialInventory: 13895,
-                    scanned: 13895,
-                    matching: 2,
-                    noMatch: 13893,
-                    unresolved: 0,
-                    attributableRecords: 43,
-                  },
-                  diagnostics: { lastProgressAt: null, attempts: 1 },
-                },
-                history: { state: "unknown" },
-                live: { state: "unknown" },
-                policy: { revision: 2, collections: ["app.bsky.feed.post"] },
-                jobId: "job-1",
-                state: "complete",
-                completedRepos: 43,
-                totalRepos: 13895,
-                totalReposKnown: true,
-                createdAt: "2026-09-09T00:00:00.000Z",
-                lastProgressAt: "2026-09-09T00:00:30.000Z",
-                reason: null,
-                coverage: "current_state",
-                diagnostics: {
-                  execution: "complete",
-                  unresolvedRepos: 0,
-                  retryingRepos: 0,
-                  maxRepositoryAttempts: 3,
-                },
-              },
-            ],
-          }),
-        }
-      : { ok: true, status: 200, json: async () => source },
-  );
-  vi.stubGlobal("fetch", fetcher);
+  const source = sourceRow("outside.example", { RecoveryRequired: true });
   try {
-    render(Sources, { rows: [], submit: vi.fn() });
-    await fireEvent.input(screen.getByLabelText("Filter to PDS"), {
-      target: { value: "https://outside.example" },
-    });
-    await fireEvent.click(screen.getByRole("button", { name: "Filter" }));
-    expect(await screen.findByText("connected")).toBeTruthy();
-    expect((await screen.findAllByText("13895")).length).toBeGreaterThan(0);
+    const fetcher = await loadSourceDetail(source, coverageItem(true));
     expect(screen.getAllByText("43").length).toBeGreaterThan(0);
     expect(screen.getByText("Execution")).toBeTruthy();
     expect(
@@ -1472,6 +1518,19 @@ test("selected source detail is loaded on demand without background polling", as
       screen.getByRole("button", { name: "Backfill collections" }),
     ).toBeTruthy();
     expect(fetcher).toHaveBeenCalledTimes(2);
+  } finally {
+    cleanup();
+    vi.unstubAllGlobals();
+  }
+});
+test("source detail without a matching job omits job context", async () => {
+  const source = sourceRow("outside.example");
+  try {
+    await loadSourceDetail(source, coverageItem(false));
+    expect(
+      screen.queryByText(/Repository list unavailable; total unknown/),
+    ).toBeNull();
+    expect(screen.queryByText("Job-level context")).toBeNull();
   } finally {
     cleanup();
     vi.unstubAllGlobals();

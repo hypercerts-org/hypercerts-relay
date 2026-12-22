@@ -1,8 +1,17 @@
 import { afterEach, expect, test, vi } from "vitest";
-import { cleanup, render, screen } from "@testing-library/svelte";
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  within,
+} from "@testing-library/svelte";
 import AcquisitionEvidence from "../src/AcquisitionEvidence.svelte";
 import Operations from "../src/Operations.svelte";
 afterEach(cleanup);
+function fieldValue(label: string) {
+  return screen.getByText(label).nextElementSibling?.textContent?.trim();
+}
 const complete = {
   state: "complete" as const,
   progressScope: "job_inventory" as const,
@@ -19,8 +28,8 @@ const complete = {
 test("sparse complete evidence distinguishes successful no-match work and zero", () => {
   render(AcquisitionEvidence, { acquisition: complete });
   expect(screen.getByText("complete")).toBeTruthy();
-  expect(screen.getByText("14539")).toBeTruthy();
-  expect(screen.getByText("0", { selector: "dd" })).toBeTruthy();
+  expect(screen.getByText((14539).toLocaleString())).toBeTruthy();
+  expect(fieldValue("Unresolved repositories")).toBe("0");
   expect(
     screen.getByText(/No-match repositories are successfully scanned/),
   ).toBeTruthy();
@@ -42,8 +51,8 @@ test("unknown acquisition and null values never become zero", () => {
   };
   render(AcquisitionEvidence, { acquisition: unknown });
   expect(screen.getAllByText("Unknown").length).toBeGreaterThanOrEqual(6);
-  expect(screen.getByText("Attempts: 0")).toBeTruthy();
-  expect(screen.getByText(/Last progress: Unknown/)).toBeTruthy();
+  expect(fieldValue("Attempts")).toBe("0");
+  expect(fieldValue("Last progress")).toBe("Unknown");
 });
 test("all-enabled aggregate is authoritative across empty item pages", () => {
   const view = render(Operations, {
@@ -130,12 +139,12 @@ test("failed partial shows explicit retry and bounded diagnostics without health
     },
   };
   const { container } = render(AcquisitionEvidence, { acquisition });
-  expect(screen.getByText("5980")).toBeTruthy();
+  expect(screen.getByText((5980).toLocaleString())).toBeTruthy();
   expect(screen.getByText(/Explicit retry required/)).toBeTruthy();
   expect(screen.getByText(/did:plc:example/)).toBeTruthy();
   expect(container.querySelector(".good")).toBeNull();
 });
-test("jobs show authoritative acquisition independently from execution controls", () => {
+test("jobs show authoritative acquisition independently from execution controls", async () => {
   const job = {
     diagnostics: {
       execution: "stopped" as const,
@@ -181,17 +190,60 @@ test("jobs show authoritative acquisition independently from execution controls"
     submit,
     action: async () => {},
   });
-  expect(screen.getByText("5980")).toBeTruthy();
-  expect(screen.getByText(/Failure category: source unavailable/)).toBeTruthy();
-  expect(screen.getAllByText(/Last progress:/)[0]).toBeTruthy();
-  expect(screen.getByText("Attempts: 3")).toBeTruthy();
+  expect(screen.getByText(/Acquisition evidence/)).toBeTruthy();
+  expect(screen.getByText((5978).toLocaleString())).toBeTruthy();
+  expect(screen.getByText((8561).toLocaleString())).toBeTruthy();
+  expect(screen.queryByText(/Failure category/)).toBeNull();
+  expect(screen.getByText(/Execution: stopped/)).toBeTruthy();
+  expect(screen.getByRole("button", { name: "Retry job" })).toBeTruthy();
+  await fireEvent.click(
+    screen.getByRole("button", { name: "Details for https://failed.example" }),
+  );
+  expect(screen.getByText((5980).toLocaleString())).toBeTruthy();
+  expect(fieldValue("Failure category")).toBe("source unavailable");
+  expect(fieldValue("Attempts")).toBe("3");
   expect(screen.getByText(/did:plc:example/)).toBeTruthy();
   expect(screen.getByText("Explicit retry required")).toBeTruthy();
-  expect(screen.getByText(/Execution: stopped/)).toBeTruthy();
+  expect(fieldValue("History")).toBe("Unknown");
+  expect(fieldValue("Live freshness")).toBe("Unknown");
+  const hideDetails = within(
+    screen.getByRole("region", {
+      name: "Acquisition evidence details for https://failed.example",
+    }),
+  ).getByRole("button", {
+    name: "Hide details for https://failed.example",
+  });
+  hideDetails.focus();
+  await fireEvent.click(hideDetails);
+  await Promise.resolve();
+  expect(document.activeElement).toBe(
+    screen.getByRole("button", { name: "Details for https://failed.example" }),
+  );
+});
+test("failed summary shows progress for processed repositories", () => {
+  const { container } = render(AcquisitionEvidence, {
+    props: {
+      variant: "summary",
+      acquisition: { ...complete, state: "failed" },
+      context: {
+        state: "failed",
+        completedRepos: 13976,
+        totalRepos: 13989,
+        totalReposKnown: true,
+      },
+    },
+  });
+  const progressbar = screen.getByRole("progressbar", {
+    name: "Repositories processed",
+  });
+  expect(progressbar.getAttribute("aria-valuenow")).toBe("13976");
+  expect(progressbar.getAttribute("aria-valuemax")).toBe("13989");
   expect(
-    screen.getByText(/History: Unknown; live freshness: Unknown/),
+    screen.getByText(
+      `${(13976).toLocaleString()} of ${(13989).toLocaleString()} repositories processed`,
+    ),
   ).toBeTruthy();
-  expect(screen.getByRole("button", { name: "Retry job" })).toBeTruthy();
+  expect(container.querySelector(".progress-fill")).toBeTruthy();
 });
 test("retry waiting conveys no timing", () => {
   render(AcquisitionEvidence, {
@@ -210,7 +262,7 @@ test("retry waiting conveys no timing", () => {
     },
   });
   expect(screen.getByText("Waiting; timing unknown.")).toBeTruthy();
-  expect(document.body.textContent).not.toMatch(/ETA|next retry|countdown/i);
+  expect(document.body.textContent).not.toMatch(/\bETA\b|next retry|countdown/i);
 });
 
 test("retry waiting renders recorded deadlines and classified failure without inventing timing", () => {
@@ -227,17 +279,13 @@ test("retry waiting renders recorded deadlines and classified failure without in
       },
     },
   });
-  expect(
-    screen.getByText(
-      `Next repository retry: ${new Date("2026-10-22T12:01:00Z").toLocaleString()}`,
-    ),
-  ).toBeTruthy();
-  expect(
-    screen.getByText(
-      `PDS cooldown until: ${new Date("2026-10-22T12:02:00Z").toLocaleString()}`,
-    ),
-  ).toBeTruthy();
-  expect(screen.getByText("Wait reason: pds cooldown")).toBeTruthy();
-  expect(screen.getByText("Failure category: http")).toBeTruthy();
+  expect(fieldValue("Next repository retry")).toBe(
+    new Date("2026-10-22T12:01:00Z").toLocaleString(),
+  );
+  expect(fieldValue("PDS cooldown until")).toBe(
+    new Date("2026-10-22T12:02:00Z").toLocaleString(),
+  );
+  expect(fieldValue("Wait reason")).toBe("pds cooldown");
+  expect(fieldValue("Failure category")).toBe("http");
   expect(screen.queryByText("Waiting; timing unknown.")).toBeNull();
 });

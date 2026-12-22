@@ -114,15 +114,16 @@ test("administrator operates sources, collections, jobs, rates and revokes the s
   await page
     .getByRole("button", { name: "quiet.example", exact: true })
     .click();
+  const sourceDetail = page.getByRole("region", { name: "Source detail" });
+  await sourceDetail.locator("details.acq-inline-details > summary").click();
+  await expect(sourceDetail.getByText("Failure category")).toBeVisible({
+    timeout: 12000,
+  });
   await expect(
-    page
-      .getByRole("region", { name: "Source detail" })
-      .getByText("Failure category: source unavailable"),
-  ).toBeVisible({ timeout: 12000 });
+    sourceDetail.getByText("source unavailable", { exact: true }).first(),
+  ).toBeVisible();
   await expect(
-    page
-      .getByRole("region", { name: "Source detail" })
-      .getByText("Execution", { exact: true }),
+    sourceDetail.getByText("Execution", { exact: true }),
   ).toBeVisible();
   await page.getByRole("link", { name: "Rate limits", exact: true }).click();
   await page.getByLabel("Events per second").fill("12");
@@ -407,14 +408,32 @@ test("coverage read pages preserve global aggregate, diagnostics, and exact PDS 
   await expect(
     page.getByRole("heading", { name: "Collection coverage" }),
   ).toBeVisible();
+  const failedGroup = page.locator("details.coverage-group", {
+    hasText: "https://failed.example",
+  });
   await page.getByText("https://failed.example", { exact: true }).click();
-  await expect(page.getByText(/Failure category: throttled/)).toBeVisible();
-  await page.goto("/jobs?pds=https%3A%2F%2Ffailed.example");
-  await expect(page.getByText(/Failure category: throttled/)).toBeVisible();
-  await expect(page.getByText("Waiting; timing unknown.")).toHaveCount(0);
-  await expect(page.getByText("Explicit retry required")).toBeVisible();
+  await failedGroup.locator("details.acq-inline-details > summary").click();
+  await expect(failedGroup.getByText("Failure category")).toBeVisible();
   await expect(
-    page.getByText(/History: Unknown; live freshness: Unknown/),
+    failedGroup.getByText("throttled", { exact: true }),
+  ).toBeVisible();
+  await page.goto("/jobs?pds=https%3A%2F%2Ffailed.example");
+  await page
+    .getByRole("button", { name: "Details for https://failed.example" })
+    .click();
+  const jobEvidence = page.locator("#acq-details-job-429");
+  await expect(jobEvidence.getByText("Failure category")).toBeVisible();
+  await expect(
+    jobEvidence.getByText("throttled", { exact: true }),
+  ).toBeVisible();
+  await expect(jobEvidence.getByText("Waiting; timing unknown.")).toHaveCount(0);
+  await expect(jobEvidence.getByText("Explicit retry required")).toBeVisible();
+  await expect(
+    jobEvidence.getByRole("heading", { name: "History and live freshness" }),
+  ).toBeVisible();
+  await expect(jobEvidence.getByText("History", { exact: true })).toBeVisible();
+  await expect(
+    jobEvidence.getByText("Live freshness", { exact: true }),
   ).toBeVisible();
   expect(readPaths).toContain(
     "/api/v1/coverage?after=&pds=https%3A%2F%2Ffailed.example",
