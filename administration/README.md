@@ -200,6 +200,8 @@ failed jobs. The Backfill jobs table offers no Retry action for complete jobs.
 
 The administration UI presents the authoritative aggregate for all enabled sources under the current policy, independent of page and exact-source filters. It shows nullable initial inventory, verified scanned, matching, successful no-match, unresolved and attributable-record counts as job-wide evidence—not per-collection progress. Null remains Unknown while zero is a measured value. Failure category, last progress timestamp, attempts, affected repository DID and explicit retry action are shown only when supplied; throttling and incomplete work do not imply a retry countdown or ETA. History and live freshness remain independently unknown; completed acquisition does not establish either. Acquisition diagnostics show recorded repository retry and PDS cooldown deadlines and the current wait reason when supplied. Retry-waiting evidence without either deadline explicitly reports unknown timing; no countdown or ETA is inferred. Stopped work still requires the explicit job retry action when reported.
 
+Job, coverage and source details summarize acquisition evidence compactly (state, progress, known counts, unresolved warning, last progress, and job runs when above one) and keep the full counters and diagnostics behind a Details disclosure. Missing evidence appears as one compact not-recorded state instead of a list of Unknown fields.
+
 ### Machine API for PDS discovery
 
 When `ADMIN_DISCOVERY_TOKEN_FILE` is set, administration also serves the

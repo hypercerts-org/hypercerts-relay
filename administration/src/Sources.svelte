@@ -418,7 +418,25 @@
           <div>
             <dt>Backfill progress</dt>
             <dd>
-              <AcquisitionEvidence acquisition={jetstreamStats.acquisition} />
+              <div class="acq-evidence-inline">
+                <AcquisitionEvidence
+                  variant="summary"
+                  showDisclosure={false}
+                  acquisition={jetstreamStats.acquisition}
+                  context={jetstreamStats.matchingJob ? jetstreamStats : null}
+                />
+                <details class="acq-inline-details">
+                  <summary>Details</summary>
+                  <AcquisitionEvidence
+                    variant="details"
+                    showDisclosure={false}
+                    acquisition={jetstreamStats.acquisition}
+                    context={jetstreamStats.matchingJob ? jetstreamStats : null}
+                    history={coverage?.history?.state ?? "Unknown"}
+                    live={coverage?.live?.state ?? "Unknown"}
+                  />
+                </details>
+              </div>
             </dd>
           </div>
           <div>

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { tick } from "svelte";
   import State from "./State.svelte";
   import AcquisitionEvidence from "./AcquisitionEvidence.svelte";
   import type { CoveragePage } from "./api";
@@ -56,15 +57,6 @@
       ? "Quota recovery"
       : "Selected-collection backfill";
   }
-
-  function jobProgress(job: Job) {
-    if (!job.totalReposKnown) {
-      return job.state === "running"
-        ? "Listing repositories on the PDS; total not known yet"
-        : "Repository list unavailable; total unknown";
-    }
-    return `${job.completedRepos} of ${job.totalRepos} repositories processed`;
-  }
   function actorLabel(actor: { actor: string; actorHandle?: string | null }) {
     return actor.actorHandle ? `@${actor.actorHandle}` : actor.actor;
   }
@@ -74,6 +66,7 @@
     "repositories" | "nextCursor"
   >;
   let openRepositoryJob = "";
+  let openEvidenceJob = "";
   let repositoryPages: Record<string, RepositoryDetailsAccumulator> = {};
   let repositoryJobs: Record<string, Job> = {};
   let repositoryErrors: Record<string, string> = {};
@@ -88,8 +81,22 @@
     repositoryErrors = {};
     repositoryLoading = {};
     openRepositoryJob = "";
+    openEvidenceJob = "";
   }
   $: if (jobs) invalidateRepositorySnapshots();
+  function toggleEvidence(jobId: string) {
+    const closing = openEvidenceJob === jobId;
+    openEvidenceJob = closing ? "" : jobId;
+    if (closing) {
+      void tick().then(() =>
+        document
+          .querySelector<HTMLButtonElement>(
+            `button[aria-controls="acq-details-${jobId}"]`,
+          )
+          ?.focus(),
+      );
+    }
+  }
   function jobAction(id: string, action: "retry" | "cancel") {
     invalidateRepositorySnapshots();
     void submit({ kind: "job_action", id, action });
@@ -300,22 +307,15 @@
               >{currentJob.policy.collections.join(", ") ||
                 "No collections"}</td
             ><td>{jobPurpose(currentJob)}</td><td
-              ><AcquisitionEvidence acquisition={currentJob.acquisition} />
-              <p>History: Unknown; live freshness: Unknown</p>
-              <small>{jobProgress(currentJob)}</small
-              >{#if currentJob.lastProgressAt}<small
-                  >Last progress: {recordedTime(
-                    currentJob.lastProgressAt,
-                  )}</small
-                >{/if}{#if currentJob.attempts > 1}<small
-                  title="Counts scheduler runs, not repository download attempts."
-                  >Job runs: {currentJob.attempts}</small
-                >{/if}{#if (currentJob.diagnostics.unresolvedRepos ?? 0) > 0}<small
-                  >{currentJob.diagnostics.unresolvedRepos} repositories unresolved</small
-                ><small
-                  >Up to {currentJob.diagnostics.maxRepositoryAttempts} attempts per
-                  repository</small
-                >{/if}</td
+              ><AcquisitionEvidence
+                variant="summary"
+                acquisition={currentJob.acquisition}
+                context={currentJob}
+                expanded={openEvidenceJob === currentJob.id}
+                controls={`acq-details-${currentJob.id}`}
+                ontoggle={() => toggleEvidence(currentJob.id)}
+                label={currentJob.pds}
+              /></td
             ><td
               ><State value={currentJob.state} /><small
                 >{jobExecution(currentJob)}</small
@@ -367,7 +367,21 @@
                   >{/if}
               </div></td
             ></tr
-          >{#if openRepositoryJob === currentJob.id}<tr
+          >{#if openEvidenceJob === currentJob.id}<tr class="evidence-row"
+              ><td colspan="6">
+                <AcquisitionEvidence
+                  variant="details"
+                  acquisition={currentJob.acquisition}
+                  context={currentJob}
+                  history="Unknown"
+                  live="Unknown"
+                  expanded={true}
+                  controls={`acq-details-${currentJob.id}`}
+                  ontoggle={() => toggleEvidence(currentJob.id)}
+                  label={currentJob.pds}
+                />
+              </td></tr
+            >{/if}{#if openRepositoryJob === currentJob.id}<tr
               ><td colspan="6">
                 <section
                   id={`repository-details-${currentJob.id}`}
@@ -510,11 +524,27 @@
         {#if group.item.policy.collections.length}{:else}<p>
             No collections selected by this empty policy.
           </p>{/if}
-        <AcquisitionEvidence acquisition={group.item.acquisition} />
-        <p>
-          History: {group.item.history?.state ?? "Unknown"}; live freshness: {group
-            .item.live?.state ?? "Unknown"}
-        </p>
+        <div class="acq-evidence-inline">
+          <AcquisitionEvidence
+            variant="summary"
+            showDisclosure={false}
+            acquisition={group.item.acquisition}
+            context={group.item.matchingJob ? group.item : null}
+            label={group.pds}
+          />
+          <details class="acq-inline-details">
+            <summary>Details</summary>
+            <AcquisitionEvidence
+              variant="details"
+              showDisclosure={false}
+              acquisition={group.item.acquisition}
+              context={group.item.matchingJob ? group.item : null}
+              history={group.item.history?.state ?? "Unknown"}
+              live={group.item.live?.state ?? "Unknown"}
+              label={group.pds}
+            />
+          </details>
+        </div>
         <!-- svelte-ignore a11y_no_noninteractive_tabindex (Scrollable tables need keyboard access; verified with axe and Chromium.) -->
         <div
           class="table-wrap"
