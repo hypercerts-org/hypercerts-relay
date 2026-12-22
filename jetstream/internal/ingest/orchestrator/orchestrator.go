@@ -43,7 +43,18 @@ type Orchestrator struct {
 	// Both passes acquire this through withRewriteLock; an import and a
 	// delete-compaction pass are therefore mutually exclusive, and the loser
 	// waits (design §6 H).
+	//
+	// Lock order: a snapshot commit takes this rewrite guard BEFORE the policy
+	// admission token (rewriteMu -> policy token -> writer locks), so policy
+	// adoption never waits on compaction/import. Nothing may acquire rewriteMu
+	// while holding the policy admission token, and policygate.Gate.Adopt
+	// callbacks must never call withRewriteLock/WithSnapshotCommitLock or
+	// acquire writer locks (that would invert the order and can ABBA-deadlock
+	// with a snapshot commit waiting for a rewrite).
 	rewriteMu sync.Mutex
+	// hypercerts: rewriteEpoch changes after every mutating rewrite so an
+	// off-lock snapshot plan can detect a rewrite that raced its scan.
+	rewriteEpoch atomic.Uint64
 
 	// steadyWriter is non-nil only while the steady-state writer is open.
 	// Timestamp import is steady-state-only and uses this pointer to force
@@ -169,7 +180,30 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 // tmp+fsync+rename of any segment file (design §3.3, §6 H). fn should be the
 // segment-mutating body of a pass; read-only preamble (sweeping the dir,
 // reconciling checksums) can run outside the lock.
+//
+// Callers must not hold the policy admission token when invoking this function,
+// and this function must never be called from a policygate.Gate.Adopt callback
+// or while holding writer locks: snapshot commits acquire rewriteMu before the
+// policy token, and the draft/import bodies themselves must stay free of gate
+// or writer-lock acquisition.
 func (o *Orchestrator) withRewriteLock(fn func() error) error {
+	o.rewriteMu.Lock()
+	defer o.rewriteMu.Unlock()
+	err := fn()
+	o.rewriteEpoch.Add(1)
+	return err
+}
+
+// RewriteEpoch implements ingest.SnapshotRewriteGuard.
+func (o *Orchestrator) RewriteEpoch() uint64 { return o.rewriteEpoch.Load() }
+
+// WithSnapshotCommitLock implements ingest.SnapshotRewriteGuard. It excludes a
+// rewrite while a prepared snapshot commits without incrementing the epoch for
+// the commit itself. It is acquired before the policy admission token
+// (rewriteMu -> policy token -> writer locks); callers must not hold the policy
+// token inside fn except through the snapshot commit path, and policy Adopt
+// callbacks must never acquire this or withRewriteLock.
+func (o *Orchestrator) WithSnapshotCommitLock(fn func() error) error {
 	o.rewriteMu.Lock()
 	defer o.rewriteMu.Unlock()
 	return fn()

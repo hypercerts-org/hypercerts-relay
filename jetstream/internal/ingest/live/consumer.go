@@ -84,6 +84,9 @@ type Consumer struct {
 
 	closeMu sync.Mutex
 	closed  bool
+	// customReconcileSnapshot distinguishes an injected reconciler hook
+	// (tests/embedding) from the writer's built-in two-phase path.
+	customReconcileSnapshot bool
 }
 
 // Open initializes the consumer's writer and validates config.
@@ -98,6 +101,7 @@ func Open(cfg Config) (*Consumer, error) {
 		cfg:    cfg,
 		logger: cfg.Logger.With(slog.String("component", "livestream/consumer")),
 	}
+	customReconcile := cfg.ReconcileSnapshot != nil
 
 	if cfg.Attribution != nil && cfg.PolicyGate == nil && cfg.InitializePolicyGate == nil {
 		return nil, fmt.Errorf("livestream: attribution requires policy gate")
@@ -126,6 +130,7 @@ func Open(cfg Config) (*Consumer, error) {
 		CollectionPolicy:      cfg.CollectionPolicy,
 		ReconcileSnapshot:     cfg.ReconcileSnapshot,
 		SnapshotSelector:      cfg.SnapshotSelector,
+		SnapshotRewriteGuard:  cfg.SnapshotRewriteGuard,
 		Attribution:           cfg.Attribution,
 		AttributionDomain:     cfg.AttributionDomain,
 		SegmentsDir:           cfg.SegmentsDir,
@@ -156,6 +161,7 @@ func Open(cfg Config) (*Consumer, error) {
 		return nil, fmt.Errorf("livestream: open writer: %w", err)
 	}
 	c.writer = w
+	c.customReconcileSnapshot = customReconcile
 	if c.cfg.ReconcileSnapshot == nil {
 		c.cfg.ReconcileSnapshot = w.ReconcileSnapshot
 	}
@@ -855,48 +861,53 @@ func (c *Consumer) processBatch(ctx context.Context, batch []streaming.Event) er
 					if c.cfg.PolicyGate == nil || c.cfg.CollectionPolicy == nil {
 						return fmt.Errorf("livestream: managed admission gate unavailable: %w", attribution.ErrInvalid)
 					}
-					reconcileErr = c.cfg.PolicyGate.Admit(ctx, func(policy selection.Policy) error {
-						admittedCtx := policygate.WithAdmission(ctx, policy)
-						if c.cfg.ReconcileSnapshot == nil {
-							return fmt.Errorf("livestream: managed snapshot reconciler unavailable: %w", attribution.ErrInvalid)
-						}
-						fullPolicy, err := c.cfg.Attribution.LookupPolicy(policy.Revision)
-						if err != nil {
-							return fmt.Errorf("livestream: lookup policy history: %w", err)
-						}
-						metadata := ingest.AttributionMetadata{
-							StreamID: c.cfg.AttributionStreamID, Policy: fullPolicy,
-							Provenance: attribution.ProvenanceReconciliation,
-						}
-						// hypercerts: prepare the scoped marker before any replacement row
-						// is published. A #sync envelope the marker codec or the segment
-						// payload column cannot represent must be rejected here, while the
-						// archive is unchanged, and dropped at the event boundary.
-						scope := tombstone.SyncScope{Collections: policy.Collections, Paths: []string{}}
-						for _, row := range segEvts[1:] {
-							if row.Kind.IsMaterialization() && slices.Contains(policy.Collections, row.Collection) {
-								scope.Paths = append(scope.Paths, row.Collection+"/"+row.Rkey)
+					if !c.customReconcileSnapshot {
+						handled = true
+						reconcileErr = c.reconcileManagedSync(ctx, segEvts)
+					} else {
+						reconcileErr = c.cfg.PolicyGate.Admit(ctx, func(policy selection.Policy) error {
+							admittedCtx := policygate.WithAdmission(ctx, policy)
+							if c.cfg.ReconcileSnapshot == nil {
+								return fmt.Errorf("livestream: managed snapshot reconciler unavailable: %w", attribution.ErrInvalid)
 							}
-						}
-						scopedPayload, err := tombstone.EncodeScopedSync(segEvts[0].Payload, scope)
-						if err != nil {
-							return err
-						}
-						scopedMarker := segEvts[0]
-						scopedMarker.Payload = scopedPayload
-						if err := validateSyncMarker(scopedMarker); err != nil {
-							return err
-						}
-						handled, reconcileErr = c.writer.ReconcileSyncWithMetadata(admittedCtx, segEvts[0].DID, segEvts[0].Rev, segEvts[1:], policy.Collections, metadata)
-						if reconcileErr != nil {
-							return reconcileErr
-						}
-						segEvts[0].Payload = scopedPayload
-						return c.writer.AppendAttributed(admittedCtx, &segEvts[0], ingest.AttributionMetadata{
-							StreamID: c.cfg.AttributionStreamID, Policy: fullPolicy,
-							Provenance: attribution.ProvenanceLive,
+							fullPolicy, err := c.cfg.Attribution.LookupPolicy(policy.Revision)
+							if err != nil {
+								return fmt.Errorf("livestream: lookup policy history: %w", err)
+							}
+							metadata := ingest.AttributionMetadata{
+								StreamID: c.cfg.AttributionStreamID, Policy: fullPolicy,
+								Provenance: attribution.ProvenanceReconciliation,
+							}
+							// hypercerts: prepare the scoped marker before any replacement row
+							// is published. A #sync envelope the marker codec or the segment
+							// payload column cannot represent must be rejected here, while the
+							// archive is unchanged, and dropped at the event boundary.
+							scope := tombstone.SyncScope{Collections: policy.Collections, Paths: []string{}}
+							for _, row := range segEvts[1:] {
+								if row.Kind.IsMaterialization() && slices.Contains(policy.Collections, row.Collection) {
+									scope.Paths = append(scope.Paths, row.Collection+"/"+row.Rkey)
+								}
+							}
+							scopedPayload, err := tombstone.EncodeScopedSync(segEvts[0].Payload, scope)
+							if err != nil {
+								return err
+							}
+							scopedMarker := segEvts[0]
+							scopedMarker.Payload = scopedPayload
+							if err := validateSyncMarker(scopedMarker); err != nil {
+								return err
+							}
+							handled, reconcileErr = c.writer.ReconcileSyncWithMetadata(admittedCtx, segEvts[0].DID, segEvts[0].Rev, segEvts[1:], policy.Collections, metadata)
+							if reconcileErr != nil {
+								return reconcileErr
+							}
+							segEvts[0].Payload = scopedPayload
+							return c.writer.AppendAttributed(admittedCtx, &segEvts[0], ingest.AttributionMetadata{
+								StreamID: c.cfg.AttributionStreamID, Policy: fullPolicy,
+								Provenance: attribution.ProvenanceLive,
+							})
 						})
-					})
+					}
 				} else {
 					handled, reconcileErr = c.writer.ReconcileSync(ctx, segEvts[0].DID, segEvts[0].Rev, segEvts[1:])
 				}
@@ -1171,6 +1182,83 @@ func (c *Consumer) dropUnarchivableSyncRows(ctx context.Context, seq int64, segE
 		)
 	}
 	return segEvts[:1+len(kept)]
+}
+
+func (c *Consumer) reconcileManagedSync(ctx context.Context, segEvts []segment.Event) error {
+	gate := c.cfg.PolicyGate
+	if gate == nil {
+		return fmt.Errorf("livestream: managed admission gate unavailable: %w", attribution.ErrInvalid)
+	}
+	marker := segEvts[0]
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		lease, err := gate.Lease(ctx)
+		if err != nil {
+			return err
+		}
+		policy := lease.Policy()
+		if policy.Revision == 0 {
+			return fmt.Errorf("livestream: missing policy history: %w", attribution.ErrInvalid)
+		}
+		fullPolicy, err := c.cfg.Attribution.LookupPolicy(policy.Revision)
+		if err != nil {
+			return fmt.Errorf("livestream: lookup policy history: %w", err)
+		}
+		metadata := ingest.AttributionMetadata{
+			StreamID: c.cfg.AttributionStreamID, Policy: fullPolicy,
+			Provenance: attribution.ProvenanceReconciliation,
+		}
+		// hypercerts: prepare the scoped marker before any replacement row is
+		// published. A #sync envelope the marker codec or the segment payload
+		// column cannot represent is rejected while the archive is unchanged.
+		scope := tombstone.SyncScope{Collections: policy.Collections, Paths: []string{}}
+		for _, row := range segEvts[1:] {
+			if row.Kind.IsMaterialization() && slices.Contains(policy.Collections, row.Collection) {
+				scope.Paths = append(scope.Paths, row.Collection+"/"+row.Rkey)
+			}
+		}
+		scopedPayload, err := tombstone.EncodeScopedSync(marker.Payload, scope)
+		if err != nil {
+			return err
+		}
+		scopedMarker := marker
+		scopedMarker.Payload = scopedPayload
+		if err := validateSyncMarker(scopedMarker); err != nil {
+			return err
+		}
+		snapshot, err := ingest.SyncSnapshot(marker.DID, marker.Rev, segEvts[1:], policy.Collections, &metadata)
+		if err != nil {
+			return err
+		}
+		plan, err := c.writer.PrepareSnapshot(ctx, snapshot)
+		if err != nil {
+			if errors.Is(err, ingest.ErrSnapshotStale) {
+				continue
+			}
+			return err
+		}
+		markerToAppend := marker
+		err = c.writer.CommitSnapshot(ctx, plan, ingest.SnapshotCommitOptions{
+			Gate: gate, Lease: lease,
+			After: func(commitCtx context.Context, _ selection.Policy) error {
+				markerToAppend.Payload = scopedPayload
+				if err := c.writer.AppendAttributed(commitCtx, &markerToAppend, ingest.AttributionMetadata{
+					StreamID: c.cfg.AttributionStreamID, Policy: fullPolicy,
+					Provenance: attribution.ProvenanceLive,
+				}); err != nil {
+					return err
+				}
+				segEvts[0] = markerToAppend
+				return nil
+			},
+		})
+		if errors.Is(err, policygate.ErrPolicyChanged) || errors.Is(err, ingest.ErrSnapshotStale) {
+			continue
+		}
+		return err
+	}
 }
 
 func (c *Consumer) maybeTriggerCompaction() {

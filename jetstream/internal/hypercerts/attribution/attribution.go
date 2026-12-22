@@ -391,26 +391,9 @@ func (m *Manager) PrepareSegment(e segment.Event, streamID string, policy Policy
 	}
 	var source *ImportedSource
 	if len(sources) == 1 && sources[0] != nil {
-		source = cloneImportedSource(sources[0])
-		if err := validateImportedSource(source); err != nil {
-			return Prepared{}, err
-		}
+		source = sources[0]
 	}
-	payload, err := json.Marshal(struct {
-		Operation string `json:"operation"`
-	}{Operation: strconv.Itoa(int(e.Kind))})
-	if err != nil {
-		return Prepared{}, err
-	}
-	if streamID != m.streamID {
-		return Prepared{}, ErrInvalid
-	}
-	event := Event{StreamID: streamID, Seq: e.Seq, PolicyRev: uint64Ptr(policy.Revision), Provenance: provenance, Boundary: boundary, Payload: payload, Source: source}
-	if Validate(event) != nil || !validPolicy(policy) {
-		return Prepared{}, ErrInvalid
-	}
-	p := Prepared{Event: event, Policy: policyPtr(policy), Fingerprint: fingerprint(event), SegmentFingerprint: FingerprintSegment(e)}
-	encoded, err := encode(p)
+	p, encoded, err := m.prepareSegmentValue(e, streamID, policy, provenance, boundary, source)
 	if err != nil {
 		return Prepared{}, err
 	}
@@ -420,6 +403,91 @@ func (m *Manager) PrepareSegment(e segment.Event, streamID string, policy Policy
 		return Prepared{}, err
 	}
 	return p, nil
+}
+
+// PrepareSegments validates and stages prepared coordinates for a batch in one
+// synced metadata batch. It preserves PrepareSegment's conflict/validation
+// semantics while keeping the writer's commit lock hold bounded by one durable
+// write for the whole batch.
+func (m *Manager) PrepareSegments(events []segment.Event, streamID string, policy Policy, provenance Provenance, boundary Boundary) ([]Prepared, error) {
+	if len(events) == 0 {
+		return nil, nil
+	}
+	prepared := make([]Prepared, len(events))
+	encoded := make([][]byte, len(events))
+	for i := range events {
+		p, value, err := m.prepareSegmentValue(events[i], streamID, policy, provenance, boundary, nil)
+		if err != nil {
+			return nil, err
+		}
+		prepared[i], encoded[i] = p, value
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	batch := m.db.NewBatch()
+	defer batch.Close()
+	staged := make(map[string][]byte, len(events))
+	for i := range events {
+		key := string(m.preparedKey(events[i].Seq))
+		value := encoded[i]
+		if prior, ok := staged[key]; ok {
+			if !bytes.Equal(prior, value) {
+				return nil, ErrConflict
+			}
+			continue
+		}
+		old, closer, err := m.db.Get([]byte(key))
+		if err == nil {
+			equal := bytes.Equal(old, value)
+			_ = closer.Close()
+			if !equal {
+				return nil, ErrConflict
+			}
+			staged[key] = value
+			continue
+		}
+		if !errors.Is(err, pebble.ErrNotFound) {
+			return nil, err
+		}
+		if err := batch.Set([]byte(key), value, nil); err != nil {
+			return nil, err
+		}
+		staged[key] = value
+	}
+	if len(staged) > 0 {
+		if err := m.db.Commit(batch, store.SyncWrites); err != nil {
+			return nil, err
+		}
+	}
+	return prepared, nil
+}
+
+func (m *Manager) prepareSegmentValue(e segment.Event, streamID string, policy Policy, provenance Provenance, boundary Boundary, source *ImportedSource) (Prepared, []byte, error) {
+	if source != nil {
+		source = cloneImportedSource(source)
+		if err := validateImportedSource(source); err != nil {
+			return Prepared{}, nil, err
+		}
+	}
+	payload, err := json.Marshal(struct {
+		Operation string `json:"operation"`
+	}{Operation: strconv.Itoa(int(e.Kind))})
+	if err != nil {
+		return Prepared{}, nil, err
+	}
+	if streamID != m.streamID {
+		return Prepared{}, nil, ErrInvalid
+	}
+	event := Event{StreamID: streamID, Seq: e.Seq, PolicyRev: uint64Ptr(policy.Revision), Provenance: provenance, Boundary: boundary, Payload: payload, Source: source}
+	if Validate(event) != nil || !validPolicy(policy) {
+		return Prepared{}, nil, ErrInvalid
+	}
+	p := Prepared{Event: event, Policy: policyPtr(policy), Fingerprint: fingerprint(event), SegmentFingerprint: FingerprintSegment(e)}
+	encoded, err := encode(p)
+	if err != nil {
+		return Prepared{}, nil, err
+	}
+	return p, encoded, nil
 }
 func (m *Manager) putCoordinate(key, value []byte) error {
 	old, c, err := m.db.Get(key)

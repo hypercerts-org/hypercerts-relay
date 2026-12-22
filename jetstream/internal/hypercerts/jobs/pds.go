@@ -173,8 +173,8 @@ const (
 )
 
 // repositoryAcquisitionTimeout bounds one repository's identity checks,
-// download, verification and projection. Waiting for and performing the
-// serial archive reconciliation is not included. Tests may shorten it.
+// download, verification and projection. Waiting for and performing snapshot
+// reconciliation preparation/commit is not included. Tests may shorten it.
 var repositoryAcquisitionTimeout = 2 * time.Minute
 
 // errRepositoryStartStopped reports that the pass stopped, for example after a
@@ -1082,18 +1082,19 @@ func inputFailure(ctx context.Context, code string) error {
 
 func (p PDSProcessor) repository(ctx context.Context, client *atmossync.Client, job Job, entry atmossync.ListReposEntry) error {
 	snapshot, commit, headers, err := p.acquireSnapshot(ctx, client, job, entry)
-	// Persist pacing outside the acquisition deadline: a sibling may hold the
-	// manager lock throughout reconciliation. Successful downloads still pace
-	// the origin even when verification or projection fails.
+	// Persist pacing outside the acquisition deadline: a sibling may be
+	// preparing or committing another repository's reconciliation. Successful
+	// downloads still pace the origin even when verification or projection fails.
 	if paceErr := p.paceRateLimit(job, headers); paceErr != nil {
 		return paceErr
 	}
 	if err != nil {
 		return err
 	}
-	// Reconciliation is serial across workers. It runs under the pass context,
-	// so time queued behind another repository's reconciliation never expires
-	// this repository's acquisition deadline.
+	// Preparation and projection may overlap across workers; only archive
+	// commit/boundary writes and job checkpoints serialize. Reconciliation runs
+	// under the pass context, so time waiting on another commit/boundary never
+	// expires this repository's acquisition deadline.
 	stageStartedAt := time.Now()
 	err = p.Manager.ApplyContext(ctx, job.ID, func(admittedCtx context.Context) error { return p.Reconcile(admittedCtx, snapshot) })
 	p.timings.record(repositoryStageReconcile, stageStartedAt)

@@ -166,30 +166,28 @@ func (r *mergeRunner) processSourceSegment(ctx context.Context, sf ingest.Segmen
 					if err != nil {
 						return nil, fmt.Errorf("orchestrator: merge: lookup source policy: %w", err)
 					}
-					appendImported := func(destination ingest.AttributionMetadata) error {
-						scope, err := tombstone.DecodeScopedSync(ev)
-						if err != nil {
-							return err
+					scope, err := tombstone.DecodeScopedSync(ev)
+					if err != nil {
+						return nil, fmt.Errorf("orchestrator: merge: append imported: %w", err)
+					}
+					prepareScopePlan := func(destination ingest.AttributionMetadata) (*ingest.SnapshotPlan, error) {
+						if scope == nil {
+							return nil, nil
 						}
-						if scope != nil {
-							if source.PolicyRev == nil || len(sourcePolicy) != 1 || !slices.Equal(scope.Collections, sourcePolicy[0].Collections) {
-								return attribution.ErrInvalid
-							}
-							collections := make([]string, 0, len(scope.Collections))
-							for _, collection := range scope.Collections {
-								if slices.Contains(destination.Policy.Collections, collection) {
-									collections = append(collections, collection)
-								}
-							}
-							snapshot := ingest.Snapshot{DID: ev.DID, Rev: ev.Rev, Collections: collections, PresentPaths: scope.Paths, AppendMetadata: &destination}
-							if err := r.dst.ReconcileSnapshot(ctx, snapshot); err != nil {
-								if errors.Is(err, ingest.ErrAccountUnavailable) {
-									ev.Seq = 0
-									return nil
-								}
-								return err
+						if source.PolicyRev == nil || len(sourcePolicy) != 1 || !slices.Equal(scope.Collections, sourcePolicy[0].Collections) {
+							return nil, attribution.ErrInvalid
+						}
+						collections := make([]string, 0, len(scope.Collections))
+						for _, collection := range scope.Collections {
+							if slices.Contains(destination.Policy.Collections, collection) {
+								collections = append(collections, collection)
 							}
 						}
+						metadataCopy := destination
+						snapshot := ingest.Snapshot{DID: ev.DID, Rev: ev.Rev, Collections: collections, PresentPaths: scope.Paths, AppendMetadata: &metadataCopy}
+						return r.dst.PrepareSnapshot(ctx, snapshot)
+					}
+					appendMarker := func(destination ingest.AttributionMetadata) error {
 						witnessedAt, indexedAt := ev.WitnessedAt, ev.IndexedAt
 						if destination.Boundary.Seq == nil || destination.Boundary.SnapshotID == nil {
 							boundary, id := r.dst.NextSeq(), "merge/reconciliation"
@@ -205,16 +203,66 @@ func (r *mergeRunner) processSourceSegment(ctx context.Context, sf ingest.Segmen
 						if err != nil {
 							appendErr = err
 						} else {
-							appendErr = appendImported(ingest.AttributionMetadata{StreamID: r.destinationStreamID, Policy: full, Provenance: attribution.ProvenanceReconciliation})
+							destination := ingest.AttributionMetadata{StreamID: r.destinationStreamID, Policy: full, Provenance: attribution.ProvenanceReconciliation}
+							plan, prepErr := prepareScopePlan(destination)
+							if prepErr != nil {
+								appendErr = prepErr
+							} else if plan != nil {
+								commitErr := r.dst.CommitSnapshot(ctx, plan, ingest.SnapshotCommitOptions{})
+								if errors.Is(commitErr, ingest.ErrAccountUnavailable) {
+									ev.Seq = 0
+								} else if commitErr != nil {
+									appendErr = commitErr
+								} else {
+									appendErr = appendMarker(destination)
+								}
+							} else {
+								appendErr = appendMarker(destination)
+							}
 						}
 					} else if r.policyGate != nil {
-						appendErr = r.policyGate.Admit(ctx, func(current selection.Policy) error {
-							full, err := r.destinationAttribution.LookupPolicy(current.Revision)
-							if err != nil {
-								return err
+						for {
+							lease, leaseErr := r.policyGate.Lease(ctx)
+							if leaseErr != nil {
+								appendErr = leaseErr
+								break
 							}
-							return appendImported(ingest.AttributionMetadata{StreamID: r.destinationStreamID, Policy: full, Provenance: attribution.ProvenanceReconciliation})
-						})
+							current := lease.Policy()
+							full, lookupErr := r.destinationAttribution.LookupPolicy(current.Revision)
+							if lookupErr != nil {
+								appendErr = lookupErr
+								break
+							}
+							destination := ingest.AttributionMetadata{StreamID: r.destinationStreamID, Policy: full, Provenance: attribution.ProvenanceReconciliation}
+							plan, prepErr := prepareScopePlan(destination)
+							if errors.Is(prepErr, ingest.ErrSnapshotStale) {
+								continue
+							}
+							if prepErr != nil {
+								appendErr = prepErr
+								break
+							}
+							commitErr := r.policyGate.Commit(ctx, lease, func(selection.Policy) error {
+								if plan != nil {
+									if err := r.dst.CommitSnapshot(ctx, plan, ingest.SnapshotCommitOptions{}); err != nil {
+										if errors.Is(err, ingest.ErrAccountUnavailable) {
+											ev.Seq = 0
+											return nil
+										}
+										return err
+									}
+								}
+								return appendMarker(destination)
+							})
+							if plan != nil {
+								_ = plan.Close()
+							}
+							if errors.Is(commitErr, policygate.ErrPolicyChanged) || errors.Is(commitErr, ingest.ErrSnapshotStale) {
+								continue
+							}
+							appendErr = commitErr
+							break
+						}
 					} else {
 						appendErr = fmt.Errorf("orchestrator: merge: managed policy gate unavailable")
 					}

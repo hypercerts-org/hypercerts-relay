@@ -102,16 +102,74 @@ func (h *SegmentHandler) HandleRepoResync(ctx context.Context, did atmos.DID, r 
 	if !h.policyGate.HasPolicy() {
 		return h.handleRepoResyncCore(ctx, repoProjection{did: did, repository: r, commit: commit, kind: segment.KindCreateResync, unserved: unserved}, nil, false)
 	}
-	return h.policyGate.Admit(ctx, func(policy selection.Policy) error {
-		return h.handleRepoResyncAdmitted(policygate.WithAdmission(ctx, policy), did, r, commit, unserved)
-	})
+	if h.writer.HasCustomReconcileSnapshot() {
+		return h.policyGate.Admit(ctx, func(policy selection.Policy) error {
+			return h.handleRepoResyncAdmitted(policygate.WithAdmission(ctx, policy), did, r, commit, unserved)
+		})
+	}
+	for {
+		lease, err := h.policyGate.Lease(ctx)
+		if err != nil {
+			return err
+		}
+		policy := lease.Policy()
+		selectedRows, err := h.collectSelectedRows(ctx, did, r, commit, policy.Collections, segment.KindCreateResync, unserved)
+		if err != nil {
+			return err
+		}
+		snapshot, err := ingest.SyncSnapshot(string(did), commit.Rev, selectedRows, policy.Collections, nil)
+		if err != nil {
+			return err
+		}
+		plan, err := h.writer.PrepareSnapshot(ctx, snapshot)
+		if err != nil {
+			if errors.Is(err, ingest.ErrAccountUnavailable) {
+				return nil
+			}
+			if errors.Is(err, ingest.ErrSnapshotStale) {
+				continue
+			}
+			return err
+		}
+		err = h.writer.CommitSnapshot(ctx, plan, ingest.SnapshotCommitOptions{Gate: h.policyGate, Lease: lease})
+		if errors.Is(err, policygate.ErrPolicyChanged) || errors.Is(err, ingest.ErrSnapshotStale) {
+			continue
+		}
+		if errors.Is(err, ingest.ErrAccountUnavailable) {
+			return nil
+		}
+		return err
+	}
 }
 
 func (h *SegmentHandler) handleManagedResync(ctx context.Context, did atmos.DID, r *repo.Repo, commit *repo.Commit, unserved map[string]struct{}) error {
 	if h.policyGate == nil || h.streamID == "" {
 		return ErrManagedPolicyConfig
 	}
-	return h.policyGate.Admit(ctx, func(policy selection.Policy) error {
+	if h.writer.HasCustomReconcileSnapshot() {
+		return h.policyGate.Admit(ctx, func(policy selection.Policy) error {
+			if policy.Revision == 0 {
+				return errors.New("backfill: managed policy history unavailable")
+			}
+			fullPolicy, err := h.attribution.LookupPolicy(policy.Revision)
+			if err != nil {
+				return fmt.Errorf("backfill: lookup policy history: %w", err)
+			}
+			boundary := h.writer.NextSeq()
+			id := string(did) + "/" + commit.Rev
+			metadata := ingest.AttributionMetadata{StreamID: h.streamID, Policy: fullPolicy, Provenance: attribution.ProvenanceReconciliation, Boundary: attribution.Boundary{Seq: &boundary, SnapshotID: &id}}
+			return h.handleRepoResyncAdmitted(policygate.WithAdmission(ctx, policy), did, r, commit, unserved, metadata)
+		})
+	}
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		lease, err := h.policyGate.Lease(ctx)
+		if err != nil {
+			return err
+		}
+		policy := lease.Policy()
 		if policy.Revision == 0 {
 			return errors.New("backfill: managed policy history unavailable")
 		}
@@ -119,11 +177,29 @@ func (h *SegmentHandler) handleManagedResync(ctx context.Context, did atmos.DID,
 		if err != nil {
 			return fmt.Errorf("backfill: lookup policy history: %w", err)
 		}
-		boundary := h.writer.NextSeq()
+		selectedRows, err := h.collectSelectedRows(ctx, did, r, commit, policy.Collections, segment.KindCreateResync, unserved)
+		if err != nil {
+			return err
+		}
 		id := string(did) + "/" + commit.Rev
-		metadata := ingest.AttributionMetadata{StreamID: h.streamID, Policy: fullPolicy, Provenance: attribution.ProvenanceReconciliation, Boundary: attribution.Boundary{Seq: &boundary, SnapshotID: &id}}
-		return h.handleRepoResyncAdmitted(policygate.WithAdmission(ctx, policy), did, r, commit, unserved, metadata)
-	})
+		metadata := ingest.AttributionMetadata{StreamID: h.streamID, Policy: fullPolicy, Provenance: attribution.ProvenanceReconciliation, Boundary: attribution.Boundary{SnapshotID: &id}}
+		snapshot, err := ingest.SyncSnapshot(string(did), commit.Rev, selectedRows, policy.Collections, &metadata)
+		if err != nil {
+			return err
+		}
+		plan, err := h.writer.PrepareSnapshot(ctx, snapshot)
+		if err != nil {
+			if errors.Is(err, ingest.ErrSnapshotStale) {
+				continue
+			}
+			return err
+		}
+		err = h.writer.CommitSnapshot(ctx, plan, ingest.SnapshotCommitOptions{Gate: h.policyGate, Lease: lease})
+		if errors.Is(err, policygate.ErrPolicyChanged) || errors.Is(err, ingest.ErrSnapshotStale) {
+			continue
+		}
+		return err
+	}
 }
 
 func (h *SegmentHandler) handleRepoResyncAdmitted(ctx context.Context, did atmos.DID, r *repo.Repo, commit *repo.Commit, unserved map[string]struct{}, metadata ...ingest.AttributionMetadata) error {

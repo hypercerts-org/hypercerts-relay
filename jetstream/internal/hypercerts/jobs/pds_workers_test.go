@@ -89,12 +89,12 @@ func TestPDSProcessorRepoWorkersScaleThroughput(t *testing.T) {
 		require.GreaterOrEqual(t, serial.Seconds()/pooled.Seconds(), 3.0, "eight workers must overlap PDS and PLC latency")
 	})
 
-	t.Run("serial_reconcile_ceiling", func(t *testing.T) {
+	t.Run("fixture_reconcile_mutex_ceiling", func(t *testing.T) {
 		const reconcileLatency = 10 * time.Millisecond
 		fixture := newLatencyFixture(t, repos, 5*time.Millisecond, 5*time.Millisecond, reconcileLatency)
 		pooled := runJob(t, fixture, 8)
-		t.Logf("workers=8 with %s serial reconcile: %s (%.1f repos/s)", reconcileLatency, pooled, repos/pooled.Seconds())
-		require.GreaterOrEqual(t, pooled, time.Duration(repos)*reconcileLatency, "reconciliation stays serial, so it bounds throughput")
+		t.Logf("workers=8 with %s fixture-serialized reconcile: %s (%.1f repos/s)", reconcileLatency, pooled, repos/pooled.Seconds())
+		require.GreaterOrEqual(t, pooled, time.Duration(repos)*reconcileLatency, "the fixture reconcile mutex deliberately serializes fixture apply and bounds throughput")
 	})
 }
 
@@ -206,7 +206,7 @@ func TestPDSProcessorRepoWorkersRateLimitStopsNewWorkAndHalvesCeiling(t *testing
 }
 
 // TestPDSProcessorRateLimitWhileSiblingReconcilesDoesNotStopRuntime answers a
-// getRepo with 429 while a sibling holds the serial reconciliation, so the
+// getRepo with 429 while a sibling holds the fixture reconcile mutex, so the
 // failure is recorded only after its fallback cooldown deadline has passed.
 func TestPDSProcessorRateLimitWhileSiblingReconcilesDoesNotStopRuntime(t *testing.T) {
 	for _, test := range []struct {
@@ -223,7 +223,7 @@ func TestPDSProcessorRateLimitWhileSiblingReconcilesDoesNotStopRuntime(t *testin
 				if index != 1 || !limited.CompareAndSwap(false, true) {
 					return nil
 				}
-				// Answer while repository 0 holds the serial reconciliation.
+				// Answer while repository 0 holds the fixture reconcile mutex.
 				if err := sleepContext(request.Context(), 300*time.Millisecond); err != nil {
 					return nil
 				}
@@ -247,16 +247,19 @@ func TestPDSProcessorRateLimitWhileSiblingReconcilesDoesNotStopRuntime(t *testin
 				}
 			}
 			if test.retryAfter == "" {
-				// The fallback cooldown elapsed while the failure waited
-				// behind the reconciliation, so nothing extends it and the
-				// next pass retries the repository.
+				// The 429 failure is recorded without waiting for the sibling
+				// reconciliation (no manager lock is held across it). Any
+				// fallback cooldown must have elapsed by completion and must
+				// not stop the runtime or repeat the repository download.
 				completed := requireJobState(t, m, job.ID, Complete, 15*time.Second)
 				requireRunning()
 				requireCompleteEvidence(t, completed, 2)
 				require.EqualValues(t, 2, fixture.getRepoByDID[1].Load())
-				_, found, err := m.GetPDSCooldown(latencyFixturePDS)
+				cooldown, found, err := m.GetPDSCooldown(latencyFixturePDS)
 				require.NoError(t, err)
-				require.False(t, found, "an elapsed cooldown is not persisted")
+				if found {
+					require.False(t, cooldown.Until.After(time.Now()), "elapsed fallback cooldown must not still be pending")
+				}
 			} else {
 				var snapshot JobDiagnosticSnapshot
 				require.Eventually(t, func() bool {
@@ -734,8 +737,9 @@ func TestPDSProcessorReconcileQueueDoesNotExpireAcquisitionDeadline(t *testing.T
 	repositoryAcquisitionTimeout = 300 * time.Millisecond
 	t.Cleanup(func() { repositoryAcquisitionTimeout = previous })
 	const repos = 3
-	// Every repository downloads at once, then queues behind one-second
-	// reconciliations for far longer than the acquisition deadline.
+	// Every repository downloads at once, then queues behind the fixture's
+	// deliberately serialized one-second reconciliations for far longer than
+	// the acquisition deadline.
 	fixture := newLatencyFixture(t, repos, 10*time.Millisecond, 0, time.Second)
 	m, db := openMemoryManager(t, vfs.NewMem())
 	defer db.Close()
@@ -770,8 +774,9 @@ func TestPDSProcessorPacingReconcileQueueDoesNotExpireAcquisitionDeadline(t *tes
 	release := func() { releaseOnce.Do(func() { close(releaseReconcile) }) }
 	fixture.setGetRepoHook(func(request *http.Request, index int) *http.Response {
 		if index == 0 {
-			// Both attempts must start before the first reconciliation takes
-			// the manager lock, otherwise the second download cannot begin.
+			// Both attempts must start before the first fixture reconcile hook
+			// takes the fixture reconcile mutex, otherwise the second download
+			// cannot begin.
 			select {
 			case <-secondDownloadStarted:
 			case <-request.Context().Done():
@@ -816,9 +821,9 @@ func TestPDSProcessorPacingReconcileQueueDoesNotExpireAcquisitionDeadline(t *tes
 	case <-time.After(5 * time.Second):
 		t.Fatal("the pacing response did not arrive during the sibling reconciliation")
 	}
-	// Keep the manager lock held beyond the second acquisition's deadline.
-	// With pacing inside acquisition, its subsequent fresh identity lookup
-	// receives an expired context even though the download succeeded.
+	// Keep the fixture reconcile mutex held beyond the second acquisition's
+	// deadline. With pacing inside acquisition, its subsequent fresh identity
+	// lookup receives an expired context even though the download succeeded.
 	time.Sleep(2 * acquisitionTimeout)
 	release()
 	completed := requireJobState(t, m, job.ID, Complete, 15*time.Second)

@@ -20,6 +20,7 @@ import (
 	"github.com/bluesky-social/jetstream/internal/hypercerts/attribution"
 	"github.com/bluesky-social/jetstream/internal/hypercerts/policygate"
 	"github.com/bluesky-social/jetstream/internal/hypercerts/selection"
+	"github.com/bluesky-social/jetstream/internal/ingest"
 	"github.com/bluesky-social/jetstream/internal/store"
 	"github.com/cockroachdb/pebble"
 	"github.com/jcalabro/atmos"
@@ -1263,6 +1264,11 @@ func (m *Manager) Apply(id string, write func() error) error {
 	return m.ApplyContext(context.Background(), id, func(context.Context) error { return write() })
 }
 
+// ApplyContext validates job activity without holding Manager.mu across the
+// caller's preparation or archive scan. A policy lease supplies the admitted
+// revision for compatibility with callers reading policygate.Admission(ctx),
+// and a short commit check rejects the commit if the job or its policy revision
+// became inactive before the archive write.
 func (m *Manager) ApplyContext(ctx context.Context, id string, write func(context.Context) error) error {
 	m.mu.Lock()
 	if !m.active(id) {
@@ -1272,21 +1278,36 @@ func (m *Manager) ApplyContext(ctx context.Context, id string, write func(contex
 	gate := m.gate
 	m.mu.Unlock()
 	if gate == nil {
-		m.mu.Lock()
-		defer m.mu.Unlock()
-		if !m.active(id) {
-			return ErrConflict
+		check := func(context.Context) error {
+			m.mu.Lock()
+			defer m.mu.Unlock()
+			if !m.active(id) {
+				return ErrConflict
+			}
+			return nil
 		}
-		return write(ctx)
+		return write(ingest.WithCommitCheck(ctx, check))
 	}
-	return gate.Admit(ctx, func(policy selection.Policy) error {
+	lease, err := gate.Lease(ctx)
+	if err != nil {
+		return err
+	}
+	policy := lease.Policy()
+	m.mu.Lock()
+	active := m.active(id) && m.policy.Current().Revision == policy.Revision
+	m.mu.Unlock()
+	if !active {
+		return ErrConflict
+	}
+	check := func(context.Context) error {
 		m.mu.Lock()
 		defer m.mu.Unlock()
 		if !m.active(id) || m.policy.Current().Revision != policy.Revision {
 			return ErrConflict
 		}
-		return write(policygate.WithAdmission(ctx, policy))
-	})
+		return nil
+	}
+	return write(ingest.WithCommitCheck(policygate.WithAdmission(ctx, policy), check))
 }
 
 // SetTotalRepos records a known PDS snapshot size. PDSProcessor normally uses
