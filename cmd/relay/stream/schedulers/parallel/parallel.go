@@ -51,6 +51,8 @@ type Scheduler struct {
 
 	// hypercerts: recovered handler panics, counted apart from the stop reason.
 	panics atomic.Int64
+	// hypercerts: source sequence of the event that stopped the scheduler, if any.
+	failedSeq atomic.Int64
 
 	// metrics
 	itemsAdded     prometheus.Counter
@@ -230,6 +232,17 @@ func (p *Scheduler) worker() {
 
 				p.itemsActive.Inc()
 				if err := p.doSafely(p.ctx, work.val); err != nil {
+					// hypercerts: keep the highest failed position; concurrent workers
+					// can fail in either order and the backoff reset must wait for
+					// progress past every failed event.
+					if seq := work.val.Sequence(); seq > 0 {
+						for {
+							cur := p.failedSeq.Load()
+							if seq <= cur || p.failedSeq.CompareAndSwap(cur, seq) {
+								break
+							}
+						}
+					}
 					p.log.Error("event handler failed", "ident", p.ident, "err", err)
 					p.stop(err)
 					return
@@ -280,6 +293,11 @@ func (p *Scheduler) completeAndNext(work *consumerTask) *consumerTask {
 // hypercerts: HandlerPanics reports how many handler panics were recovered. It is final once Shutdown has returned.
 func (p *Scheduler) HandlerPanics() int64 {
 	return p.panics.Load()
+}
+
+// hypercerts: FailedSeq is the highest source sequence whose handler failed, or zero when none did.
+func (p *Scheduler) FailedSeq() int64 {
+	return p.failedSeq.Load()
 }
 
 func (p *Scheduler) LastSeq() int64 {

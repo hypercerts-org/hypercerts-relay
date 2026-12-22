@@ -82,32 +82,9 @@ func (r *Relay) preProcessEvent(ctx context.Context, didStr string, hostname str
 	// TODO: add a test case for non-normalized DID
 	did = NormalizeDID(did)
 	// hypercerts: Resolve current placement even when the account still names the former source.
-	ident, err := r.Dir.LookupDID(ctx, did)
-	if err != nil || ident == nil {
-		return nil, nil, ErrIdentityUnavailable
-	}
-	resolvedHost, _, err := ParseHostname(ident.PDSEndpoint())
+	ident, _, err := r.resolveSourcePlacement(ctx, did, hostname, hostID, logger)
 	if err != nil {
-		return nil, nil, ErrIdentityUnavailable
-	}
-	if resolvedHost != hostname && !r.Config.SkipAccountHostCheck {
-		if err := r.Dir.Purge(ctx, did.AtIdentifier()); err != nil {
-			return nil, nil, ErrIdentityRefresh
-		}
-		ident, err = r.Dir.LookupDID(ctx, did)
-		if err != nil || ident == nil {
-			return nil, nil, ErrIdentityUnavailable
-		}
-		resolvedHost, _, err = ParseHostname(ident.PDSEndpoint())
-		if err != nil {
-			return nil, nil, ErrIdentityUnavailable
-		}
-		if resolvedHost != hostname {
-			if err := r.ObserveAccountSource(ctx, did.String(), hostID, ident.PDSEndpoint()); err != nil {
-				return nil, nil, err
-			}
-			return nil, nil, newPermanentEventError("source_host_mismatch", errors.New("resolved host does not match source"))
-		}
+		return nil, nil, err
 	}
 
 	acc, err := r.GetAccount(ctx, did)
@@ -132,6 +109,92 @@ func (r *Relay) preProcessEvent(ctx context.Context, didStr string, hostname str
 	}
 
 	return acc, ident, nil
+}
+
+// hypercerts: bounded identity failure kinds for logs and metrics.
+const (
+	identityKindNotFound   = "not_found"
+	identityKindTransient  = "transient"
+	identityKindNoEndpoint = "no_endpoint"
+)
+
+// hypercerts: identityFailureKind classifies why a DID identity lookup failed.
+// The endpoint-parse case is reported separately because it happens after a
+// successful DID resolution. Resolution failures and unrecognised errors default
+// to transient so the classification never guesses a permanent verdict.
+func identityFailureKind(cause error, endpointParseFailed bool) string {
+	if endpointParseFailed {
+		return identityKindNoEndpoint
+	}
+	if errors.Is(cause, identity.ErrDIDNotFound) {
+		return identityKindNotFound
+	}
+	return identityKindTransient
+}
+
+// hypercerts: identityUnavailableError keeps ErrIdentityUnavailable in the
+// error chain while exposing the classified failure kind to callers.
+type identityUnavailableError struct {
+	kind  string
+	cause error
+}
+
+func (e *identityUnavailableError) Error() string {
+	if e.cause == nil {
+		return fmt.Sprintf("%s: %s", ErrIdentityUnavailable, e.kind)
+	}
+	return fmt.Sprintf("%s: %s: %v", ErrIdentityUnavailable, e.kind, e.cause)
+}
+
+func (e *identityUnavailableError) Unwrap() error { return ErrIdentityUnavailable }
+
+func (e *identityUnavailableError) Kind() string { return e.kind }
+
+// hypercerts: lookupSourceIdentity resolves a DID to its identity and parsed PDS
+// host, logging the DID, cause, and failure kind so an unresolvable identity is
+// diagnosable rather than an opaque ErrIdentityUnavailable.
+func (r *Relay) lookupSourceIdentity(ctx context.Context, did syntax.DID, logger *slog.Logger) (*identity.Identity, string, error) {
+	ident, err := r.Dir.LookupDID(ctx, did)
+	if err != nil || ident == nil {
+		kind := identityFailureKind(err, false)
+		logger.Warn("failed to load identity", "did", did, "err", err, "kind", kind)
+		return nil, "", &identityUnavailableError{kind: kind, cause: err}
+	}
+	resolvedHost, _, err := ParseHostname(ident.PDSEndpoint())
+	if err != nil {
+		kind := identityFailureKind(err, true)
+		logger.Warn("failed to parse identity PDS endpoint", "did", did, "err", err, "kind", kind)
+		return nil, "", &identityUnavailableError{kind: kind, cause: err}
+	}
+	return ident, resolvedHost, nil
+}
+
+// hypercerts: resolveSourcePlacement returns the identity and placement host the
+// account currently resolves to. A cached placement naming another source is
+// purged and re-resolved once; a source still claiming an account it does not
+// host is a permanent rejection.
+func (r *Relay) resolveSourcePlacement(ctx context.Context, did syntax.DID, hostname string, hostID uint64, logger *slog.Logger) (*identity.Identity, string, error) {
+	ident, resolvedHost, err := r.lookupSourceIdentity(ctx, did, logger)
+	if err != nil {
+		return nil, "", err
+	}
+	if resolvedHost == hostname || r.Config.SkipAccountHostCheck {
+		return ident, resolvedHost, nil
+	}
+	if err := r.Dir.Purge(ctx, did.AtIdentifier()); err != nil {
+		return nil, "", ErrIdentityRefresh
+	}
+	ident, resolvedHost, err = r.lookupSourceIdentity(ctx, did, logger)
+	if err != nil {
+		return nil, "", err
+	}
+	if resolvedHost != hostname {
+		if err := r.ObserveAccountSource(ctx, did.String(), hostID, ident.PDSEndpoint()); err != nil {
+			return nil, "", err
+		}
+		return nil, "", newPermanentEventError("source_host_mismatch", errors.New("resolved host does not match source"))
+	}
+	return ident, resolvedHost, nil
 }
 
 func (r *Relay) processCommitEvent(ctx context.Context, evt *comatproto.SyncSubscribeRepos_Commit, hostname string, hostID uint64) error {

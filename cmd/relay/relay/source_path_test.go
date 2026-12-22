@@ -126,7 +126,7 @@ func TestSourceHandlerFailurePreservesCursor(t *testing.T) {
 			sub.LastSeq.Store(10)
 			result := make(chan error, 1)
 			go func() {
-				_, err := s.handleConnection(ctx, conn, sub)
+				_, _, err := s.handleConnection(ctx, conn, sub)
 				result <- err
 			}()
 			did := "did:plc:abcdefghijklmnopqrstuvwx"
