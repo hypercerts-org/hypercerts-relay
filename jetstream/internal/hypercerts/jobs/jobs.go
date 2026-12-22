@@ -2131,10 +2131,37 @@ func (m *Manager) canTransition(j Job, state State, hasReceipt bool) bool {
 	return j.State == Pending || j.State == Running || (hasReceipt && j.State == Canceled)
 }
 
+// latestRunAt is the job-list ordering key: the newest recorded run activity
+// (last progress or last failure), falling back to creation time when neither
+// exists. A job with no activity or creation time has the zero time and sorts
+// last.
+func latestRunAt(job Job) time.Time {
+	latest := time.Time{}
+	if job.LastProgressAt != nil && job.LastProgressAt.After(latest) {
+		latest = *job.LastProgressAt
+	}
+	if job.LastFailure != nil && job.LastFailure.FailedAt.After(latest) {
+		latest = job.LastFailure.FailedAt
+	}
+	if latest.IsZero() {
+		latest = job.CreatedAt
+	}
+	return latest
+}
+
+func compareLatestRun(a, b Job) int {
+	if byRecency := latestRunAt(b).Compare(latestRunAt(a)); byRecency != 0 {
+		return byRecency
+	}
+	return strings.Compare(a.ID, b.ID)
+}
+
 // ListForDiagnostics returns job snapshots without completed repository sets,
-// newest created first. Job ID breaks ties, and a zero CreatedAt sorts last.
-// Retry, cancellation and progress do not change CreatedAt, so they do not
-// move a job and an existing job ID remains a stable page cursor.
+// newest run first. The sort key is the newest of LastProgressAt and
+// LastFailure.FailedAt, falling back to CreatedAt; ascending job ID breaks
+// ties, and a job with no activity or creation time sorts last. Progress and
+// failure activity can move a job on a fresh listing, while an existing job ID
+// remains a stable page cursor because pages resolve the cursor by position.
 func (m *Manager) ListForDiagnostics() []Job {
 	m.mu.Lock()
 	out := make([]Job, 0, len(m.data.Jobs))
@@ -2142,12 +2169,7 @@ func (m *Manager) ListForDiagnostics() []Job {
 		out = append(out, job.clone())
 	}
 	m.mu.Unlock()
-	slices.SortFunc(out, func(a, b Job) int {
-		if byRecency := b.CreatedAt.Compare(a.CreatedAt); byRecency != 0 {
-			return byRecency
-		}
-		return strings.Compare(a.ID, b.ID)
-	})
+	slices.SortFunc(out, compareLatestRun)
 	return out
 }
 

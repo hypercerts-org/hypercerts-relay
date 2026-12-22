@@ -12,13 +12,15 @@ import Operations from "../src/Operations.svelte";
 import Limits from "../src/Limits.svelte";
 import AccountQuota from "../src/AccountQuota.svelte";
 import type {
+  CoverageSource,
   Job,
   JobDiagnostics,
   JobStateFilter,
 } from "../server/contracts.ts";
+import type { Source } from "../src/api";
 
 type RepositoryJobOverrides = Partial<
-  Omit<Job, "id" | "pds" | "policy" | "diagnostics">
+  Omit<Job, "id" | "pds" | "diagnostics">
 > & { diagnostics?: Partial<JobDiagnostics> };
 
 function repositoryJob(
@@ -72,6 +74,117 @@ function deferred<T>() {
   });
   return { promise, resolve, reject };
 }
+
+type CoverageItemFixture = Omit<CoverageSource, "reason"> & {
+  reason?: string | null;
+};
+
+function sourceRow(hostname: string, overrides: Partial<Source> = {}): Source {
+  return {
+    HostID: 1,
+    Hostname: hostname,
+    NoSSL: false,
+    DesiredState: "enabled",
+    RuntimeState: "connected",
+    Revision: 1,
+    RecoveryRequired: false,
+    LastDurableCursor: 12,
+    Validation: { Status: "passed", Reason: "" },
+    AccountQuota: { Count: 0, Limit: 100 },
+    ...overrides,
+  };
+}
+
+function coverageItem(
+  matchingJob: boolean,
+  overrides: Partial<CoverageItemFixture> = {},
+): CoverageItemFixture {
+  return {
+    pds: "https://outside.example",
+    sourceRevision: 1,
+    matchingJob,
+    acquisition: {
+      state: "complete",
+      progressScope: "job_inventory",
+      counts: {
+        initialInventory: 13895,
+        scanned: 13895,
+        matching: 2,
+        noMatch: 13893,
+        unresolved: 0,
+        attributableRecords: 43,
+      },
+      diagnostics: { lastProgressAt: null, attempts: 1 },
+    },
+    history: { state: "unknown" },
+    live: { state: "unknown" },
+    policy: { revision: 2, collections: ["app.bsky.feed.post"] },
+    ...(matchingJob
+      ? {
+          jobId: "job-1",
+          state: "complete",
+          completedRepos: 43,
+          totalRepos: 13895,
+          totalReposKnown: true,
+          createdAt: "2026-09-09T00:00:00.000Z",
+          lastProgressAt: "2026-09-09T00:00:30.000Z",
+          reason: null,
+          coverage: "current_state",
+          diagnostics: {
+            execution: "complete" as const,
+            unresolvedRepos: 0,
+            retryingRepos: 0,
+            maxRepositoryAttempts: 3,
+          },
+        }
+      : {}),
+    ...overrides,
+  };
+}
+
+function sourceCoverageFetcher(source: Source, item: CoverageItemFixture) {
+  return vi.fn((url: string) =>
+    Promise.resolve(
+      url.includes("/coverage")
+        ? {
+            ok: true,
+            status: 200,
+            json: () =>
+              Promise.resolve({
+                schemaVersion: 1,
+                scope: "enabled_sources_current_policy",
+                policy: { revision: 2, collections: ["app.bsky.feed.post"] },
+                aggregate: {
+                  scope: "enabled_sources_current_policy",
+                  policy: {
+                    revision: 2,
+                    collections: ["app.bsky.feed.post"],
+                  },
+                  enabledSources: 1,
+                  state: "complete",
+                },
+                items: [item],
+              }),
+          }
+        : { ok: true, status: 200, json: () => Promise.resolve(source) },
+    ),
+  );
+}
+
+async function loadSourceDetail(source: Source, item: CoverageItemFixture) {
+  const fetcher = sourceCoverageFetcher(source, item);
+  vi.stubGlobal("fetch", fetcher);
+  render(Sources, { rows: [], submit: vi.fn() });
+  await fireEvent.input(screen.getByLabelText("Filter to PDS"), {
+    target: { value: `https://${source.Hostname}` },
+  });
+  await fireEvent.click(screen.getByRole("button", { name: "Filter" }));
+  expect((await screen.findAllByText("connected")).length).toBeGreaterThan(0);
+  expect(
+    (await screen.findAllByText((13895).toLocaleString())).length,
+  ).toBeGreaterThan(0);
+  return fetcher;
+}
 afterEach(cleanup);
 test.each([
   ["pending", ["Cancel job"]],
@@ -114,7 +227,7 @@ test("quota drafts survive observations and reject stale or invalid changes", as
   };
   const submit = vi.fn().mockResolvedValue(undefined);
   const view = render(AccountQuota, { source, submit });
-  const input = screen.getByLabelText("Admission quota") as HTMLInputElement;
+  const input = screen.getByLabelText("Account limit") as HTMLInputElement;
   await fireEvent.input(input, { target: { value: "-1" } });
   await fireEvent.submit(input.form!);
   expect(submit).not.toHaveBeenCalled();
@@ -135,7 +248,7 @@ test("quota drafts survive observations and reject stale or invalid changes", as
     source: { ...source, AccountQuota: { Count: 11, Limit: 250 } },
   });
   expect(
-    screen.queryByRole("button", { name: "Use current quota" }),
+    screen.queryByRole("button", { name: "Use current limit" }),
   ).toBeNull();
   await fireEvent.input(input, { target: { value: "300" } });
   await fireEvent.submit(input.form!);
@@ -153,7 +266,7 @@ test("quota drafts survive observations and reject stale or invalid changes", as
   await fireEvent.submit(input.form!);
   expect(submit).not.toHaveBeenCalled();
   await fireEvent.click(
-    screen.getByRole("button", { name: "Use current quota" }),
+    screen.getByRole("button", { name: "Use current limit" }),
   );
   expect(input.value).toBe("150");
 });
@@ -397,7 +510,7 @@ test("rate limits show current globals and PDS typeahead suggestions", async () 
   ).toBeTruthy();
 });
 
-test("jobs explain recovery types and use operator-facing progress labels", () => {
+test("jobs explain recovery types and use operator-facing progress labels", async () => {
   render(Operations, {
     screen: "jobs",
     submit: vi.fn(),
@@ -445,19 +558,39 @@ test("jobs explain recovery types and use operator-facing progress labels", () =
     ],
   });
   expect(screen.getByText(/Selected-collection backfill fills/)).toBeTruthy();
-  expect(screen.getByText("PDS / Job id / Created")).toBeTruthy();
-  expect(screen.getByText("Collections")).toBeTruthy();
-  expect(screen.getAllByText("Purpose")).toHaveLength(2);
+  expect(screen.getByText("PDS / job id / Latest run")).toBeTruthy();
+  expect(screen.getByText("Backfill target")).toBeTruthy();
+  expect(screen.queryByText("Collections")).toBeNull();
+  expect(screen.getByText("app.bsky.feed.post")).toBeTruthy();
+  expect(screen.getAllByText("Purpose")).toHaveLength(1);
   expect(screen.getAllByText("Quota recovery")).toHaveLength(2);
-  expect(screen.getByText("Acquisition evidence")).toBeTruthy();
+  expect(screen.getByText("Backfill summary")).toBeTruthy();
   expect(screen.getByText("Status")).toBeTruthy();
-  expect(screen.getByText("3", { selector: "dd" })).toBeTruthy();
-  expect(screen.getByText("Progress scope: job inventory")).toBeTruthy();
   expect(screen.getByText("3 of 10 repositories processed")).toBeTruthy();
+  expect(screen.queryByText("Progress scope: job inventory")).toBeNull();
   expect(screen.queryByText(/Revision/)).toBeNull();
+  const latestRun = screen
+    .getByText("abc")
+    .closest("tr")!
+    .querySelector("time");
+  expect(latestRun?.getAttribute("datetime")).toBe(
+    "2026-09-09T00:01:00.000Z",
+  );
+  expect(latestRun?.textContent).toBe(
+    new Date("2026-09-09T00:01:00.000Z").toLocaleString(),
+  );
+  await fireEvent.click(
+    screen.getByRole("button", { name: "Details for https://pds.example" }),
+  );
+  expect(screen.getByText("Progress scope: job inventory")).toBeTruthy();
+  expect(screen.getAllByText("Job runs")).toHaveLength(1);
   expect(
-    screen.getByText(
-      `Last progress: ${new Date("2026-09-09T00:00:30.000Z").toLocaleString()}`,
+    screen.getByText("Job runs").nextElementSibling?.textContent?.trim(),
+  ).toMatch(/^1(?!\d)/);
+  expect(screen.queryByText("Attempts", { exact: true })).toBeNull();
+  expect(
+    within(screen.getByText("Repositories scanned").closest("div")!).getByText(
+      "3",
     ),
   ).toBeTruthy();
   expect(
@@ -465,7 +598,7 @@ test("jobs explain recovery types and use operator-facing progress labels", () =
   ).toBeTruthy();
   expect(
     screen.getByText(
-      `Repository listing failed at: ${new Date("2026-09-09T00:01:00.000Z").toLocaleString()}`,
+      `Failed at ${new Date("2026-09-09T00:01:00.000Z").toLocaleString()} · stage listRepos`,
     ),
   ).toBeTruthy();
 });
@@ -484,37 +617,126 @@ test("jobs render in exactly the order Jetstream returns", () => {
       createdAt: "2026-09-09T00:00:00.000Z",
     }),
   ]);
-  expect(screen.getByText(/Newest jobs are listed first\./)).toBeTruthy();
-  const rows = within(screen.getByRole("table", { name: "Jetstream jobs" }))
+  expect(screen.getByText(/Latest runs first/)).toBeTruthy();
+  expect(screen.getAllByText(/ascending job ID breaks ties/)).toHaveLength(2);
+  expect(document.body.textContent).not.toContain("creation time breaks ties");
+  const rows = within(
+    screen.getByRole("table", { name: "Backfill jobs ordered by latest run" }),
+  )
     .getAllByRole("row")
     .slice(1);
-  expect(rows.map((row) => row.querySelector("small")?.textContent)).toEqual([
-    "m-job",
-    "z-job",
-    "a-job",
-  ]);
+  expect(
+    rows.map((row) => row.querySelector(".job-id")?.textContent?.trim()),
+  ).toEqual(["m-job", "z-job", "a-job"]);
 });
 
-test("job rows show the recorded creation time or say it is not recorded", () => {
+test("job rows show the latest run or say it is not recorded", () => {
   const createdAt = "2026-09-10T12:34:56.000Z";
+  const progressAt = "2026-09-10T13:00:00.000Z";
   renderJobs([
-    repositoryJob("recorded-job", "https://recorded.example", { createdAt }),
+    repositoryJob("recorded-job", "https://recorded.example", {
+      createdAt,
+      lastProgressAt: progressAt,
+    }),
+    repositoryJob("fallback-job", "https://fallback.example", { createdAt }),
     repositoryJob("unrecorded-job", "https://unrecorded.example", {
       createdAt: undefined,
     }),
   ]);
-  const rows = within(screen.getByRole("table", { name: "Jetstream jobs" }))
+  const rows = within(
+    screen.getByRole("table", { name: "Backfill jobs ordered by latest run" }),
+  )
     .getAllByRole("row")
     .slice(1);
   const recorded = rows[0].querySelector("time");
-  expect(recorded?.getAttribute("datetime")).toBe(createdAt);
-  expect(recorded?.textContent).toBe(new Date(createdAt).toLocaleString());
-  expect(rows[0].querySelector("small")?.textContent).toBe("recorded-job");
-  expect(rows[0].querySelectorAll("small")[1]?.textContent).toBe(
-    `Created: ${new Date(createdAt).toLocaleString()}`,
+  expect(recorded?.getAttribute("datetime")).toBe(progressAt);
+  expect(recorded?.textContent).toBe(new Date(progressAt).toLocaleString());
+  expect(rows[0].querySelector(".job-id")?.textContent?.trim()).toBe(
+    "recorded-job",
   );
-  expect(rows[1].querySelector("time")).toBeNull();
-  expect(within(rows[1]).getByText("Created: Not recorded")).toBeTruthy();
+  const fallback = rows[1].querySelector("time");
+  expect(fallback?.getAttribute("datetime")).toBe(createdAt);
+  expect(fallback?.textContent).toBe(new Date(createdAt).toLocaleString());
+  expect(rows[2].querySelector("time")).toBeNull();
+  expect(rows[2].querySelector(".row-meta")?.textContent).toContain(
+    "Not recorded",
+  );
+});
+
+test("latest run uses the newer of progress and failure", () => {
+  renderJobs([
+    repositoryJob("failure-newer", "https://failure.example", {
+      createdAt: "2026-09-08T00:00:00.000Z",
+      lastProgressAt: "2026-09-09T00:00:00.000Z",
+      lastFailure: {
+        category: "http",
+        httpStatus: 503,
+        stage: "listRepos",
+        failedAt: "2026-09-10T00:00:00.000Z",
+      },
+    }),
+    repositoryJob("progress-newer", "https://progress.example", {
+      createdAt: "2026-09-11T00:00:00.000Z",
+      lastProgressAt: "2026-09-12T00:00:00.000Z",
+      lastFailure: {
+        category: "http",
+        httpStatus: 503,
+        stage: "listRepos",
+        failedAt: "2026-09-09T00:00:00.000Z",
+      },
+    }),
+  ]);
+  const rows = within(
+    screen.getByRole("table", { name: "Backfill jobs ordered by latest run" }),
+  )
+    .getAllByRole("row")
+    .slice(1);
+  expect(rows[0].querySelector("time")?.getAttribute("datetime")).toBe(
+    "2026-09-10T00:00:00.000Z",
+  );
+  expect(rows[1].querySelector("time")?.getAttribute("datetime")).toBe(
+    "2026-09-12T00:00:00.000Z",
+  );
+});
+
+test("job targets collapse multiple collections, inline one, and name an empty policy", () => {
+  renderJobs([
+    repositoryJob("many-job", "https://many.example", {
+      policy: {
+        revision: 2,
+        collections: [
+          "app.bsky.feed.post",
+          "app.bsky.feed.like",
+          "app.bsky.feed.repost",
+        ],
+      },
+    }),
+    repositoryJob("one-job", "https://one.example", {
+      policy: { revision: 2, collections: ["app.bsky.feed.post"] },
+    }),
+    repositoryJob("empty-job", "https://empty.example", {
+      policy: { revision: 2, collections: [] },
+    }),
+  ]);
+  const manyRow = screen.getByText("many-job").closest("tr")!;
+  const disclosure = within(manyRow).getByText("3 collections").closest("details");
+  expect(disclosure).toBeTruthy();
+  expect(disclosure?.hasAttribute("open")).toBe(false);
+  expect(
+    Array.from(disclosure?.querySelectorAll(".collection-list li") ?? []).map(
+      (item) => item.textContent?.trim(),
+    ),
+  ).toEqual([
+    "app.bsky.feed.post",
+    "app.bsky.feed.like",
+    "app.bsky.feed.repost",
+  ]);
+  const oneRow = screen.getByText("one-job").closest("tr")!;
+  expect(within(oneRow).getByText("app.bsky.feed.post")).toBeTruthy();
+  expect(oneRow.querySelector("details.collections")).toBeNull();
+  const emptyRow = screen.getByText("empty-job").closest("tr")!;
+  expect(within(emptyRow).getByText("No collections")).toBeTruthy();
+  expect(emptyRow.querySelector("details.collections")).toBeNull();
 });
 
 test("status links select one job status and keep the PDS filter", () => {
@@ -579,32 +801,32 @@ test.each([
   [
     "http",
     429,
-    "Could not list repositories: the PDS returned HTTP 429 (rate limited).",
+    "Could not list repositories — The PDS returned HTTP 429 (rate limited).",
   ],
   [
     "transport",
     undefined,
-    "Could not list repositories: transport failure during the listRepos request.",
+    "Could not list repositories — Transport failure during the listRepos request.",
   ],
   [
     "timeout",
     undefined,
-    "Could not list repositories: the listRepos request timed out.",
+    "Could not list repositories — The listRepos request timed out.",
   ],
   [
     "cancel",
     undefined,
-    "Could not list repositories: the listRepos request was canceled.",
+    "Could not list repositories — The listRepos request was canceled.",
   ],
   [
     "body_read",
     undefined,
-    "Could not list repositories: the listRepos response could not be read.",
+    "Could not list repositories — The listRepos response could not be read.",
   ],
   [
     "unknown",
     undefined,
-    "Could not list repositories: an unknown error occurred during the listRepos request.",
+    "Could not list repositories — An unknown error occurred during the listRepos request.",
   ],
 ] as const)(
   "job listing failure explains %s without guessing a different cause",
@@ -779,21 +1001,21 @@ test("job execution diagnostics stay distinct from durable state and lazy detail
     expect(pendingRow).toBeTruthy();
     expect(runningRow).toBeTruthy();
     expect(stoppedRow).toBeTruthy();
-    expect(within(pendingRow!).getByText(/Execution: waiting/)).toBeTruthy();
-    expect(within(runningRow!).getByText(/Execution: running/)).toBeTruthy();
-    expect(within(stoppedRow!).getByText(/Execution: stopped/)).toBeTruthy();
-    // Absent diagnostics are omitted rather than rendered as "Not recorded".
-    expect(within(stoppedRow!).queryByText(/Last progress:/)).toBeNull();
     expect(
-      within(stoppedRow!).queryByText(/Repository listing fail/),
-    ).toBeNull();
+      within(pendingRow!).getByText(/Waiting for repository retry/),
+    ).toBeTruthy();
+    expect(
+      within(runningRow!).getByText("Processing repositories."),
+    ).toBeTruthy();
+    expect(within(stoppedRow!).getByText("Canceled.")).toBeTruthy();
     const completeRow = screen.getByText("complete-job").closest("tr");
     expect(
       within(completeRow!).queryByRole("button", { name: "Retry job" }),
     ).toBeNull();
+    expect(within(completeRow!).getByText(/Latest run/)).toBeTruthy();
     expect(
       within(completeRow!).getByText(
-        `Last progress: ${new Date("2026-09-09T00:00:30.000Z").toLocaleString()}`,
+        new Date("2026-09-09T00:00:30.000Z").toLocaleString(),
       ),
     ).toBeTruthy();
     expect(
@@ -802,7 +1024,7 @@ test("job execution diagnostics stay distinct from durable state and lazy detail
     // A finished, single-run job omits redundant execution diagnostics.
     for (const noise of [
       /historical coverage/,
-      /Job runs/,
+      /job runs/i,
       /attempts per repository/,
       /unresolved$/,
     ]) {
@@ -815,8 +1037,8 @@ test("job execution diagnostics stay distinct from durable state and lazy detail
       within(stoppedRow!).getByText("1 repositories unresolved"),
     ).toBeTruthy();
     expect(
-      within(stoppedRow!).getByText("Up to 3 attempts per repository"),
-    ).toBeTruthy();
+      within(stoppedRow!).queryByText(/Up to 3 attempts per repository/),
+    ).toBeNull();
     expect(
       within(stoppedRow!).getByRole("button", { name: "Retry job" }),
     ).toBeTruthy();
@@ -824,10 +1046,14 @@ test("job execution diagnostics stay distinct from durable state and lazy detail
       screen.getByRole("button", { name: "Repository list unavailable" }),
     ).toBeTruthy();
     expect(screen.queryByText("12 repositories processed")).toBeNull();
-    expect(screen.getByText("Job runs: 4")).toBeTruthy();
     expect(
-      within(pendingRow!).getByText(/Up to 3 attempts per repository/),
-    ).toBeTruthy();
+      within(pendingRow!).queryByText(/Up to 3 attempts per repository/),
+    ).toBeNull();
+    await fireEvent.click(
+      screen.getByRole("button", { name: "Details for https://stopped.example" }),
+    );
+    expect(screen.getByText(/Up to 3 attempts per repository/)).toBeTruthy();
+    expect(screen.getByText("Job runs")).toBeTruthy();
     expect(document.body.textContent).toContain(
       "Diagnostics describe current execution, not historical completeness",
     );
@@ -837,7 +1063,7 @@ test("job execution diagnostics stay distinct from durable state and lazy detail
     expect(
       await screen.findByText("did:plc:aaaaaaaaaaaaaaaaaaaaaaaa"),
     ).toBeTruthy();
-    expect(within(pendingRow!).getByText(/Execution: stopped/)).toBeTruthy();
+    expect(within(pendingRow!).getByText("incomplete")).toBeTruthy();
     expect(screen.getByText(/Work is stopped/)).toBeTruthy();
     expect(screen.getByText(/HTTP 429.*getRepo\/request/)).toBeTruthy();
     expect(screen.getByText(/rate limited/)).toBeTruthy();
@@ -896,13 +1122,87 @@ test("job execution diagnostics stay distinct from durable state and lazy detail
     });
     const refreshedRow = screen.getByText("pending-job").closest("tr");
     expect(refreshedRow).toBeTruthy();
-    expect(within(refreshedRow!).getByText("Execution: running")).toBeTruthy();
-    expect(within(refreshedRow!).queryByText("Execution: stopped")).toBeNull();
+    expect(within(refreshedRow!).getByText("running")).toBeTruthy();
     expect(screen.queryByText("Work is stopped")).toBeNull();
+    await fireEvent.click(
+      within(refreshedRow!).getByRole("button", {
+        name: "Details for https://waiting.example",
+      }),
+    );
+    const refreshedDetails = screen.getByRole("region", {
+      name: "Backfill summary details for https://waiting.example",
+    });
+    expect(
+      within(refreshedDetails).getByText("Execution").nextElementSibling
+        ?.textContent,
+    ).toBe("running");
+    expect(within(refreshedDetails).queryByText("stopped")).toBeNull();
   } finally {
     cleanup();
     vi.unstubAllGlobals();
   }
+});
+
+test("job status reason marks processing only once inventory is known", () => {
+  renderJobs([
+    repositoryJob("listing-job", "https://listing.example", {
+      state: "running",
+      completedRepos: 0,
+      totalRepos: 0,
+      totalReposKnown: false,
+      diagnostics: { execution: "running" },
+    }),
+    repositoryJob("processing-job", "https://processing.example", {
+      state: "running",
+      completedRepos: 2,
+      totalRepos: 4,
+      diagnostics: {
+        execution: "running",
+        retryAt: "2026-09-09T00:00:01.000Z",
+      },
+    }),
+    repositoryJob("queued-job", "https://queued.example", {
+      state: "pending",
+      diagnostics: {
+        execution: "queued",
+        retryAt: "2026-09-09T00:00:01.000Z",
+      },
+    }),
+    repositoryJob("waiting-job", "https://waiting.example", {
+      state: "pending",
+      diagnostics: {
+        execution: "waiting",
+        reason: "repository_retry",
+        retryAt: "2026-09-09T00:00:01.000Z",
+      },
+    }),
+    repositoryJob("cooldown-job", "https://cooldown.example", {
+      state: "running",
+      diagnostics: {
+        execution: "running",
+        pdsCooldownUntil: "2026-09-09T00:00:01.000Z",
+      },
+    }),
+  ]);
+  const row = (id: string) => screen.getByText(id).closest("tr")!;
+  expect(
+    within(row("listing-job")).getByText(
+      "Listing repositories from the PDS.",
+    ),
+  ).toBeTruthy();
+  expect(
+    within(row("processing-job")).getByText("Processing repositories."),
+  ).toBeTruthy();
+  expect(
+    within(row("processing-job")).queryByText(/Waiting for repository retry/),
+  ).toBeNull();
+  expect(within(row("queued-job")).getByText("Queued.")).toBeTruthy();
+  expect(
+    within(row("waiting-job")).getByText(/Waiting for repository retry/),
+  ).toBeTruthy();
+  expect(
+    within(row("cooldown-job")).getByText(/Paused — PDS cooldown/),
+  ).toBeTruthy();
 });
 
 test("expired repository snapshot resets accumulated rows and offers a first-page restart", async () => {
@@ -970,7 +1270,7 @@ test("expired repository snapshot resets accumulated rows and offers a first-pag
     ).toBeTruthy();
     const row = screen.getByText("expired-job").closest("tr");
     expect(row).toBeTruthy();
-    expect(within(row!).getByText("Execution: running")).toBeTruthy();
+    expect(within(row!).getByText("running")).toBeTruthy();
     expect(fetcher).toHaveBeenCalledTimes(3);
     expect(fetcher.mock.calls[0][0]).toBe(
       "/api/v1/jobs/expired-job/repositories?limit=50",
@@ -1350,128 +1650,87 @@ test("coverage groups collections by collapsed PDS and explains unknown history"
       ],
     },
   });
-  const groups = screen.getAllByText("https://pds.example");
-  expect(
-    groups.every(
-      (group) => group.closest("details")?.hasAttribute("open") === false,
-    ),
-  ).toBe(true);
+  const cards = screen.getAllByRole("article", { name: /Coverage for/ });
+  expect(cards).toHaveLength(2);
+  expect(screen.queryByRole("table")).toBeNull();
   expect(document.body.textContent).toContain(
     "do not preserve which PDS supplied older records",
   );
   expect(screen.getAllByText("app.bsky.feed.post")).toHaveLength(2);
   expect(
-    screen.getByText(/All enabled sources \/ current policy/),
+    screen.getByRole("heading", {
+      name: "All enabled sources · current policy",
+    }),
   ).toBeTruthy();
-  expect(screen.getByText(/3 enabled sources/)).toBeTruthy();
   expect(
-    screen.getByRole("link", { name: "Manage PDS instances" }),
+    within(
+      screen.getByRole("region", {
+        name: "All enabled sources current policy",
+      }),
+    ).getByText("3", { selector: "strong" }),
   ).toBeTruthy();
+  expect(
+    screen.getByRole("link", { name: "Manage PDS sources" }),
+  ).toBeTruthy();
+  expect(within(cards[0]).getAllByText("Unknown").length).toBeGreaterThan(0);
+  expect(within(cards[1]).getAllByText("complete").length).toBeGreaterThan(0);
 });
 
 test("selected source detail is loaded on demand without background polling", async () => {
-  const source = {
-    HostID: 1,
-    Hostname: "outside.example",
-    NoSSL: false,
-    DesiredState: "enabled",
-    RuntimeState: "connected",
-    Revision: 1,
-    RecoveryRequired: true,
-    LastDurableCursor: 12,
-    Validation: { Status: "passed", Reason: "" },
-    AccountQuota: { Count: 0, Limit: 100 },
-  };
-  const fetcher = vi.fn().mockImplementation(async (url: string) =>
-    url.includes("/coverage")
-      ? {
-          ok: true,
-          status: 200,
-          json: async () => ({
-            schemaVersion: 1,
-            scope: "enabled_sources_current_policy",
-            policy: { revision: 2, collections: ["app.bsky.feed.post"] },
-            aggregate: {
-              scope: "enabled_sources_current_policy",
-              policy: { revision: 2, collections: ["app.bsky.feed.post"] },
-              enabledSources: 1,
-              state: "complete",
-            },
-            items: [
-              {
-                pds: "https://outside.example",
-                sourceRevision: 1,
-                matchingJob: true,
-                acquisition: {
-                  state: "complete",
-                  progressScope: "job_inventory",
-                  counts: {
-                    initialInventory: 13895,
-                    scanned: 13895,
-                    matching: 2,
-                    noMatch: 13893,
-                    unresolved: 0,
-                    attributableRecords: 43,
-                  },
-                  diagnostics: { lastProgressAt: null, attempts: 1 },
-                },
-                history: { state: "unknown" },
-                live: { state: "unknown" },
-                policy: { revision: 2, collections: ["app.bsky.feed.post"] },
-                jobId: "job-1",
-                state: "complete",
-                completedRepos: 43,
-                totalRepos: 13895,
-                totalReposKnown: true,
-                createdAt: "2026-09-09T00:00:00.000Z",
-                lastProgressAt: "2026-09-09T00:00:30.000Z",
-                reason: null,
-                coverage: "current_state",
-                diagnostics: {
-                  execution: "complete",
-                  unresolvedRepos: 0,
-                  retryingRepos: 0,
-                  maxRepositoryAttempts: 3,
-                },
-              },
-            ],
-          }),
-        }
-      : { ok: true, status: 200, json: async () => source },
-  );
-  vi.stubGlobal("fetch", fetcher);
+  const source = sourceRow("outside.example", { RecoveryRequired: true });
   try {
-    render(Sources, { rows: [], submit: vi.fn() });
-    await fireEvent.input(screen.getByLabelText("Filter to PDS"), {
-      target: { value: "https://outside.example" },
-    });
-    await fireEvent.click(screen.getByRole("button", { name: "Filter" }));
-    expect(await screen.findByText("connected")).toBeTruthy();
-    expect((await screen.findAllByText("13895")).length).toBeGreaterThan(0);
+    const fetcher = await loadSourceDetail(source, coverageItem(true));
     expect(screen.getAllByText("43").length).toBeGreaterThan(0);
     expect(screen.getByText("Execution")).toBeTruthy();
     expect(
-      screen.getByText(
-        `Last progress: ${new Date("2026-09-09T00:00:30.000Z").toLocaleString()}`,
-      ),
+      screen.getByRole("heading", { name: "Backfill summary" }),
     ).toBeTruthy();
+    expect(
+      screen.getByRole("heading", { name: "Collection directory" }),
+    ).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "Account limit" })).toBeTruthy();
+    expect(screen.queryByText("Backfill status")).toBeNull();
+    expect(screen.queryByText("Total accounts")).toBeNull();
+    expect(screen.queryByText("Jetstream accounts")).toBeNull();
+    expect(
+      screen.getByText("Last progress").nextElementSibling?.textContent,
+    ).toBe(new Date("2026-09-09T00:00:30.000Z").toLocaleString());
     expect(document.body.textContent).toContain(
       "Up to 3 attempts per repository",
     );
-    expect(document.body.textContent).toContain(
-      "Current acquisition snapshot only; history and live freshness",
-    );
-    expect(document.body.textContent).toContain(
-      "History: unknown; live freshness: unknown",
-    );
-    const collections = screen
-      .getByText("1 selected collections")
-      .closest("details");
-    expect(collections?.hasAttribute("open")).toBe(false);
+    expect(
+      screen.getByRole("heading", { name: "History and live freshness" }),
+    ).toBeTruthy();
+    expect(screen.getAllByText("Unknown").length).toBeGreaterThanOrEqual(2);
+    expect(screen.getAllByText("Job runs")).toHaveLength(1);
+    expect(
+      screen.getByText("Job runs").nextElementSibling?.textContent?.trim(),
+    ).toMatch(/^1(?!\d)/);
+    expect(screen.queryByText("Attempts", { exact: true })).toBeNull();
+    expect(screen.getByText("app.bsky.feed.post")).toBeTruthy();
+    expect(document.querySelector("details.details-disclosure")?.hasAttribute("open")).toBe(false);
     expect(
       screen.getByRole("button", { name: "Backfill collections" }),
     ).toBeTruthy();
     expect(fetcher).toHaveBeenCalledTimes(2);
+  } finally {
+    cleanup();
+    vi.unstubAllGlobals();
+  }
+});
+test("source detail without a matching job omits job context", async () => {
+  const source = sourceRow("outside.example");
+  try {
+    await loadSourceDetail(source, coverageItem(false));
+    expect(
+      screen.queryByText(/Repository list unavailable; total unknown/),
+    ).toBeNull();
+    expect(screen.queryByText("Job-level context")).toBeNull();
+    expect(screen.getAllByText("Job runs")).toHaveLength(1);
+    expect(
+      screen.getByText("Job runs").nextElementSibling?.textContent?.trim(),
+    ).toBe("Not recorded");
+    expect(screen.queryByText("Attempts", { exact: true })).toBeNull();
   } finally {
     cleanup();
     vi.unstubAllGlobals();
@@ -1564,7 +1823,7 @@ test("latest same-source detail refresh wins over an older response", async () =
     vi.unstubAllGlobals();
   }
 });
-test("source overview separates admission quota from Relay-observed accounts", () => {
+test("source overview labels connection checks, account limits and repository counts", () => {
   render(Sources, {
     rows: [
       {
@@ -1582,14 +1841,17 @@ test("source overview separates admission quota from Relay-observed accounts", (
     ],
     submit: vi.fn(),
   });
-  expect(screen.getByText("passed reachable")).toBeTruthy();
-  expect(screen.getByText("25 accounts")).toBeTruthy();
-  expect(screen.getByText("4")).toBeTruthy();
-  expect(screen.getByText("Admission quota")).toBeTruthy();
-  expect(screen.getByText("Total accounts")).toBeTruthy();
-  expect(screen.getByText("Relay accounts")).toBeTruthy();
-  expect(screen.getByText("Jetstream accounts")).toBeTruthy();
-  expect(screen.getByText("State / runtime connection")).toBeTruthy();
+  expect(screen.getByText("Connection check")).toBeTruthy();
+  expect(screen.getByText("Account limit")).toBeTruthy();
+  expect(screen.getByText("Repositories in inventory")).toBeTruthy();
+  expect(screen.getByText("Repositories scanned")).toBeTruthy();
+  expect(screen.getByText("State / Relay connection")).toBeTruthy();
+  expect(screen.getByText("passed")).toBeTruthy();
+  expect(screen.getByText("reachable")).toBeTruthy();
+  expect(screen.getByText("25")).toBeTruthy();
+  expect(screen.queryByText("Admission quota")).toBeNull();
+  expect(screen.queryByText("Total accounts")).toBeNull();
+  expect(screen.queryByText("Jetstream accounts")).toBeNull();
   expect(
     screen.getByText(/historical collection counts are unavailable/),
   ).toBeTruthy();
