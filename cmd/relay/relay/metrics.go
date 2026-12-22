@@ -68,3 +68,9 @@ var handlerPanics = promauto.NewCounterVec(prometheus.CounterOpts{
 	Name: "relay_handler_panics_total",
 	Help: "Event handler panics recovered while processing a source",
 }, []string{"host"})
+
+// hypercerts: counts source event processing failures per host and bounded reason.
+var hostProcessingFailures = promauto.NewCounterVec(prometheus.CounterOpts{
+	Name: "relay_host_processing_failures_total",
+	Help: "Source event processing failures by host and bounded reason",
+}, []string{"host", "reason"})

@@ -1,9 +1,11 @@
 package relay
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"testing"
@@ -170,6 +172,18 @@ func TestMissingIdentityLeavesCommitReplayable(t *testing.T) {
 	require.Empty(t, rejections)
 	_, repoErr := relay.GetAccountRepo(t.Context(), 1)
 	require.ErrorIs(t, repoErr, ErrAccountRepoNotFound)
+}
+
+func TestMissingIdentityLogsDIDAndCause(t *testing.T) {
+	ident, commit := loadIngestFixture(t)
+	relay, _, _ := newIngestTestRelay(t, identity.NewMockDirectory(), ident.DID, true, nil)
+	var logs bytes.Buffer
+	relay.Logger = slog.New(slog.NewTextHandler(&logs, nil))
+
+	err := relay.processRepoEvent(t.Context(), &stream.XRPCStreamEvent{RepoCommit: &commit}, "source.example", ingestTestHostID)
+	require.ErrorIs(t, err, ErrIdentityUnavailable)
+	require.Contains(t, logs.String(), ident.DID.String())
+	require.Contains(t, logs.String(), identity.ErrDIDNotFound.Error())
 }
 
 func TestStrictInvalidCommitIsRejected(t *testing.T) {
