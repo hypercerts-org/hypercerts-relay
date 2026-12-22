@@ -38,9 +38,9 @@ test("administrator operates sources, collections, jobs, rates and revokes the s
   await page
     .getByRole("button", { name: "quiet.example", exact: true })
     .click();
-  const quota = page.getByLabel("Admission quota", { exact: true });
+  const quota = page.getByLabel("Account limit", { exact: true });
   await quota.fill("-1");
-  await page.getByRole("button", { name: "Update quota" }).click();
+  await page.getByRole("button", { name: "Update limit" }).click();
   await expect(quota).toBeFocused();
   await expect(page.getByRole("alert")).toContainText("Enter a whole number");
   await quota.fill("250");
@@ -64,7 +64,7 @@ test("administrator operates sources, collections, jobs, rates and revokes the s
       fullPage: true,
     });
   }
-  await page.getByRole("button", { name: "Update quota" }).click();
+  await page.getByRole("button", { name: "Update limit" }).click();
   await refresh(page);
   await page
     .getByRole("button", { name: "quiet.example", exact: true })
@@ -72,13 +72,13 @@ test("administrator operates sources, collections, jobs, rates and revokes the s
   await expect(
     page
       .getByRole("region", { name: "Source detail" })
-      .getByText("250 accounts"),
+      .getByText("Currently 250 accounts"),
   ).toBeVisible({ timeout: 12000 });
   await page.reload();
   await page
     .getByRole("button", { name: "quiet.example", exact: true })
     .click();
-  await expect(page.getByLabel("Admission quota", { exact: true })).toHaveValue(
+  await expect(page.getByLabel("Account limit", { exact: true })).toHaveValue(
     "250",
   );
   await page.getByRole("link", { name: "Collections", exact: true }).click();
@@ -94,28 +94,33 @@ test("administrator operates sources, collections, jobs, rates and revokes the s
   });
   await page.getByRole("link", { name: "Backfill jobs", exact: true }).click();
   await page.getByLabel("Enabled PDS origin").fill("https://quiet.example");
-  await page.getByRole("button", { name: "Submit backfill" }).click();
+  await page.getByRole("button", { name: "Queue backfill" }).click();
   await refresh(page);
-  await expect(page.getByText("source unavailable").first()).toBeVisible({
-    timeout: 12000,
-  });
+  const quietDetails = page
+    .getByRole("button", { name: "Details for https://quiet.example" })
+    .first();
+  await expect(quietDetails).toBeVisible({ timeout: 12000 });
+  await quietDetails.click();
+  await expect(
+    page
+      .getByRole("region", {
+        name: "Backfill summary details for https://quiet.example",
+      })
+      .first()
+      .getByText("source_unavailable", { exact: true }),
+  ).toBeVisible({ timeout: 12000 });
   await page.getByRole("link", { name: "PDS sources", exact: true }).click();
   await expect(
-    page.getByRole("columnheader", {
-      name: "Total accounts (Jetstream initial inventory)",
-    }),
+    page.getByRole("columnheader", { name: "Repositories in inventory" }),
   ).toBeVisible();
   await expect(
-    page.getByRole("columnheader", { name: "Relay accounts (observed)" }),
-  ).toBeVisible();
-  await expect(
-    page.getByRole("columnheader", { name: "Jetstream accounts (processed)" }),
+    page.getByRole("columnheader", { name: "Repositories scanned" }),
   ).toBeVisible();
   await page
     .getByRole("button", { name: "quiet.example", exact: true })
     .click();
   const sourceDetail = page.getByRole("region", { name: "Source detail" });
-  await sourceDetail.locator("details.acq-inline-details > summary").click();
+  await sourceDetail.locator("details.details-disclosure > summary").click();
   await expect(sourceDetail.getByText("Failure category")).toBeVisible({
     timeout: 12000,
   });
@@ -195,10 +200,26 @@ test("desktop and mobile screens have no serious accessibility violations or pag
         ),
         JSON.stringify(results.violations),
       ).toEqual([]);
+      const overflow = await page.evaluate(() => {
+        const offending = [...document.querySelectorAll("body *")]
+          .filter((element) => {
+            const box = element.getBoundingClientRect();
+            return box.width > 0 && box.right > window.innerWidth + 1;
+          })
+          .slice(0, 5)
+          .map((element) => {
+            const box = element.getBoundingClientRect();
+            return `${element.tagName.toLowerCase()}.${typeof element.className === "string" ? element.className : ""} right=${Math.round(box.right)} width=${Math.round(box.width)}`;
+          });
+        return {
+          scrollWidth: document.documentElement.scrollWidth,
+          innerWidth: window.innerWidth,
+          offending,
+        };
+      });
       expect(
-        await page.evaluate(
-          () => document.documentElement.scrollWidth <= window.innerWidth,
-        ),
+        overflow.scrollWidth <= overflow.innerWidth,
+        `${width}px ${route}: ${JSON.stringify(overflow)}`,
       ).toBe(true);
     }
   }
@@ -375,7 +396,7 @@ test("coverage read pages preserve global aggregate, diagnostics, and exact PDS 
   });
   await page.goto("/coverage");
   await expect(
-    page.getByRole("heading", { name: "All enabled sources / current policy" }),
+    page.getByRole("heading", { name: "All enabled sources · current policy" }),
   ).toBeVisible();
   await expect(page.getByText(/3 enabled sources/)).toBeVisible();
   const resultPages = page.getByRole("navigation", { name: "Result pages" });
@@ -408,11 +429,11 @@ test("coverage read pages preserve global aggregate, diagnostics, and exact PDS 
   await expect(
     page.getByRole("heading", { name: "Collection coverage" }),
   ).toBeVisible();
-  const failedGroup = page.locator("details.coverage-group", {
-    hasText: "https://failed.example",
+  const failedGroup = page.getByRole("article", {
+    name: "Coverage for https://failed.example",
   });
-  await page.getByText("https://failed.example", { exact: true }).click();
-  await failedGroup.locator("details.acq-inline-details > summary").click();
+  await failedGroup.locator("details.details-disclosure > summary").click();
+  await expect(page.getByRole("table")).toHaveCount(0);
   await expect(failedGroup.getByText("Failure category")).toBeVisible();
   await expect(
     failedGroup.getByText("throttled", { exact: true }),
@@ -441,9 +462,7 @@ test("coverage read pages preserve global aggregate, diagnostics, and exact PDS 
   expect(readPaths).toContain(
     "/api/v1/jobs?after=&pds=https%3A%2F%2Ffailed.example",
   );
-  await expect(
-    page.locator("small", { hasText: /^Created: / }).first(),
-  ).toBeVisible();
+  await expect(jobEvidence.getByText("Created")).toBeVisible();
   // A status link reloads the jobs screen at the first page, keeping the PDS
   // filter, and Jetstream receives the status filter.
   await page
@@ -492,10 +511,12 @@ test("coverage read pages preserve global aggregate, diagnostics, and exact PDS 
     .getByRole("navigation", { name: "Result pages" })
     .getByRole("button", { name: "Previous page" })
     .click();
-  await page.getByText("https://second.example", { exact: true }).click();
-  const scrollableResults = page.getByRole("region", {
-    name: "Collections for https://second.example",
+  const secondCard = page.getByRole("article", {
+    name: "Coverage for https://second.example",
   });
+  const secondDetails = secondCard.locator(
+    "details.details-disclosure > summary",
+  );
   for (const width of [1365, 390]) {
     await page.setViewportSize({ width, height: 900 });
     const results = await new AxeBuilder({ page }).analyze();
@@ -509,12 +530,190 @@ test("coverage read pages preserve global aggregate, diagnostics, and exact PDS 
         () => document.documentElement.scrollWidth <= window.innerWidth,
       ),
     ).toBe(true);
-    await scrollableResults.focus();
-    await expect(scrollableResults).toBeFocused();
+    await secondDetails.focus();
+    await expect(secondDetails).toBeFocused();
   }
   await page.unroute("**/api/v1/coverage?*");
   await page.unroute("**/api/v1/jobs?*");
 });
+test("jobs show latest run keys, compact collection disclosures, and details on desktop and mobile", async ({
+  page,
+}) => {
+  await login(page);
+  const policy = {
+    revision: 12,
+    collections: [
+      "org.hypercerts.collection",
+      "org.hypercerts.claim.activity",
+      "app.bsky.feed.post",
+    ],
+  };
+  const counts = {
+    initialInventory: 10,
+    scanned: 4,
+    matching: 2,
+    noMatch: 2,
+    unresolved: 6,
+    attributableRecords: 5,
+  };
+  await page.route("**/api/v1/jobs?*", (route) =>
+    route.fulfill({
+      contentType: "application/json",
+      json: {
+        jobs: [
+          {
+            id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            pds: "https://fallback.example",
+            policy: { revision: 12, collections: [] },
+            reason: "quota_recovery",
+            state: "complete",
+            completedRepos: 0,
+            totalRepos: 0,
+            totalReposKnown: true,
+            attempts: 1,
+            createdAt: "2026-09-04T00:00:00Z",
+            coverage: "current_state",
+            diagnostics: {
+              execution: "complete",
+              unresolvedRepos: 0,
+              maxRepositoryAttempts: 3,
+            },
+          },
+          {
+            id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            pds: "https://progress.example",
+            policy,
+            reason: "backfill",
+            state: "running",
+            completedRepos: 4,
+            totalRepos: 10,
+            totalReposKnown: true,
+            attempts: 2,
+            createdAt: "2026-09-01T00:00:00Z",
+            lastProgressAt: "2026-09-03T00:00:00Z",
+            lastFailure: {
+              category: "http",
+              httpStatus: 503,
+              stage: "listRepos",
+              failedAt: "2026-09-02T00:00:00Z",
+            },
+            coverage: "current_state",
+            acquisition: {
+              state: "running",
+              progressScope: "job_inventory",
+              counts,
+              diagnostics: { lastProgressAt: null, attempts: 2 },
+            },
+            diagnostics: {
+              execution: "running",
+              unresolvedRepos: 6,
+              retryingRepos: 2,
+              maxRepositoryAttempts: 3,
+            },
+          },
+          {
+            id: "cccccccccccccccccccccccccccccccc",
+            pds: "https://failure.example",
+            policy: { revision: 12, collections: ["app.bsky.feed.post"] },
+            reason: "backfill",
+            state: "failed",
+            completedRepos: 0,
+            totalRepos: 0,
+            totalReposKnown: false,
+            attempts: 3,
+            createdAt: "2026-09-01T00:00:00Z",
+            lastFailure: {
+              category: "http",
+              httpStatus: 500,
+              stage: "listRepos",
+              failedAt: "2026-09-05T00:00:00Z",
+            },
+            coverage: "current_state",
+            acquisition: {
+              state: "failed",
+              progressScope: "job_inventory",
+              counts: {
+                initialInventory: null,
+                scanned: null,
+                matching: null,
+                noMatch: null,
+                unresolved: null,
+                attributableRecords: null,
+              },
+              diagnostics: {
+                failureCategory: "http",
+                lastProgressAt: null,
+                attempts: 3,
+                retryAction: "explicit_retry",
+              },
+            },
+            diagnostics: {
+              execution: "stopped",
+              unresolvedRepos: 0,
+              maxRepositoryAttempts: 3,
+            },
+          },
+        ],
+        nextCursor: null,
+      },
+    }),
+  );
+  await page.goto("/jobs");
+  const rows = page.locator("tbody tr.job-row");
+  await expect(rows).toHaveCount(3);
+  await expect(rows.nth(0).locator("time")).toHaveAttribute(
+    "datetime",
+    "2026-09-04T00:00:00Z",
+  );
+  await expect(rows.nth(1).locator("time")).toHaveAttribute(
+    "datetime",
+    "2026-09-03T00:00:00Z",
+  );
+  await expect(rows.nth(2).locator("time")).toHaveAttribute(
+    "datetime",
+    "2026-09-05T00:00:00Z",
+  );
+  await expect(rows.nth(0)).toContainText("No collections");
+  await expect(rows.nth(1)).toContainText("3 collections");
+  const collections = rows.nth(1).locator("details.collections");
+  await collections.locator("summary").click();
+  await expect(collections.locator("li")).toHaveText([
+    "org.hypercerts.collection",
+    "org.hypercerts.claim.activity",
+    "app.bsky.feed.post",
+  ]);
+  await expect(rows.nth(2)).toContainText("app.bsky.feed.post");
+  await rows
+    .nth(1)
+    .getByRole("button", { name: "Details for https://progress.example" })
+    .click();
+  const details = page.getByRole("region", {
+    name: "Backfill summary details for https://progress.example",
+  });
+  await expect(details.getByText("Repositories scanned")).toBeVisible();
+  await expect(
+    details.getByRole("heading", { name: "History and live freshness" }),
+  ).toBeVisible();
+  await expect(rows.nth(2)).toContainText(
+    "Could not list repositories — The PDS returned HTTP 500.",
+  );
+  for (const width of [1365, 390]) {
+    await page.setViewportSize({ width, height: 900 });
+    const results = await new AxeBuilder({ page }).analyze();
+    expect(
+      results.violations.filter((v) =>
+        ["serious", "critical"].includes(v.impact ?? ""),
+      ),
+    ).toEqual([]);
+    expect(
+      await page.evaluate(
+        () => document.documentElement.scrollWidth <= window.innerWidth,
+      ),
+    ).toBe(true);
+  }
+  await page.unroute("**/api/v1/jobs?*");
+});
+
 test("administrator grants and removes access through the UI", async ({
   page,
 }) => {

@@ -8,6 +8,7 @@ import {
 } from "@testing-library/svelte";
 import BackfillSummary from "../src/BackfillSummary.svelte";
 import Operations from "../src/Operations.svelte";
+import { latestRunAt, recordedTime } from "../src/backfill";
 afterEach(cleanup);
 function fieldValue(label: string) {
   return screen.getByText(label).nextElementSibling?.textContent?.trim();
@@ -27,8 +28,9 @@ const complete = {
 };
 test("sparse complete evidence distinguishes successful no-match work and zero", () => {
   render(BackfillSummary, { acquisition: complete });
-  expect(screen.getByText("complete")).toBeTruthy();
+  expect(screen.getAllByText("complete").length).toBeGreaterThan(0);
   expect(screen.getByText((14539).toLocaleString())).toBeTruthy();
+  expect(fieldValue("Repositories scanned")).toBe((14541).toLocaleString());
   expect(fieldValue("Unresolved repositories")).toBe("0");
   expect(
     screen.getByText(/No-match repositories are successfully scanned/),
@@ -50,9 +52,10 @@ test("unknown acquisition and null values never become zero", () => {
     diagnostics: { lastProgressAt: "invalid", attempts: 0 },
   };
   render(BackfillSummary, { acquisition: unknown });
-  expect(screen.getAllByText("Unknown").length).toBeGreaterThanOrEqual(6);
-  expect(fieldValue("Attempts")).toBe("0");
-  expect(fieldValue("Last progress")).toBe("Unknown");
+  expect(screen.getAllByText("—").length).toBeGreaterThanOrEqual(6);
+  expect(fieldValue("Job runs")).toBe("Not recorded");
+  expect(screen.queryByText("Attempts", { exact: true })).toBeNull();
+  expect(fieldValue("Last progress")).toBe("Not recorded");
 });
 test("all-enabled aggregate is authoritative across empty item pages", () => {
   const view = render(Operations, {
@@ -95,8 +98,11 @@ test("all-enabled aggregate is authoritative across empty item pages", () => {
     submit: async () => {},
     action: async () => {},
   });
-  expect(screen.getByText(/3 enabled sources/)).toBeTruthy();
-  expect(screen.getByText(/incomplete/)).toBeTruthy();
+  const aggregate = screen.getByRole("region", {
+    name: "All enabled sources current policy",
+  });
+  expect(within(aggregate).getByText("3", { selector: "strong" })).toBeTruthy();
+  expect(within(aggregate).getByText(/incomplete/)).toBeTruthy();
   view.rerender({
     screen: "coverage",
     coverage: {
@@ -115,9 +121,82 @@ test("all-enabled aggregate is authoritative across empty item pages", () => {
     submit: async () => {},
     action: async () => {},
   });
-  expect(screen.getByText(/3 enabled sources/)).toBeTruthy();
+  expect(
+    within(
+      screen.getByRole("region", {
+        name: "All enabled sources current policy",
+      }),
+    ).getByText("3", { selector: "strong" }),
+  ).toBeTruthy();
   expect(screen.getByText(/No coverage results on this page/)).toBeTruthy();
 });
+test("coverage job runs use acquisition attempts only with a matching job", () => {
+  const acquisition = {
+    ...complete,
+    diagnostics: { ...complete.diagnostics, attempts: 4 },
+  };
+  const context = {
+    state: "complete",
+    policy: { revision: 2 },
+    completedRepos: 14541,
+    totalRepos: 14541,
+    totalReposKnown: true,
+    diagnostics: { execution: "complete", maxRepositoryAttempts: 3 },
+  };
+  render(BackfillSummary, {
+    props: {
+      variant: "details",
+      showDisclosure: false,
+      showHead: false,
+      acquisition,
+      context,
+    },
+  });
+  expect(fieldValue("Job runs")).toMatch(/^4(?!\d)/);
+  expect(screen.getAllByText("Job runs")).toHaveLength(1);
+  expect(screen.queryByText("Attempts", { exact: true })).toBeNull();
+  cleanup();
+  render(BackfillSummary, {
+    props: {
+      variant: "details",
+      showDisclosure: false,
+      showHead: false,
+      acquisition,
+      context: null,
+    },
+  });
+  expect(fieldValue("Job runs")).toBe("Not recorded");
+  expect(screen.getAllByText("Job runs")).toHaveLength(1);
+  expect(screen.queryByText("Attempts", { exact: true })).toBeNull();
+});
+
+test("zero legacy createdAt timestamps render as Not recorded", () => {
+  expect(recordedTime("0001-01-01T00:00:00Z")).toBe("Not recorded");
+  expect(latestRunAt({ createdAt: "0001-01-01T00:00:00Z" })).toBeUndefined();
+  const view = render(BackfillSummary, {
+    props: {
+      acquisition: {
+        ...complete,
+        diagnostics: { ...complete.diagnostics, lastProgressAt: null },
+      },
+      context: {
+        state: "complete",
+        policy: { revision: 2 },
+        createdAt: "0001-01-01T00:00:00Z",
+        completedRepos: 14541,
+        totalRepos: 14541,
+        totalReposKnown: true,
+        diagnostics: { execution: "complete", maxRepositoryAttempts: 3 },
+      },
+    },
+  });
+  expect(fieldValue("Created")).toBe("Not recorded");
+  expect(fieldValue("Latest run")).toBe("Not recorded");
+  expect(
+    view.container.querySelector('time[datetime="0001-01-01T00:00:00Z"]'),
+  ).toBeNull();
+});
+
 test("failed partial shows explicit retry and bounded diagnostics without healthy tint", () => {
   const acquisition = {
     state: "failed" as const,
@@ -194,14 +273,19 @@ test("jobs show authoritative acquisition independently from execution controls"
   expect(screen.getByText((5978).toLocaleString())).toBeTruthy();
   expect(screen.getByText((8561).toLocaleString())).toBeTruthy();
   expect(screen.queryByText(/Failure category/)).toBeNull();
-  expect(screen.getByText(/Execution: stopped/)).toBeTruthy();
+  const row = screen.getByText("job-evidence").closest("tr");
+  expect(row).toBeTruthy();
+  expect(within(row!).getByText("failed")).toBeTruthy();
   expect(screen.getByRole("button", { name: "Retry job" })).toBeTruthy();
   await fireEvent.click(
     screen.getByRole("button", { name: "Details for https://failed.example" }),
   );
   expect(screen.getByText((5980).toLocaleString())).toBeTruthy();
+  expect(fieldValue("Execution")).toBe("stopped");
   expect(fieldValue("Failure category")).toBe("source unavailable");
-  expect(fieldValue("Attempts")).toBe("3");
+  expect(fieldValue("Job runs")).toMatch(/^3(?!\d)/);
+  expect(screen.getAllByText("Job runs")).toHaveLength(1);
+  expect(screen.queryByText("Attempts", { exact: true })).toBeNull();
   expect(screen.getByText(/did:plc:example/)).toBeTruthy();
   expect(screen.getByText("Explicit retry required")).toBeTruthy();
   expect(fieldValue("History")).toBe("Unknown");

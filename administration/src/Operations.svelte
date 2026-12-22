@@ -2,6 +2,14 @@
   import { tick } from "svelte";
   import State from "./State.svelte";
   import BackfillSummary from "./BackfillSummary.svelte";
+  import CollectionSummary from "./CollectionSummary.svelte";
+  import {
+    inventoryFailure,
+    inventoryFailureReason,
+    latestRunAt,
+    recordedTime,
+    timeLabel,
+  } from "./backfill";
   import type { CoveragePage } from "./api";
   import {
     api,
@@ -56,6 +64,11 @@
     return job.reason === "quota_recovery"
       ? "Quota recovery"
       : "Selected-collection backfill";
+  }
+  function stateLabel(value?: string | null) {
+    const text = value?.replaceAll("_", " ");
+    if (!text) return "Unknown";
+    return `${text[0].toUpperCase()}${text.slice(1)}`;
   }
   function actorLabel(actor: { actor: string; actorHandle?: string | null }) {
     return actor.actorHandle ? `@${actor.actorHandle}` : actor.actor;
@@ -200,51 +213,47 @@
   function diagnosticReason(job: Job) {
     return job.diagnostics.reason?.replaceAll("_", " ") ?? "";
   }
-  function inventoryFailure(job: Job) {
-    const failure = job.lastFailure;
-    if (!failure) return "Not recorded";
-    if (failure.category === "http" && failure.httpStatus !== undefined) {
-      const explanation = failure.httpStatus === 429 ? " (rate limited)" : "";
-      return `Could not list repositories: the PDS returned HTTP ${failure.httpStatus}${explanation}.`;
+  function jobStatusReason(job: Job) {
+    const reason = diagnosticReason(job);
+    if (["failed", "incomplete"].includes(job.state) && job.lastFailure) {
+      return inventoryFailureReason(job.lastFailure);
     }
-    const reasons = {
-      timeout: "the listRepos request timed out",
-      cancel: "the listRepos request was canceled",
-      body_read: "the listRepos response could not be read",
-      http: "the PDS returned an HTTP error (status not recorded)",
-      transport: "transport failure during the listRepos request",
-      unknown: "an unknown error occurred during the listRepos request",
-    };
-    return `Could not list repositories: ${reasons[failure.category]}.`;
-  }
-  function recordedTime(value?: string) {
-    return timeLabel(value) || "Not recorded";
-  }
-  function timeLabel(value?: string) {
-    return value ? new Date(value).toLocaleString() : "";
+    if (["pending", "running"].includes(job.state)) {
+      if (job.diagnostics.pdsCooldownUntil) {
+        return `Paused — PDS cooldown until ${timeLabel(job.diagnostics.pdsCooldownUntil)}.`;
+      }
+      if (job.diagnostics.retryAt) {
+        return `Waiting for repository retry until ${timeLabel(job.diagnostics.retryAt)}.`;
+      }
+      if (reason) return `Reason: ${reason}`;
+      return job.state === "running"
+        ? "Listing repositories from the PDS."
+        : "Queued.";
+    }
+    if (job.state === "complete") return "All repositories processed.";
+    if (job.state === "canceled") return "Canceled.";
+    return reason ? `Reason: ${reason}` : "";
   }
 </script>
 
 {#if screen === "jobs"}
   <div class="intro">
-    <p class="eyebrow">Historical recovery</p>
+    <p class="eyebrow">Jetstream · historical recovery</p>
     <h1>Backfill jobs</h1>
-    <p>
-      Acquire selected current records directly from a PDS. Selected-collection
-      backfill fills the enabled collections for a source; quota recovery
-      catches up accounts that become admitted after a quota increase. Each PDS
-      backfill inventories active repositories directly from that PDS;
-      Relay-observed account counts do not limit it. Job status comes from
-      Jetstream. Backfill progress is job-wide, not measured per collection.
-      Newest jobs are listed first.
+    <p class="lede">
+      Selected-collection backfill fills the enabled collections for a source.
+      Quota recovery catches up accounts after an account-limit increase. Each
+      job inventories active repositories directly from the PDS, so progress is
+      job-wide, not measured per collection.
     </p>
   </div>
   <div class="notice">
-    Diagnostics describe current execution, not historical completeness or the
-    cause of an earlier coverage gap. Viewing never retries work. Retry is an
-    explicit audited action: completed repositories are not processed again;
-    incomplete jobs reset retry attempts for eligible unfinished repositories;
-    failed jobs fetch a new repository list.
+    <p>
+      Diagnostics describe current execution, not historical completeness.
+      <strong>Viewing never retries work.</strong> Retry is an explicit audited
+      action: completed repositories are not processed again; incomplete jobs
+      resume eligible work; failed jobs list repositories again.
+    </p>
   </div>
   <form
     class="inline-form"
@@ -271,15 +280,41 @@
         ></select
       >
     </div>
-    <button class="primary" disabled={busy}>Submit backfill</button>
+    <button class="primary" disabled={busy}>Queue backfill</button>
   </form>
-  <nav class="filters" aria-label="Filter jobs by status">
-    {#each ["", ...jobStateOptions] as const as state}<a
-        href={filterHref(state)}
-        aria-current={state === stateFilter ? "true" : undefined}
-        >{state ? jobStateLabels[state] : "All"}</a
-      >{/each}
-  </nav>
+  <div class="list-bar">
+    <nav class="filters" aria-label="Filter jobs by status">
+      {#each ["", ...jobStateOptions] as const as state}<a
+          href={filterHref(state)}
+          aria-current={state === stateFilter ? "true" : undefined}
+          >{state ? jobStateLabels[state] : "All"}</a
+        >{/each}
+    </nav>
+    <div class="sort-note">
+      <svg viewBox="0 0 16 16" aria-hidden="true">
+        <path
+          d="M8 2.5v11M4.5 10 8 13.5 11.5 10"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.4"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+        />
+      </svg>
+      <span
+        ><strong>Latest runs first</strong> · newest of last progress and last
+        failure; creation time is the fallback; ascending job ID breaks
+        ties</span
+      >
+    </div>
+  </div>
+  <div class="list-heading">
+    <h2>Jobs</h2>
+    <span class="count"
+      >{jobs.length}
+      {jobs.length === 1 ? "job" : "jobs"} · ordered by latest run</span
+    >
+  </div>
   <!-- svelte-ignore a11y_no_noninteractive_tabindex (Scrollable tables need keyboard access; verified with axe and Chromium.) -->
   <div
     class="table-wrap"
@@ -288,61 +323,84 @@
     tabindex="0"
   >
     <table>
-      <caption>Jetstream jobs</caption><thead
+      <caption class="sr-only">Backfill jobs ordered by latest run</caption>
+      <thead
         ><tr
-          ><th>PDS / Job id / Created</th><th>Collections</th><th>Purpose</th
-          ><th>Backfill summary</th><th>Status</th><th>Actions</th></tr
+          ><th>PDS / job id / Latest run</th><th>Backfill target</th><th
+            >Backfill summary</th
+          ><th>Status</th><th>Actions</th></tr
         ></thead
-      ><tbody
+      >
+      <tbody
         >{#each jobs as job}{@const currentJob =
-            repositoryJobs[job.id] ?? job}<tr
-            ><td
-              >{currentJob.pds}<small>{currentJob.id}</small><small
-                >Created: {#if currentJob.createdAt}<time
-                    datetime={currentJob.createdAt}
-                    >{timeLabel(currentJob.createdAt)}</time
-                  >{:else}Not recorded{/if}</small
-              ></td
-            ><td
-              >{currentJob.policy.collections.join(", ") ||
-                "No collections"}</td
-            ><td>{jobPurpose(currentJob)}</td><td
-              ><BackfillSummary
+            repositoryJobs[job.id] ?? job}{@const latestRun =
+            latestRunAt(currentJob)}<tr class="job-row">
+            <td>
+              <div class="job-cell">
+                <span class="pds">{currentJob.pds}</span>
+                <span class="job-id"><span class="mono"
+                    >{currentJob.id}</span
+                  ></span>
+                <span class="row-meta"
+                  ><strong>Latest run</strong>
+                  {#if latestRun}<time datetime={latestRun}
+                      >{timeLabel(latestRun)}</time
+                    >{:else}Not recorded{/if}</span
+                >
+              </div>
+            </td>
+            <td>
+              <div class="target">
+                <span class="target-purpose">{jobPurpose(currentJob)}</span>
+                <CollectionSummary
+                  collections={currentJob.policy.collections}
+                />
+              </div>
+            </td>
+            <td>
+              <BackfillSummary
                 variant="summary"
+                showState={false}
+                showDisclosure={false}
                 acquisition={currentJob.acquisition}
                 context={currentJob}
-                expanded={openEvidenceJob === currentJob.id}
-                controls={`acq-details-${currentJob.id}`}
-                ontoggle={() => toggleEvidence(currentJob.id)}
                 label={currentJob.pds}
-              /></td
-            ><td
-              ><State value={currentJob.state} /><small
-                >{jobExecution(currentJob)}</small
-              >{#if currentJob.lastFailure}<small
-                  >{inventoryFailure(currentJob)}</small
-                ><small
-                  >Repository listing failed at: {recordedTime(
-                    currentJob.lastFailure.failedAt,
-                  )}</small
-                >{/if}{#if diagnosticReason(currentJob)}<small
-                  >Reason: {diagnosticReason(currentJob)}</small
-                >{/if}{#if currentJob.diagnostics.retryAt}<small
-                  >Next repository retry: {timeLabel(
-                    currentJob.diagnostics.retryAt,
-                  )}</small
-                >{/if}{#if currentJob.diagnostics.pdsCooldownUntil}<small
-                  >PDS cooldown until: {timeLabel(
-                    currentJob.diagnostics.pdsCooldownUntil,
-                  )}</small
-                >{/if}{#if currentJob.diagnostics.retryingRepos}<small
-                  >Repositories with retry state: {currentJob.diagnostics
-                    .retryingRepos}</small
-                >{/if}<small
-                >{currentJob.errorCode?.replaceAll("_", " ") ?? ""}</small
-              ></td
-            ><td
-              ><div class="actions">
+              />
+            </td>
+            <td>
+              <div class="status-cell">
+                <State value={currentJob.state} />
+                {#if jobStatusReason(currentJob)}<p class="reason-line">
+                    {jobStatusReason(currentJob)}
+                  </p>{/if}
+                <button
+                  type="button"
+                  class="disclosure"
+                  aria-expanded={openEvidenceJob === currentJob.id}
+                  aria-controls={`acq-details-${currentJob.id}`}
+                  aria-label={`${openEvidenceJob === currentJob.id ? "Hide details" : "Details"} for ${currentJob.pds}`}
+                  onclick={() => toggleEvidence(currentJob.id)}
+                >
+                  <span class="disclosure-label"
+                    >{openEvidenceJob === currentJob.id
+                      ? "Hide details"
+                      : "Details"}</span
+                  ><span class="sr-only"> for {currentJob.pds}</span>
+                  <svg class="chevron" viewBox="0 0 12 12" aria-hidden="true">
+                    <path
+                      d="M2.5 4.5 6 8l3.5-3.5"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="1.5"
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                    />
+                  </svg>
+                </button>
+              </div>
+            </td>
+            <td>
+              <div class="actions row-actions">
                 <button
                   disabled={!currentJob.totalReposKnown ||
                     currentJob.diagnostics.unresolvedRepos === undefined ||
@@ -365,10 +423,11 @@
                     onclick={() => jobAction(currentJob.id, "retry")}
                     >Retry job</button
                   >{/if}
-              </div></td
-            ></tr
-          >{#if openEvidenceJob === currentJob.id}<tr class="evidence-row"
-              ><td colspan="6">
+              </div>
+            </td>
+          </tr>
+          {#if openEvidenceJob === currentJob.id}<tr class="evidence-row"
+              ><td colspan="5">
                 <BackfillSummary
                   variant="details"
                   acquisition={currentJob.acquisition}
@@ -382,7 +441,7 @@
                 />
               </td></tr
             >{/if}{#if openRepositoryJob === currentJob.id}<tr
-              ><td colspan="6">
+              ><td colspan="5">
                 <section
                   id={`repository-details-${currentJob.id}`}
                   aria-label={`Unresolved repositories for ${currentJob.pds}`}
@@ -470,7 +529,7 @@
               </td></tr
             >{/if}
         {:else}<tr
-            ><td colspan="6" class="empty"
+            ><td colspan="5" class="empty"
               >{#if stateFilter}No {jobStateLabels[stateFilter].toLowerCase()} jobs
                 on this page.
                 <a href={filterHref("")}>Show all statuses</a>{:else}No jobs on
@@ -480,105 +539,160 @@
       >
     </table>
   </div>
+  <p class="sort-note sort-footnote">
+    <svg viewBox="0 0 16 16" aria-hidden="true">
+      <path
+        d="M8 2.5v11M4.5 10 8 13.5 11.5 10"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="1.4"
+        stroke-linecap="round"
+        stroke-linejoin="round"
+      />
+    </svg>
+    <span
+      >Order key: latest run = newest of last progress and last failure,
+      falling back to creation time when neither exists; ascending job ID
+      breaks ties. Opening a row never starts work.</span
+    >
+  </p>
 {:else if screen === "coverage"}
   <div class="intro">
-    <p class="eyebrow">Retention evidence</p>
+    <p class="eyebrow">Retention status</p>
     <h1>Collection coverage</h1>
-    <p>
-      Coverage is grouped by PDS and selected collections. Backfill progress and
-      diagnostics come from the matching backfill job and are job-wide, not
-      measured separately for each collection. Expand a PDS to see the selected
-      collections and the current-state coverage known for that source.
+    <p class="lede">
+      Coverage is grouped by PDS. Backfill progress is job-wide, so it appears
+      once per source, not once per collection. History and live freshness are
+      measured separately and stay unknown until recorded.
     </p>
   </div>
   <div class="notice">
-    PDS at the time of collection is shown as <strong>unknown</strong> when archived
-    events do not preserve which PDS supplied older records. That does not change
-    the current PDS coverage shown below; it means the UI must not claim complete
-    historical provenance.
+    <p>
+      PDS at the time of collection is <strong>Unknown</strong> when archived
+      events do not preserve which PDS supplied older records. That does not
+      change the current PDS coverage shown below; it means the UI must not
+      claim complete historical provenance.
+    </p>
   </div>
   {#if coverage}
-    <section class="notice" aria-label="All enabled sources current policy">
-      <h2>All enabled sources / current policy</h2>
-      <State value={coverage.aggregate?.state ?? "unknown"} />
-      <p>
-        {coverage.aggregate?.enabledSources ?? "Unknown"} enabled sources; policy
-        revision {coverage.aggregate?.policy?.revision ?? "Unknown"}.
-      </p>
-      <p>
-        Snapshot scope: {coverage.scope?.replaceAll("_", " ") ?? "Unknown"};
-        snapshot policy revision {coverage.policy?.revision ?? "Unknown"}.
-      </p>
+    <section class="aggregate" aria-label="All enabled sources current policy">
+      <div class="aggregate-main">
+        <h2>All enabled sources · current policy</h2>
+        <State value={coverage.aggregate?.state ?? "unknown"} />
+      </div>
+      <div class="aggregate-meta">
+        <span
+          ><strong>{coverage.aggregate?.enabledSources ?? "Unknown"}</strong>
+          enabled sources</span
+        >
+        <span
+          >Policy revision
+          <strong
+            >{coverage.aggregate?.policy?.revision ??
+              coverage.policy?.revision ??
+              "Not recorded"}</strong
+          ></span
+        >
+        <span
+          >Snapshot scope: {coverage.scope?.replaceAll("_", " ") ??
+            "Unknown"}</span
+        >
+      </div>
     </section>
   {:else}<p class="empty">Current-policy aggregate unavailable.</p>{/if}
+  <div class="list-heading">
+    <h2>By PDS</h2>
+    <span class="count"
+      >One summary per source · collections and details collapse</span
+    >
+  </div>
   <section class="coverage-groups" aria-label="Coverage by PDS">
-    {#each coverageGroups(coverage) as group}
-      <details class="coverage-group">
-        <summary>{group.pds}</summary>
-        <p>
-          Source revision {group.item.sourceRevision}; policy revision {group
-            .item.policy.revision}; matching job: {group.item.matchingJob
-            ? "Yes"
-            : "No"}{#if group.item.jobId}; job {group.item.jobId}{/if}
-        </p>
-        {#if group.item.policy.collections.length}{:else}<p>
-            No collections selected by this empty policy.
-          </p>{/if}
-        <div class="acq-evidence-inline">
+    {#each coverageGroups(coverage) as group}{@const latestRun =
+        latestRunAt(group.item)}{@const coverageState =
+        group.item.acquisition?.state ??
+        group.item.state ??
+        "unknown"}<article
+        class="coverage-card"
+        aria-label={`Coverage for ${group.pds}`}
+      >
+        <div class="coverage-head">
+          <div>
+            <div class="pds">{group.pds}</div>
+            <p class="meta">
+              Policy revision {group.item.policy.revision} · Source revision
+              {group.item.sourceRevision} · Matching job{#if group.item.matchingJob && group.item.jobId}
+                <span class="mono">{group.item.jobId}</span>{:else}No{/if}
+            </p>
+          </div>
+          <div class="coverage-head-right">
+            <span class="latest-run"
+              ><strong>Latest run</strong>
+              {#if latestRun}<time datetime={latestRun}
+                  >{timeLabel(latestRun)}</time
+                >{:else}Not recorded{/if}</span
+            >
+            <State value={coverageState} />
+          </div>
+        </div>
+        <div class="coverage-summary">
           <BackfillSummary
             variant="summary"
+            showState={false}
             showDisclosure={false}
             acquisition={group.item.acquisition}
             context={group.item.matchingJob ? group.item : null}
+            policyRevision={group.item.policy.revision}
             label={group.pds}
           />
-          <details class="acq-inline-details">
-            <summary>Details</summary>
+        </div>
+        <div class="coverage-facts">
+          <span
+            >Current-state coverage
+            <strong><State value={coverageState} /></strong></span
+          >
+          <span
+            >History
+            <strong
+              ><State value={stateLabel(group.item.history?.state)} /></strong
+            ></span
+          >
+          <span
+            >Live freshness
+            <strong
+              ><State value={stateLabel(group.item.live?.state)} /></strong
+            ></span
+          >
+        </div>
+        <div class="coverage-disclosures">
+          <CollectionSummary collections={group.collections} />
+          <details class="details-disclosure">
+            <summary
+              >Details
+              <svg class="chev" viewBox="0 0 12 12" aria-hidden="true">
+                <path
+                  d="M2.5 4.5 6 8l3.5-3.5"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.5"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                />
+              </svg>
+            </summary>
             <BackfillSummary
               variant="details"
               showDisclosure={false}
+              showHead={false}
               acquisition={group.item.acquisition}
               context={group.item.matchingJob ? group.item : null}
               history={group.item.history?.state ?? "Unknown"}
               live={group.item.live?.state ?? "Unknown"}
+              policyRevision={group.item.policy.revision}
               label={group.pds}
             />
           </details>
         </div>
-        <!-- svelte-ignore a11y_no_noninteractive_tabindex (Scrollable tables need keyboard access; verified with axe and Chromium.) -->
-        <div
-          class="table-wrap"
-          role="region"
-          aria-label={`Collections for ${group.pds}`}
-          tabindex="0"
-        >
-          <table>
-            <caption>Collections retained for {group.pds}</caption><thead
-              ><tr
-                ><th>Collection</th><th>Current-state coverage</th><th
-                  >Progress / limitations</th
-                ></tr
-              ></thead
-            ><tbody
-              >{#each group.collections as collection}
-                <tr
-                  ><td>{collection}</td><td
-                    ><State
-                      value={group.item.acquisition?.state ?? "unknown"}
-                    /><small
-                      >History: {group.item.history?.state ?? "Unknown"}; live
-                      freshness: {group.item.live?.state ?? "Unknown"}</small
-                    ></td
-                  ><td
-                    >Backfill progress is job-wide; not measured per
-                    collection.</td
-                  ></tr
-                >
-              {/each}</tbody
-            >
-          </table>
-        </div>
-      </details>
+      </article>
     {:else}
       <p class="empty">
         No coverage results on this page. Configured sources without a backfill
@@ -586,7 +700,12 @@
       </p>
     {/each}
   </section>
-  <a href="/sources">Manage PDS instances</a>
+  <p class="sort-note sort-footnote">
+    <span
+      >Configured sources without a backfill result have unknown coverage.
+      <a href="/sources">Manage PDS sources</a></span
+    >
+  </p>
 {:else if screen === "audit"}
   <div class="intro">
     <p class="eyebrow">Activity record</p>
@@ -685,6 +804,8 @@
 <style>
   .sr-only {
     position: absolute;
+    left: 0;
+    top: 0;
     width: 1px;
     height: 1px;
     padding: 0;

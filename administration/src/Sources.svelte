@@ -2,7 +2,14 @@
   import { afterUpdate } from "svelte";
   import State from "./State.svelte";
   import BackfillSummary from "./BackfillSummary.svelte";
+  import CollectionSummary from "./CollectionSummary.svelte";
   import AccountQuota from "./AccountQuota.svelte";
+  import {
+    inventoryFailure,
+    latestRunAt,
+    timeLabel,
+    recordedTime,
+  } from "./backfill";
   import {
     api,
     sourceOrigin,
@@ -222,32 +229,33 @@
       if (request === lookupRequest) error = (e as Error).message;
     }
   }
-  function recordedTime(value?: string) {
-    return value ? new Date(value).toLocaleString() : "Not recorded";
-  }
-  function totalAccounts(
+  function repositoryCount(
     item: Coverage | JetstreamSummary | null,
+    key: "initialInventory" | "scanned",
     unavailable = false,
   ) {
     if (unavailable) return "Unavailable";
-    if (!item) return "Unknown";
-    const inventory = item.acquisition?.counts?.initialInventory;
-    return typeof inventory === "number" ? String(inventory) : "Unknown";
+    const count = item?.acquisition?.counts?.[key];
+    return typeof count === "number" ? count.toLocaleString() : "—";
   }
-  function jetstreamAccounts(
-    item: Coverage | JetstreamSummary | null,
-    unavailable = false,
-  ) {
-    if (unavailable) return "Unavailable";
-    const scanned = item?.acquisition?.counts?.scanned;
-    return typeof scanned === "number" ? String(scanned) : "Unknown";
+  function coverageFailureReason(item: Coverage) {
+    if (item.lastFailure) return inventoryFailure(item.lastFailure);
+    if (item.acquisition?.diagnostics?.failureCategory)
+      return item.acquisition.diagnostics.failureCategory.replaceAll("_", " ");
+    if (item.diagnostics?.reason)
+      return item.diagnostics.reason.replaceAll("_", " ");
+    return "";
   }
 </script>
 
 <div class="intro">
-  <p class="eyebrow">Source admission</p>
+  <p class="eyebrow">Sources</p>
   <h1>PDS sources</h1>
-  <p>Manage PDS instances.</p>
+  <p class="lede">
+    Manage which PDS instances Relay connects to and how many accounts it may
+    crawl. Source state and the latest backfill summary sit together here;
+    history and live freshness remain separate measurements.
+  </p>
 </div>
 <form
   class="inline-form"
@@ -266,7 +274,8 @@
       required
     /><small
       >HTTPS is assumed when no scheme is provided. Adding a source also
-      schedules selected-collection acquisition.</small
+      schedules selected-collection backfill and starts a collection directory
+      crawl.</small
     >
   </div>
   <button class="primary" disabled={busy}>Add source</button>
@@ -297,31 +306,35 @@
     {crawlBlocked}
   </p>{/if}
 {#if selected}
-  <section class="detail" aria-label="Source detail">
+  <section class="detail source-detail" aria-label="Source detail">
     {#if detailUnavailable}<p class="error" role="status">
         Latest observation unavailable. The values below are from the last
         successful observation.
       </p>{/if}
-    <div class="section-heading detail-heading">
-      <button
-        onclick={() => {
-          lookupRequest++;
-          selected = null;
-          resetCoverage();
-        }}>Close</button
-      >
-      <h2>Source: <em>{selected.Hostname}</em></h2>
-    </div>
-    <dl>
+    <div class="source-head">
       <div>
-        <dt>State</dt>
-        <dd><State value={selected.DesiredState} /></dd>
+        <p class="eyebrow">Source detail</p>
+        <h2>Source: <em>{selected.Hostname}</em></h2>
       </div>
+      <div class="source-head-actions">
+        <State value={selected.DesiredState} />
+        <State value={selected.RuntimeState} />
+        <button
+          class="subtle"
+          onclick={() => {
+            lookupRequest++;
+            selected = null;
+            resetCoverage();
+          }}>Close</button
+        >
+      </div>
+    </div>
+    <dl class="fact-grid">
       <div>
         <dt>Relay connection</dt>
         <dd>
           <State value={selected.RuntimeState} /><small
-            >Live Relay connectivity for this PDS..</small
+            >Live Relay connectivity for this PDS.</small
           >
         </dd>
       </div>
@@ -334,7 +347,7 @@
         </dd>
       </div>
       <div>
-        <dt>Admission check</dt>
+        <dt>Connection check</dt>
         <dd>
           {selected.Validation.Status}
           {selected.Validation.Reason}<small
@@ -343,11 +356,10 @@
         </dd>
       </div>
       <div>
-        <dt>Admission quota</dt>
+        <dt>Account limit</dt>
         <dd>
           {selected.AccountQuota.Limit} accounts<small
-            >Maximum accounts Relay will crawl from this PDS, not the account
-            total.</small
+            >Maximum Relay will crawl; not a total.</small
           >
         </dd>
       </div>
@@ -355,182 +367,103 @@
         <dt>Relay-observed accounts</dt>
         <dd>
           {selected.AccountQuota.Count}<small
-            >Accounts seen since the relay started crawling it.</small
+            >Accounts seen since Relay started crawling this PDS.</small
           >
         </dd>
       </div>
+      <div>
+        <dt>Recovery requirement</dt>
+        <dd>
+          {selected.RecoveryRequired ? "Recovery required" : "None flagged"}
+        </dd>
+      </div>
     </dl>
-    <section class="detail" aria-label="Jetstream statistics">
-      <h3>Jetstream</h3>
-      <dl>
-        <div>
-          <dt>Backfill status</dt>
-          <dd>
-            {#if jetstreamStats}
-              <State
-                value={jetstreamStats.acquisition?.state ??
-                  jetstreamStats.state ??
-                  "unknown"}
-              />{#if jetstreamStats.acquisition?.diagnostics?.failureCategory}<small
-                  >{jetstreamStats.acquisition.diagnostics.failureCategory.replaceAll(
-                    "_",
-                    " ",
-                  )}</small
-                >{/if}{#if coverageUnavailable}<small
-                  >Latest detailed result unavailable; showing the source-table
-                  summary.</small
-                >{/if}
-            {:else if coverageUnavailable}
-              Unavailable<small
-                >Jetstream did not return coverage for this source.</small
-              >
-            {:else}
-              Unknown<small
-                >No Jetstream backfill result exists for this source.</small
-              >
-            {/if}
-          </dd>
-        </div>
-        <div>
-          <dt>Total accounts</dt>
-          <dd>
-            {totalAccounts(
-              jetstreamStats,
-              coverageUnavailable && !jetstreamStats,
-            )}<small
-              >Initial active-repository inventory captured for the latest
-              Jetstream job; it is not a live PDS census.</small
-            >
-          </dd>
-        </div>
-        <div>
-          <dt>Jetstream accounts</dt>
-          <dd>
-            {jetstreamAccounts(
-              jetstreamStats,
-              coverageUnavailable && !jetstreamStats,
-            )}<small
-              >Verified repositories scanned in the current backfill.</small
-            >
-          </dd>
-        </div>
+
+    <section class="detail-section" aria-label="Backfill summary">
+      <div class="section-head-row">
+        <h3>Backfill summary</h3>
         {#if jetstreamStats}
-          <div>
-            <dt>Backfill progress</dt>
-            <dd>
-              <div class="acq-evidence-inline">
-                <BackfillSummary
-                  variant="summary"
-                  showDisclosure={false}
-                  acquisition={jetstreamStats.acquisition}
-                  context={jetstreamStats.matchingJob ? jetstreamStats : null}
-                />
-                <details class="acq-inline-details">
-                  <summary>Details</summary>
-                  <BackfillSummary
-                    variant="details"
-                    showDisclosure={false}
-                    acquisition={jetstreamStats.acquisition}
-                    context={jetstreamStats.matchingJob ? jetstreamStats : null}
-                    history={coverage?.history?.state ?? "Unknown"}
-                    live={coverage?.live?.state ?? "Unknown"}
-                  />
-                </details>
-              </div>
-            </dd>
-          </div>
-          <div>
-            <dt>Execution</dt>
-            <dd>
-              <small
-                >Last progress: {recordedTime(
-                  jetstreamStats.lastProgressAt,
-                )}</small
-              >{jetstreamStats.diagnostics?.execution.replaceAll("_", " ") ??
-                "Unknown"}<small
-                >{jetstreamStats.diagnostics?.reason?.replaceAll("_", " ") ??
-                  "No current wait reason reported."}</small
-              >
-            </dd>
-          </div>
-          <div>
-            <dt>Unresolved repositories</dt>
-            <dd>
-              {jetstreamStats.diagnostics?.unresolvedRepos ?? "Unknown"}<small
-                >Unknown until the PDS repository listing is complete.</small
-              >
-            </dd>
-          </div>
-          <div>
-            <dt>Repositories with retry state</dt>
-            <dd>
-              {jetstreamStats.diagnostics?.retryingRepos ?? "Unknown"}<small
-                >Up to {jetstreamStats.diagnostics?.maxRepositoryAttempts ??
-                  "Unknown"} attempts per repository; separate from job runs.</small
-              >
-            </dd>
-          </div>
-          <div>
-            <dt>Retry timing</dt>
-            <dd>
-              {#if jetstreamStats.diagnostics?.retryAt}Repository retry: {new Date(
-                  jetstreamStats.diagnostics?.retryAt,
-                ).toLocaleString()}{/if}{#if jetstreamStats.diagnostics?.pdsCooldownUntil}<small
-                  >PDS-wide cooldown until {new Date(
-                    jetstreamStats.diagnostics?.pdsCooldownUntil,
-                  ).toLocaleString()}</small
-                >{:else if !jetstreamStats.diagnostics?.retryAt}<small
-                  >No legacy execution retry deadline reported; see backfill
-                  details for recorded timing.</small
-                >{/if}
-            </dd>
-          </div>
-          <div>
-            <dt>Current-state coverage</dt>
-            <dd>
-              <State
-                value={jetstreamStats.acquisition?.state ?? "unknown"}
-              /><small
-                >Current backfill snapshot only; history and live freshness
-                are independently unknown.</small
-              >
-            </dd>
-          </div>
-          <div>
-            <dt>History / live freshness</dt>
-            <dd>
-              History: {coverage?.history?.state ?? "Unknown"}; live freshness: {coverage
-                ?.live?.state ?? "Unknown"}
-            </dd>
+          {@const latestRun = latestRunAt(jetstreamStats)}
+          <div class="section-meta">
+            Latest run
+            <strong
+              >{#if latestRun}<time datetime={latestRun}
+                  >{timeLabel(latestRun)}</time
+                >{:else}Not recorded{/if}</strong
+            >
+            · Policy revision <strong>{jetstreamStats.policy.revision}</strong
+            >{#if jetstreamStats.jobId}
+              · Job <span class="mono">{jetstreamStats.jobId}</span>{/if}
           </div>
         {/if}
-        {#if coverage}
-          <div>
-            <dt>Collections</dt>
-            <dd>
-              <details>
-                <summary
-                  >{coverage.policy.collections.length} selected collections</summary
-                >
-                {#if coverage.policy.collections.length}
-                  <ul>
-                    {#each coverage.policy.collections as collection}<li>
-                        {collection}
-                      </li>{/each}
-                  </ul>
-                {:else}
-                  <p>No collections selected.</p>
-                {/if}
-              </details>
-              <small>Policy revision {coverage.policy.revision}</small>
-            </dd>
-          </div>
-        {/if}
-      </dl>
+      </div>
+      {#if jetstreamStats}
+        <div class="summary-panel">
+          <BackfillSummary
+            variant="summary"
+            showState={true}
+            showDisclosure={false}
+            acquisition={jetstreamStats.acquisition}
+            context={jetstreamStats.matchingJob ? jetstreamStats : null}
+            policyRevision={jetstreamStats.policy.revision}
+            label={sourceOrigin(selected)}
+          />
+          {#if coverageFailureReason(jetstreamStats)}<p class="reason-line">
+              {coverageFailureReason(jetstreamStats)}
+            </p>{/if}
+          {#if coverageUnavailable}<p class="detail-note">
+              Latest detailed result unavailable; showing the source-table
+              summary.
+            </p>{/if}
+        </div>
+        <CollectionSummary collections={jetstreamStats.policy.collections} />
+        <details class="details-disclosure">
+          <summary
+            >Details
+            <svg class="chev" viewBox="0 0 12 12" aria-hidden="true">
+              <path
+                d="M2.5 4.5 6 8l3.5-3.5"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.5"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              />
+            </svg>
+          </summary>
+          <BackfillSummary
+            variant="details"
+            showDisclosure={false}
+            showHead={false}
+            acquisition={jetstreamStats.acquisition}
+            context={jetstreamStats.matchingJob ? jetstreamStats : null}
+            history={coverage?.history?.state ?? "Unknown"}
+            live={coverage?.live?.state ?? "Unknown"}
+            policyRevision={jetstreamStats.policy.revision}
+            label={sourceOrigin(selected)}
+          />
+        </details>
+      {:else if coverageUnavailable}
+        <p>
+          Unavailable<small
+            >Jetstream did not return coverage for this source.</small
+          >
+        </p>
+      {:else}
+        <p>
+          Unknown<small
+            >No Jetstream backfill result exists for this source.</small
+          >
+        </p>
+      {/if}
     </section>
-    <section class="detail" aria-label="Collection directory crawl">
-      <h3>Collection directory</h3>
-      <dl>
+
+    <section class="detail-section" aria-label="Collection directory crawl">
+      <div class="section-head-row">
+        <h3>Collection directory</h3>
+        <span class="section-meta">Candidate DID / collection pairs</span>
+      </div>
+      <dl class="directory-grid">
         {#if latestBootstrap && latestBootstrap.pds === sourceOrigin(selected)}
           <div>
             <dt>Initial crawl</dt>
@@ -596,26 +529,40 @@
           </div>
         {/if}
       </dl>
-      <p class="note">
+      <p class="detail-note">
         Results are candidate DID/collection pairs, not an authoritative
         inventory.
       </p>
     </section>
-    {#key sourceOrigin(selected)}
-      <AccountQuota
-        source={selected}
-        {submit}
-        {busy}
-        unavailable={detailUnavailable}
-      />
-    {/key}
-    <p>
+
+    <section
+      class="detail-section"
+      aria-label={`Account limit for ${sourceOrigin(selected)}`}
+    >
+      <div class="section-head-row">
+        <h3>Account limit</h3>
+        <span class="section-meta"
+          >Currently {selected.AccountQuota.Limit} accounts</span
+        >
+      </div>
+      {#key sourceOrigin(selected)}
+        <AccountQuota
+          source={selected}
+          {submit}
+          {busy}
+          unavailable={detailUnavailable}
+        />
+      {/key}
+    </section>
+
+    <p class="note">
       {selected.RecoveryRequired
         ? "Recovery remains required. Inspect backfill jobs and coverage before claiming completeness."
         : "Relay reports no pending recovery requirement."}
     </p>
-    <div class="actions">
+    <div class="source-actions actions">
       <button
+        class="primary"
         disabled={busy}
         onclick={() =>
           submit({
@@ -631,6 +578,10 @@
     </div>
   </section>
 {/if}
+<div class="list-heading">
+  <h2>Configured sources</h2>
+  <span class="count">{rows.length} sources · one row per PDS</span>
+</div>
 <!-- svelte-ignore a11y_no_noninteractive_tabindex (Scrollable tables need keyboard access; verified with axe and Chromium.) -->
 <div
   class="table-wrap"
@@ -639,23 +590,20 @@
   tabindex="0"
 >
   <table>
-    <caption>Configured sources</caption><thead
+    <caption>Configured sources</caption>
+    <thead
       ><tr
-        ><th>Source</th><th>State / runtime connection</th><th
-          >Admission check</th
-        ><th>Admission quota</th><th
-          aria-label="Total accounts (Jetstream initial inventory)"
-          >Total accounts<small>Jetstream initial inventory</small></th
-        ><th aria-label="Relay accounts (observed)"
-          >Relay accounts<small>Observed</small></th
-        ><th aria-label="Jetstream accounts (processed)"
-          >Jetstream accounts<small>Processed</small></th
-        ><th>Cursor</th><th>Actions</th></tr
+        ><th>Source</th><th>State / Relay connection</th><th
+          >Connection check</th
+        ><th>Account limit</th><th>Repositories in inventory</th><th
+          >Repositories scanned</th
+        ><th>Actions</th></tr
       ></thead
-    ><tbody>
+    >
+    <tbody>
       {#each displayedRows as source (source.HostID)}<tr
           ><td
-            ><button class="text-button" onclick={() => select(source)}
+            ><button class="text-button source-name" onclick={() => select(source)}
               >{source.Hostname}</button
             ><small
               >{source.RecoveryRequired
@@ -663,27 +611,32 @@
                 : "No recovery flagged"}</small
             ></td
           ><td
-            ><State value={source.DesiredState} /><State
-              value={source.RuntimeState}
-            /></td
-          ><td>{source.Validation.Status} {source.Validation.Reason}</td><td
-            >{source.AccountQuota.Limit} accounts</td
+            ><div class="cell-stack">
+              <State value={source.DesiredState} /><State
+                value={source.RuntimeState}
+              /></div
+            ></td
           ><td
-            >{totalAccounts(
+            ><div class="cell-stack">
+              <span>{source.Validation.Status}</span>{#if source.Validation.Reason}<span
+                  class="cell-note">{source.Validation.Reason}</span
+                >{/if}
+            </div></td
+          ><td>{source.AccountQuota.Limit.toLocaleString()}</td
+          ><td
+            >{repositoryCount(
               source.JetstreamCoverage ?? null,
+              "initialInventory",
               !!source.JetstreamUnavailable,
             )}</td
-          ><td>{source.AccountQuota.Count}</td><td
-            >{jetstreamAccounts(
+          ><td
+            >{repositoryCount(
               source.JetstreamCoverage ?? null,
+              "scanned",
               !!source.JetstreamUnavailable,
             )}</td
           ><td
-            >{source.LastDurableCursor < 0
-              ? "Not recorded"
-              : source.LastDurableCursor}</td
-          ><td
-            ><div class="actions">
+            ><div class="actions cell-actions">
               <button
                 disabled={busy}
                 onclick={() =>
@@ -725,7 +678,7 @@
           ></tr
         >
       {:else}<tr
-          ><td colspan="9" class="empty"
+          ><td colspan="7" class="empty"
             >No sources on this page. Add a PDS URL to start syncing.</td
           ></tr
         >{/each}

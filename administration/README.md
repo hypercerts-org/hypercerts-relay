@@ -136,7 +136,7 @@ The browser-facing API is `/api/v1`; all endpoints below require authorization.
 | `POST /operations/{id}/retry`, `/cancel` | Retry failed/incomplete work or cancel work not yet applying; actor audited.                               |
 | `GET /sources`, `/source?pds=…`          | Relay's desired, validation, connection, admission-quota, Relay-observed-account and durable-cursor state. |
 | `GET /policy`                            | Jetstream's applied collection-policy revision.                                                            |
-| `GET /jobs`, `/coverage`                 | Jetstream job state, bounded execution diagnostics, last progress and inventory-failure details, and source/policy-scoped current-state coverage; optional exact `pds` filter. Jobs are listed newest created first across pages, in the order Jetstream returns. `GET /jobs` also accepts an optional `state` filter (`active`, `pending`, `running`, `incomplete`, `failed`, `canceled` or `complete`); another value returns `400` `invalid_input`. A job without a recorded creation time omits `createdAt`. |
+| `GET /jobs`, `/coverage`                 | Jetstream job state, bounded execution diagnostics, last progress and inventory-failure details, and source/policy-scoped current-state coverage; optional exact `pds` filter. Jobs are listed by latest run across pages in the order Jetstream returns: newest of `lastProgressAt` and `lastFailure.failedAt`, falling back to `createdAt`, with ascending job ID breaking ties. `GET /jobs` also accepts an optional `state` filter (`active`, `pending`, `running`, `incomplete`, `failed`, `canceled` or `complete`); another value returns `400` `invalid_input`. A job or coverage item/summary without a recorded creation time omits `createdAt`; zero/legacy creation times are treated as unrecorded. |
 | `GET /jobs/{id}/repositories`            | Lazy, cursor-paginated unresolved repository details from Jetstream's frozen inventory, including recorded failure times. |
 | `GET /limits`, `/status`, `/audit`       | Applied policies, bounded service health, durable actor-attributed history. `/status` includes `collectiondir`: `available`, `unavailable` or `not_configured`. |
 | `GET`, `POST /sources/discovery/settings` | Automatic PDS discovery settings: `{maxAccountLimit}`, a whole number of at least 1,000 (default 100,000). Changes are CSRF protected and audited as `discovery_settings_changed`. |
@@ -171,36 +171,38 @@ Account quotas limit Relay admission, not Jetstream backfill.
 
 Job `state` records the outcome; `diagnostics.execution` shows whether work is
 queued, running, waiting, stopped or complete. Ready work keeps a job queued;
-retry delays do not make a stopped job active. Job rows show the last recorded
-successful progress and bounded inventory-listing failure stage, category, HTTP
-status when available, and time. Repository details load on request, keep the same
-snapshot across pages, and show safe failure information and recorded failure times,
-never raw response bodies. Job rows omit the last-progress and listing-failure
-lines when Jetstream has not recorded them, as for older jobs. Repository details
-show “Not recorded” for a failure without a recorded time. No time is inferred
-from job creation or retry activity. Restart the listing if its
-snapshot expires. UI labels use “repository list” for the saved PDS listing and
-“attempts per repository” for download retries. “Job runs” counts scheduler runs,
-not repository download attempts. Job rows show the run count only above one, and
-the unresolved count and per-repository attempt limit only while repositories
-remain unresolved. The page notice, not each row, states that diagnostics describe
-current state rather than historical coverage; API field names and error codes are unchanged.
+retry delays do not make a stopped job active. Each job row is compact: the
+target combines purpose with a collections disclosure (one NSID per line,
+single collection inline, empty policy as `No collections`), the Backfill summary
+shows job-wide progress and counters, and the status cell shows the state and one
+short reason line (which may include the listing failure, PDS cooldown, retry
+wait, or diagnostic reason). Details contains the full retry and cooldown
+timestamps, last progress, last failure and error code. Repository details load on request,
+keep the same snapshot across pages, and show safe failure information and
+recorded failure times, never raw response bodies. Repository details show “Not
+recorded” for a failure without a recorded time. No time is inferred from job
+creation or retry activity. Restart the listing if its snapshot expires. UI
+labels use “repository list” for the saved PDS listing and “attempts per
+repository” for download retries. “Job runs” counts scheduler runs, not
+repository download attempts. The page notice, not each row, states that
+diagnostics describe current state rather than historical coverage; API field
+names and error codes are unchanged.
 
-Each job row shows “Created:” with the recorded creation time in the browser's
-locale and time zone, or “Not recorded” when Jetstream has none; this is when the
-job was created, not when it last made progress. The status links above the table
-(All, Active, Pending, Running, Incomplete, Failed, Canceled, Complete) reload the
-list at its first page, showing only jobs in that durable state; Active means
-pending or running. Jetstream applies the filter across all pages, and it combines
-with the PDS filter.
+Each job row shows “Latest run”: the newest of recorded last progress and last
+failure, falling back to creation time, in the browser's locale and time zone, or
+“Not recorded” when Jetstream has none. Creation time appears in Details. The
+status links above the table (All, Active, Pending, Running, Incomplete, Failed,
+Canceled, Complete) reload the list at its first page, showing only jobs in that
+durable state; Active means pending or running. Jetstream applies the filter
+across all pages, and it combines with the PDS filter.
 
 Viewing does not change jobs. Retry is an audited action that preserves completed
 work, resets eligible retries for incomplete jobs, and refreshes the inventory for
 failed jobs. The Backfill jobs table offers no Retry action for complete jobs.
 
-The administration UI presents the authoritative aggregate for all enabled sources under the current policy, independent of page and exact-source filters. It shows nullable initial inventory, verified scanned, matching, successful no-match, unresolved and attributable-record counts as job-wide evidence—not per-collection progress. Null remains Unknown while zero is a measured value. Failure category, last progress timestamp, attempts, affected repository DID and explicit retry action are shown only when supplied; throttling and incomplete work do not imply a retry countdown or ETA. History and live freshness remain independently unknown; completed acquisition does not establish either. Acquisition diagnostics show recorded repository retry and PDS cooldown deadlines and the current wait reason when supplied. Retry-waiting evidence without either deadline explicitly reports unknown timing; no countdown or ETA is inferred. Stopped work still requires the explicit job retry action when reported.
+The administration UI presents the authoritative aggregate for all enabled sources under the current policy, independent of page and exact-source filters. It shows nullable `Initial inventory`, `Repositories scanned`, matching, successful no-match, unresolved and attributable-record counts as job-wide progress—not per-collection progress. Missing values show `—` / `Not recorded` with a small legend, zero is a measured value, and `Unknown` is reserved for unmeasured states such as history and live freshness. Failure category, last progress timestamp, attempts, affected repository DID and explicit retry action are shown only when supplied; throttling and incomplete work do not imply a retry countdown or ETA. History and live freshness remain independently unknown; completed acquisition does not establish either. Acquisition diagnostics show recorded repository retry and PDS cooldown deadlines and the current wait reason when supplied. Retry-waiting evidence without either deadline explicitly reports unknown timing; no countdown or ETA is inferred. Stopped work still requires the explicit job retry action when reported.
 
-Job, coverage and source details summarize backfill progress compactly (state, progress, known counts, unresolved warning, last progress, and job runs when above one) and keep the full counters and diagnostics behind a Details disclosure. Missing progress appears as one compact not-recorded state instead of a list of Unknown fields.
+Collection coverage shows one summary per PDS with the collection list in a disclosure when there are multiple collections (a single collection is inline and an empty policy reads `No collections`) and the full counters and diagnostics behind a Details disclosure, not a repeated per-collection table. PDS sources keeps one Backfill summary, collection directory, account limit and configured sources table; table columns use `Connection check`, `Account limit`, `Repositories in inventory` and `Repositories scanned`. Job, coverage and source details keep full counters and diagnostics behind a Details disclosure.
 
 ### Machine API for PDS discovery
 
