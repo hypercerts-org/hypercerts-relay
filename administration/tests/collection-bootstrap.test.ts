@@ -1048,6 +1048,15 @@ test("a follow-up ID already in use skips the crawl and the source still applies
     { kind: "source", pds: "https://pds.example", state: "enabled" },
     bootstrapOperationId(id),
   );
+  // The worker claims the oldest requested operation, and a createdAt tie is
+  // broken by the operation ID. Keep the squatter strictly newer so the
+  // follow-up is applied first even when both land in the same millisecond.
+  store.db
+    .prepare("UPDATE operations SET createdAt=? WHERE id=?")
+    .run(
+      new Date(Date.parse(squatter.createdAt) + 1).toISOString(),
+      squatter.id,
+    );
   await worker.tick();
   const op = store.operation(id)!;
   assert.equal(op.state, "applied", op.error ?? "");

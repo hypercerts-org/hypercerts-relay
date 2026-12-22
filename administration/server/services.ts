@@ -359,7 +359,7 @@ function normalizeJobDiagnostics<T extends {
 }
 
 // Jetstream serializes an unrecorded creation time as the zero timestamp; the
-// administration API omits it instead. Coverage items have no creation time.
+// administration API omits it instead.
 function normalizeJob(job: Job): Job {
   return {
     ...normalizeJobDiagnostics(job),
@@ -371,7 +371,10 @@ function normalizeCoverageDiagnostics<T extends CoverageSource & {
   lastProgressAt?: string;
   lastFailure?: unknown;
 }>(value: T): T {
-  const normalized = normalizeJobDiagnostics(value);
+  const normalized = { ...normalizeJobDiagnostics(value) } as T;
+  const createdAt = recordedTimestamp(value.createdAt);
+  if (createdAt) normalized.createdAt = createdAt;
+  else delete normalized.createdAt;
   if (!value.acquisition) return normalized;
   const diagnostics = value.acquisition.diagnostics;
   return {

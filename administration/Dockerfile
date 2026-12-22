@@ -1,5 +1,5 @@
 # Shared bootstrap can also be built from Jetstream's isolated context.
-ARG VERSION=0.12.0
+ARG VERSION=0.13.0
 ARG COMMIT=unknown
 ARG DATE=unknown
 
