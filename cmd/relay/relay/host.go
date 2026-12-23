@@ -182,14 +182,25 @@ func (r *Relay) PersistHostCursors(ctx context.Context, cursors *[]HostCursor) e
 			if cur.LastSeq <= 0 {
 				continue
 			}
-			if err := tx.Model(models.Host{}).
+			result := tx.Model(models.Host{}).
 				Where("id = ? AND last_seq < ?", cur.HostID, cur.LastSeq).
-				UpdateColumns(map[string]any{
-					"last_seq": cur.LastSeq,
-					"status": gorm.Expr(`CASE WHEN status = ? AND EXISTS (SELECT 1 FROM source WHERE source.host_id = host.id AND source.state = ? AND source.validation_status = ?) THEN ? ELSE status END`,
-						models.HostStatusOffline, models.SourceStateEnabled, models.SourceValidationPassed, models.HostStatusActive),
-				}).Error; err != nil {
-				return fmt.Errorf("persisting host cursor: %w", err)
+				UpdateColumn("last_seq", cur.LastSeq)
+			if result.Error != nil {
+				return fmt.Errorf("persisting host cursor: %w", result.Error)
+			}
+			if result.RowsAffected == 0 {
+				continue
+			}
+			// hypercerts: Keep promotion in its own statement inside the transaction so
+			// PostgreSQL READ COMMITTED takes a fresh source snapshot after the host row
+			// lock. A concurrent disable/remove commits its host offline status after
+			// this lock, or is already visible to this statement; it cannot be undone.
+			if err := tx.Model(models.Host{}).
+				Where("id = ? AND status = ?", cur.HostID, models.HostStatusOffline).
+				Where("EXISTS (SELECT 1 FROM source WHERE source.host_id = host.id AND source.state = ? AND source.validation_status = ?)",
+					models.SourceStateEnabled, models.SourceValidationPassed).
+				UpdateColumn("status", models.HostStatusActive).Error; err != nil {
+				return fmt.Errorf("persisting host cursor status: %w", err)
 			}
 		}
 		return nil
