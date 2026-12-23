@@ -83,8 +83,8 @@ type SlurperConfig struct {
 	PersistHostStatusCallback PersistHostStatusFunc
 	// hypercerts: Persist an upstream OutdatedCursor before resumed events are admitted.
 	ContinuityLossCallback ContinuityLossFunc
-	// hypercerts: Resolve the host's restored open continuity-loss episode at connection start.
-	ResolvePendingContinuityEpisode func(hostID uint64) uint64
+	// hypercerts: Resolve the host's open continuity-loss episode at connection start.
+	ResolvePendingContinuityEpisode func(ctx context.Context, hostID uint64) (uint64, error)
 	// Test-only socket injection seam; production defaults remain public-only.
 	TestDialContext func(context.Context, string, string) (net.Conn, error)
 }
@@ -580,7 +580,11 @@ func (s *Slurper) handleConnection(ctx context.Context, conn *websocket.Conn, su
 	defer cancel()
 	ctx = withContinuityConnectionState(ctx)
 	if s.Config.ResolvePendingContinuityEpisode != nil {
-		if episodeID := s.Config.ResolvePendingContinuityEpisode(sub.HostID); episodeID != 0 {
+		episodeID, resolveErr := s.Config.ResolvePendingContinuityEpisode(ctx, sub.HostID)
+		if resolveErr != nil {
+			return 0, 0, fmt.Errorf("resolving pending continuity episode: %w", resolveErr)
+		}
+		if episodeID != 0 {
 			setContinuityEpisodeInContext(ctx, episodeID)
 		}
 	}

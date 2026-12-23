@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -92,6 +93,43 @@ func requireContinuityLossRows(t *testing.T, r *Relay, hostID uint64) []models.C
 	var rows []models.ContinuityLoss
 	require.NoError(t, r.db.Where("host_id = ?", hostID).Order("id ASC").Find(&rows).Error)
 	return rows
+}
+
+func openPersistentSourceRelay(t *testing.T, path, fixtureHost string, did syntax.DID) (*Relay, *gorm.DB, func()) {
+	t.Helper()
+	directory := identity.NewMockDirectory()
+	directory.Insert(identity.Identity{
+		DID: did, Handle: syntax.HandleInvalid,
+		Services: map[string]identity.ServiceEndpoint{
+			"atproto_pds": {Type: "AtprotoPersonalDataServer", URL: "http://" + fixtureHost},
+		},
+	})
+	db, err := gorm.Open(sqlite.Open(path), &gorm.Config{})
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	sqlDB.SetMaxOpenConns(1)
+	events := eventmgr.NewEventManager(&testEventPersistence{})
+	config := DefaultRelayConfig()
+	config.TestDialContext = (&net.Dialer{}).DialContext
+	r, err := NewRelay(db, events, directory, config)
+	require.NoError(t, err)
+	r.HostChecker = NewMockHostChecker()
+	r.HostChecker.(*MockHostChecker).Hosts["http://"+fixtureHost] = true
+	r.Logger = slog.Default()
+	closed := false
+	cleanup := func() {
+		if closed {
+			return
+		}
+		closed = true
+		require.NoError(t, r.Slurper.Shutdown())
+		require.NoError(t, events.Shutdown(context.Background()))
+		sqlDB, err := db.DB()
+		require.NoError(t, err)
+		require.NoError(t, sqlDB.Close())
+	}
+	return r, db, cleanup
 }
 
 type blockingContinuityCreate struct {
@@ -743,7 +781,6 @@ func TestContinuityResumedSequenceBindsAtAdmissionOnSameConnection(t *testing.T)
 	oldStarted := make(chan struct{})
 	releaseOld := make(chan struct{})
 	var releaseOnce sync.Once
-	t.Cleanup(func() { releaseOnce.Do(func() { close(releaseOld) }) })
 	processed := make(chan int64, 8)
 	var r *Relay
 	r, db := newCustomSourceLifecycleRelay(t, 2, func(ctx context.Context, evt *stream.XRPCStreamEvent, _ string, hostID uint64) error {
@@ -759,6 +796,8 @@ func TestContinuityResumedSequenceBindsAtAdmissionOnSameConnection(t *testing.T)
 		processed <- evt.Sequence()
 		return nil
 	})
+	// Register after the relay helper so this release runs before slurper shutdown.
+	t.Cleanup(func() { releaseOnce.Do(func() { close(releaseOld) }) })
 	r.Logger = slog.Default()
 
 	view, conn := addConnectedSourceAtCursor(t, r, fixture, 10)
@@ -852,41 +891,9 @@ func TestRestoredContinuityEpisodeBindsNewConnection(t *testing.T) {
 	ctx := context.Background()
 	fixture := newSourceFixture(t)
 	did := syntax.DID("did:plc:abcdefghijklmnopqrstuvwx")
-	directory := identity.NewMockDirectory()
-	directory.Insert(identity.Identity{
-		DID: did, Handle: syntax.HandleInvalid,
-		Services: map[string]identity.ServiceEndpoint{
-			"atproto_pds": {Type: "AtprotoPersonalDataServer", URL: "http://" + fixture.host},
-		},
-	})
 	path := filepath.Join(t.TempDir(), "relay.db")
 	openRelay := func() (*Relay, *gorm.DB, func()) {
-		db, err := gorm.Open(sqlite.Open(path), &gorm.Config{})
-		require.NoError(t, err)
-		sqlDB, err := db.DB()
-		require.NoError(t, err)
-		sqlDB.SetMaxOpenConns(1)
-		events := eventmgr.NewEventManager(&testEventPersistence{})
-		config := DefaultRelayConfig()
-		config.TestDialContext = (&net.Dialer{}).DialContext
-		r, err := NewRelay(db, events, directory, config)
-		require.NoError(t, err)
-		r.HostChecker = NewMockHostChecker()
-		r.HostChecker.(*MockHostChecker).Hosts["http://"+fixture.host] = true
-		r.Logger = slog.Default()
-		closed := false
-		cleanup := func() {
-			if closed {
-				return
-			}
-			closed = true
-			require.NoError(t, r.Slurper.Shutdown())
-			require.NoError(t, events.Shutdown(ctx))
-			sqlDB, err := db.DB()
-			require.NoError(t, err)
-			require.NoError(t, sqlDB.Close())
-		}
-		return r, db, cleanup
+		return openPersistentSourceRelay(t, path, fixture.host, did)
 	}
 
 	r1, db1, cleanup1 := openRelay()
@@ -923,6 +930,207 @@ func TestRestoredContinuityEpisodeBindsNewConnection(t *testing.T) {
 		return loss.FirstResumedSeq == 50
 	}, 5*time.Second, 10*time.Millisecond, "restored open loss must bind to the new connection")
 	require.Nil(t, loss.ResolvedAt)
+}
+
+func TestRestoredContinuityEpisodeLowersStoredResumedSequence(t *testing.T) {
+	ctx := context.Background()
+	fixture := newSourceFixture(t)
+	did := syntax.DID("did:plc:abcdefghijklmnopqrstuvwx")
+	path := filepath.Join(t.TempDir(), "relay.db")
+	openRelay := func() (*Relay, *gorm.DB, func()) {
+		return openPersistentSourceRelay(t, path, fixture.host, did)
+	}
+
+	r1, db1, cleanup1 := openRelay()
+	t.Cleanup(cleanup1)
+	added, err := r1.AddSource(ctx, "http://"+fixture.host)
+	require.NoError(t, err)
+	require.NoError(t, db1.Model(&models.Host{}).Where("id = ?", added.HostID).Update("last_seq", 10).Error)
+	_, err = r1.ValidateSource(ctx, added.HostID, added.Revision)
+	require.NoError(t, err)
+	conn1 := fixture.next(t)
+	conn1.emit(t, outdatedCursorEvent("gap before restart"))
+	var loss models.ContinuityLoss
+	require.Eventually(t, func() bool {
+		rows := requireContinuityLossRows(t, r1, added.HostID)
+		return len(rows) == 1 && rows[0].ResolvedAt == nil
+	}, 5*time.Second, 10*time.Millisecond)
+	conn1.emit(t, &stream.XRPCStreamEvent{RepoIdentity: &comatproto.SyncSubscribeRepos_Identity{
+		Seq: 51, Did: did.String(), Time: "2026-09-07T12:00:00Z",
+	}})
+	require.Eventually(t, func() bool {
+		rows := requireContinuityLossRows(t, r1, added.HostID)
+		if len(rows) != 1 {
+			return false
+		}
+		loss = rows[0]
+		return loss.FirstResumedSeq == 51
+	}, 5*time.Second, 10*time.Millisecond)
+	cleanup1()
+
+	r2, db2, cleanup2 := openRelay()
+	t.Cleanup(cleanup2)
+	host, err := r2.GetHostByID(ctx, added.HostID)
+	require.NoError(t, err)
+	require.NoError(t, r2.Slurper.Subscribe(host))
+	conn2 := fixture.next(t)
+	conn2.emit(t, &stream.XRPCStreamEvent{RepoIdentity: &comatproto.SyncSubscribeRepos_Identity{
+		Seq: 50, Did: did.String(), Time: "2026-09-07T12:00:00Z",
+	}})
+	require.Eventually(t, func() bool {
+		var reloaded models.ContinuityLoss
+		if err := db2.First(&reloaded, loss.ID).Error; err != nil {
+			return false
+		}
+		return reloaded.FirstResumedSeq == 50
+	}, 5*time.Second, 10*time.Millisecond, "replayed sequence 50 must lower the restored episode minimum")
+}
+
+func TestContinuityResumedSequenceZeroRowUpdateKeepsOpenEpisode(t *testing.T) {
+	r, db := newSourceRelay(t)
+	r.Logger = slog.Default()
+	now := time.Now().UTC()
+	loss := models.ContinuityLoss{
+		HostID: 9, PDS: "https://replay.example.com",
+		SourceRevision: 1, RequestedCursor: 10,
+		ObservedAt: now, LastObservedAt: now,
+		Notice: "gap", NoticeCount: 1, FirstResumedSeq: 51,
+	}
+	require.NoError(t, db.Create(&loss))
+	// Simulate stale in-memory state that has not observed the stored minimum.
+	r.markContinuityAwaitingResume(loss.HostID, &models.ContinuityLoss{ID: loss.ID})
+	ctx := continuityContextForEpisode(context.Background(), loss.ID)
+
+	require.NoError(t, r.recordContinuityResumedSeq(ctx, loss.HostID, 60))
+	require.NoError(t, db.First(&loss, loss.ID).Error)
+	require.Equal(t, int64(51), loss.FirstResumedSeq)
+	value, ok := r.continuityResume.Load(loss.HostID)
+	require.True(t, ok, "zero-row update must not clear an open episode")
+	state, ok := value.(*continuityResumeState)
+	require.True(t, ok)
+	require.Equal(t, int64(51), state.lowest.Load())
+
+	require.NoError(t, r.recordContinuityResumedSeq(ctx, loss.HostID, 50))
+	require.NoError(t, db.First(&loss, loss.ID).Error)
+	require.Equal(t, int64(50), loss.FirstResumedSeq)
+}
+
+func TestContinuityResumedSequenceClearsResolvedEpisodeOnZeroRowUpdate(t *testing.T) {
+	r, db := newSourceRelay(t)
+	r.Logger = slog.Default()
+	now := time.Now().UTC()
+	resolvedAt := now
+	loss := models.ContinuityLoss{
+		HostID: 10, PDS: "https://resolved-replay.example.com",
+		SourceRevision: 1, RequestedCursor: 10,
+		ObservedAt: now, LastObservedAt: now,
+		Notice: "gap", NoticeCount: 1, FirstResumedSeq: 51, ResolvedAt: &resolvedAt,
+	}
+	require.NoError(t, db.Create(&loss))
+	r.markContinuityAwaitingResume(loss.HostID, &loss)
+	ctx := continuityContextForEpisode(context.Background(), loss.ID)
+
+	require.NoError(t, r.recordContinuityResumedSeq(ctx, loss.HostID, 50))
+	require.NoError(t, db.First(&loss, loss.ID).Error)
+	require.Equal(t, int64(51), loss.FirstResumedSeq, "resolved episode must not receive a resumed sequence")
+	_, ok := r.continuityResume.Load(loss.HostID)
+	require.False(t, ok, "resolved episode must clear stale in-memory state")
+}
+
+func TestContinuityResumedSequenceClearsMissingEpisodeOnZeroRowUpdate(t *testing.T) {
+	r, db := newSourceRelay(t)
+	r.Logger = slog.Default()
+	const missingLossID = uint64(4242)
+	const hostID = uint64(11)
+	r.markContinuityAwaitingResume(hostID, &models.ContinuityLoss{ID: missingLossID})
+	ctx := continuityContextForEpisode(context.Background(), missingLossID)
+
+	require.NoError(t, r.recordContinuityResumedSeq(ctx, hostID, 50))
+	var count int64
+	require.NoError(t, db.Model(&models.ContinuityLoss{}).Where("id = ?", missingLossID).Count(&count).Error)
+	require.Zero(t, count)
+	_, ok := r.continuityResume.Load(hostID)
+	require.False(t, ok, "missing episode must clear stale in-memory state")
+}
+
+func TestPendingContinuityLookupErrorPreventsUnboundConnectionStart(t *testing.T) {
+	fixture := newSourceFixture(t)
+	processed := make(chan int64, 8)
+	var r *Relay
+	r, db := newCustomSourceLifecycleRelay(t, 1, func(ctx context.Context, evt *stream.XRPCStreamEvent, _ string, hostID uint64) error {
+		if seq := evt.Sequence(); seq > 0 {
+			if err := r.recordContinuityResumedSeq(ctx, hostID, seq); err != nil {
+				return err
+			}
+		}
+		processed <- evt.Sequence()
+		return nil
+	})
+	r.Logger = slog.Default()
+	host := &models.Host{Hostname: fixture.host, NoSSL: true, LastSeq: 10, AccountLimit: 100}
+	require.NoError(t, db.Create(host))
+	now := time.Now().UTC()
+	loss := models.ContinuityLoss{
+		HostID: host.ID, PDS: "http://" + fixture.host,
+		SourceRevision: 1, RequestedCursor: 10,
+		ObservedAt: now, LastObservedAt: now,
+		Notice: "gap", NoticeCount: 1,
+	}
+	require.NoError(t, db.Create(&loss))
+	r.markContinuityAwaitingResume(host.ID, &loss)
+
+	waiting := make(chan int, 4)
+	release := make(chan struct{}, 4)
+	r.Slurper.waitAfterHandlerPanic = func(ctx context.Context, attempt int) bool {
+		select {
+		case waiting <- attempt:
+		case <-ctx.Done():
+			return false
+		}
+		select {
+		case <-release:
+			return true
+		case <-ctx.Done():
+			return false
+		}
+	}
+	var failLookup atomic.Bool
+	failLookup.Store(true)
+	lookupFailure := errors.New("injected pending episode lookup failure")
+	const callbackName = "test:fail-pending-continuity-lookup"
+	require.NoError(t, db.Callback().Query().Before("gorm:query").Register(callbackName, func(tx *gorm.DB) {
+		if !failLookup.Load() || tx.Statement == nil {
+			return
+		}
+		if _, ok := tx.Statement.Model.(*models.ContinuityLoss); ok {
+			tx.AddError(lookupFailure)
+		}
+	}))
+	t.Cleanup(func() {
+		failLookup.Store(false)
+		db.Callback().Query().Remove(callbackName)
+	})
+
+	require.NoError(t, r.Slurper.Subscribe(host))
+	_ = fixture.next(t)
+	requireRetryAttempt(t, waiting, 1)
+	select {
+	case seq := <-processed:
+		t.Fatalf("event %d was processed while pending episode lookup failed", seq)
+	case <-time.After(100 * time.Millisecond):
+	}
+	failLookup.Store(false)
+	release <- struct{}{}
+	conn := fixture.next(t)
+	conn.emit(t, sourceIdentityEvent(50))
+	requireProcessedSequence(t, processed, 50)
+	require.Eventually(t, func() bool {
+		var reloaded models.ContinuityLoss
+		if err := db.First(&reloaded, loss.ID).Error; err != nil {
+			return false
+		}
+		return reloaded.FirstResumedSeq == 50
+	}, 5*time.Second, 10*time.Millisecond, "retry must bind the open episode before processing resumed events")
 }
 
 func TestClearContinuityResumeStateKeepsReplacementEpisode(t *testing.T) {

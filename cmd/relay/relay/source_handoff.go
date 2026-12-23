@@ -35,7 +35,7 @@ func enqueueSourceHandoff(tx *gorm.DB, host *models.Host, revision uint64, state
 		Columns: []clause.Column{{Name: "host_id"}},
 		DoUpdates: clause.Assignments(map[string]any{"pds": row.PDS, "source_revision": row.SourceRevision, "state": row.State,
 			"attempts": 0, "next_retry_at": row.NextRetryAt, "updated_at": time.Now().UTC()}),
-		Where: clause.Where{Exprs: []clause.Expression{gorm.Expr("source_revision <= ?", revision)}},
+		Where: clause.Where{Exprs: []clause.Expression{gorm.Expr("source_handoff.source_revision <= ?", revision)}},
 	}).Create(&row).Error
 }
 

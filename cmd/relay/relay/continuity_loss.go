@@ -277,6 +277,17 @@ type continuityResumeState struct {
 	lowest atomic.Int64
 }
 
+func (s *continuityResumeState) observeStored(seq int64) {
+	if seq <= 0 {
+		return
+	}
+	s.lk.Lock()
+	defer s.lk.Unlock()
+	if current := s.lowest.Load(); current == 0 || seq < current {
+		s.lowest.Store(seq)
+	}
+}
+
 func (r *Relay) activateContinuityEpisode(ctx context.Context, hostID uint64, loss *models.ContinuityLoss) {
 	r.markContinuityAwaitingResume(hostID, loss)
 	if loss != nil {
@@ -285,34 +296,42 @@ func (r *Relay) activateContinuityEpisode(ctx context.Context, hostID uint64, lo
 }
 
 func (r *Relay) markContinuityAwaitingResume(hostID uint64, loss *models.ContinuityLoss) {
-	if loss == nil || loss.FirstResumedSeq != 0 {
+	if loss == nil {
 		return
 	}
 	if existing, ok := r.continuityResume.Load(hostID); ok {
 		if state, ok := existing.(*continuityResumeState); ok && state.lossID == loss.ID {
+			state.observeStored(loss.FirstResumedSeq)
 			return
 		}
 	}
-	r.continuityResume.Store(hostID, &continuityResumeState{lossID: loss.ID})
+	state := &continuityResumeState{lossID: loss.ID}
+	state.lowest.Store(loss.FirstResumedSeq)
+	r.continuityResume.Store(hostID, state)
 }
 
-func (r *Relay) pendingContinuityEpisode(hostID uint64) uint64 {
+func (r *Relay) pendingContinuityEpisode(ctx context.Context, hostID uint64) (uint64, error) {
 	if r == nil || r.db == nil {
-		return 0
+		return 0, nil
 	}
 	value, ok := r.continuityResume.Load(hostID)
 	if !ok {
-		return 0
+		return 0, nil
 	}
 	state, ok := value.(*continuityResumeState)
 	if !ok || state.lossID == 0 {
-		return 0
+		return 0, nil
 	}
 	var loss models.ContinuityLoss
-	if err := r.db.Where("id = ? AND host_id = ? AND resolved_at IS NULL AND first_resumed_seq = 0", state.lossID, hostID).First(&loss).Error; err != nil {
-		return 0
+	err := r.db.WithContext(ctx).Where("id = ? AND host_id = ? AND resolved_at IS NULL", state.lossID, hostID).First(&loss).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return 0, nil
 	}
-	return loss.ID
+	if err != nil {
+		return 0, fmt.Errorf("loading pending continuity episode: %w", err)
+	}
+	state.observeStored(loss.FirstResumedSeq)
+	return loss.ID, nil
 }
 
 func (r *Relay) clearContinuityResumeState(hostID uint64, lossIDs []uint64) {
@@ -360,9 +379,6 @@ func (r *Relay) recordContinuityResumedSeq(ctx context.Context, hostID uint64, s
 	if !ok || state.lossID != episodeID {
 		return nil
 	}
-	if current := state.lowest.Load(); current != 0 && seq >= current {
-		return nil
-	}
 	state.lk.Lock()
 	defer state.lk.Unlock()
 	if current := state.lowest.Load(); current != 0 && seq >= current {
@@ -374,21 +390,43 @@ func (r *Relay) recordContinuityResumedSeq(ctx context.Context, hostID uint64, s
 	if result.Error != nil {
 		return fmt.Errorf("recording continuity resumed sequence: %w", result.Error)
 	}
-	if result.RowsAffected == 0 {
-		r.clearContinuityResumeState(hostID, []uint64{state.lossID})
+	if result.RowsAffected > 0 {
+		state.lowest.Store(seq)
 		return nil
 	}
-	state.lowest.Store(seq)
+	// A higher sequence can match no row when the stored minimum is already
+	// lower. Confirm whether the episode is still open before dropping it.
+	var loss models.ContinuityLoss
+	err := r.db.WithContext(ctx).Select("id", "first_resumed_seq", "resolved_at").
+		Where("id = ? AND host_id = ?", state.lossID, hostID).First(&loss).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		r.clearContinuityResumeStateValue(hostID, value, []uint64{state.lossID})
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("verifying continuity resumed episode: %w", err)
+	}
+	if loss.ResolvedAt != nil {
+		r.clearContinuityResumeStateValue(hostID, value, []uint64{state.lossID})
+		return nil
+	}
+	if loss.FirstResumedSeq > 0 {
+		if current := state.lowest.Load(); current == 0 || loss.FirstResumedSeq < current {
+			state.lowest.Store(loss.FirstResumedSeq)
+		}
+	}
 	return nil
 }
 
 func (r *Relay) loadPendingContinuityResumes() error {
 	var pending []models.ContinuityLoss
-	if err := r.db.Where("first_resumed_seq = 0 AND resolved_at IS NULL").Order("id ASC").Find(&pending).Error; err != nil {
+	if err := r.db.Where("resolved_at IS NULL").Order("id ASC").Find(&pending).Error; err != nil {
 		return fmt.Errorf("loading pending continuity losses: %w", err)
 	}
 	for _, loss := range pending {
-		r.continuityResume.Store(loss.HostID, &continuityResumeState{lossID: loss.ID})
+		state := &continuityResumeState{lossID: loss.ID}
+		state.lowest.Store(loss.FirstResumedSeq)
+		r.continuityResume.Store(loss.HostID, state)
 	}
 	return nil
 }

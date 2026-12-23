@@ -77,9 +77,10 @@ revision bump or handoff storm and requires one fresh covering recovery after th
 pending receipt; only the follow-up receipt resolves that episode. Disabled,
 removed, banned, and unmanaged sources record evidence without reactivation,
 revision changes, or recovery arming. If Relay cannot persist continuity-loss
-evidence, it logs and counts the failure and stops that source connection,
-reconnecting at the prior persisted cursor rather than continuing log-only, so
-the PDS can resend the signal. Current-state source recovery does not reconstruct
+evidence, it logs and counts the failure and stops that source connection;
+resumed events remain blocked on that connection, and the source reconnects from
+the last successfully processed cursor rather than continuing log-only, so the
+PDS can resend the signal. Current-state source recovery does not reconstruct
 missing raw history.
 
 ### Jetstream selected-collection archive continuity loss
