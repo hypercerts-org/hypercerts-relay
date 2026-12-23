@@ -152,9 +152,15 @@ func (r *Relay) MigrateDatabase() error {
 	if err := r.db.AutoMigrate(models.Source{}, models.RecoveryReceipt{}, models.AccountSourceObservation{}, models.SourceHandoff{}); err != nil {
 		return err
 	}
-	return r.db.Exec(`INSERT INTO source (host_id, state, revision, validation_status, recovery_required, last_operation)
+	if err := r.db.Exec(`INSERT INTO source (host_id, state, revision, validation_status, recovery_required, last_operation)
 		SELECT id, CASE WHEN status = 'banned' THEN 'disabled' ELSE 'enabled' END, 1, 'passed', true, 'migration'
-		FROM host WHERE true ON CONFLICT (host_id) DO NOTHING`).Error
+		FROM host WHERE true ON CONFLICT (host_id) DO NOTHING`).Error; err != nil {
+		return err
+	}
+	return r.db.Exec(`UPDATE host SET status = 'offline'
+		WHERE status <> 'banned' AND EXISTS (
+			SELECT 1 FROM source WHERE source.host_id = host.id AND source.state IN ('disabled', 'removed')
+		)`).Error
 }
 
 // simple check of connection to database

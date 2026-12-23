@@ -446,7 +446,11 @@ func (r *Relay) SetSourceState(ctx context.Context, hostID, expectedRevision uin
 			if result.RowsAffected != 1 {
 				return ErrSourceRevisionConflict
 			}
-			return enqueueSourceHandoff(tx, host, source.Revision+1, state)
+			if err := enqueueSourceHandoff(tx, host, source.Revision+1, state); err != nil {
+				return err
+			}
+			// hypercerts: Source lifecycle transitions leave the host offline unless a ban wins.
+			return ensureHostOfflineUnlessBanned(tx, host.ID)
 		})
 		if err != nil {
 			if errors.Is(err, ErrSourceRevisionConflict) {
@@ -458,8 +462,25 @@ func (r *Relay) SetSourceState(ctx context.Context, hostID, expectedRevision uin
 		source.Revision++
 		source.LastOperation = operation
 		source.RecoveryRequired = true
+		if host.Status != models.HostStatusBanned {
+			host.Status = models.HostStatusOffline
+		}
+	} else if state == models.SourceStateDisabled || state == models.SourceStateRemoved {
+		// hypercerts: Normalize pre-existing rows or a stale automatic write durably.
+		if err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			return ensureHostOfflineUnlessBanned(tx, host.ID)
+		}); err != nil {
+			return nil, fmt.Errorf("saving source state: %w", err)
+		}
+		if host.Status != models.HostStatusBanned {
+			host.Status = models.HostStatusOffline
+		}
 	}
 
+	host, err = r.GetHostByID(ctx, source.HostID)
+	if err != nil {
+		return nil, err
+	}
 	view, viewErr := r.sourceViewLocked(ctx, source, host)
 	if viewErr != nil {
 		return nil, viewErr
@@ -984,7 +1005,7 @@ func (r *Relay) SetSourceBlocked(ctx context.Context, hostname string, blocked b
 	if err != nil {
 		return err
 	}
-	state, status := models.SourceStateEnabled, models.HostStatusActive
+	state, status := models.SourceStateEnabled, models.HostStatusOffline
 	if blocked {
 		state, status = models.SourceStateDisabled, models.HostStatusBanned
 	} else {
@@ -1001,14 +1022,25 @@ func (r *Relay) SetSourceBlocked(ctx context.Context, hostname string, blocked b
 	}
 	if source.State == state && host.Status == status {
 		if !blocked {
-			return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			if err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 				return enqueueSourceHandoff(tx, host, source.Revision, state)
-			})
+			}); err != nil {
+				return err
+			}
+		}
+		return r.reconcileSourceLocked(ctx, source, host)
+	}
+	if !blocked && source.State == models.SourceStateEnabled && host.Status != models.HostStatusBanned {
+		// hypercerts: Repeated unblock preserves a live runtime status and only restores the handoff.
+		if err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			return enqueueSourceHandoff(tx, host, source.Revision, state)
+		}); err != nil {
+			return err
 		}
 		return r.reconcileSourceLocked(ctx, source, host)
 	}
 	err = r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if err := tx.Model(&models.Host{}).Where("id = ?", host.ID).Update("status", status).Error; err != nil {
+		if err := tx.Model(&models.Host{}).Where("id = ?", host.ID).UpdateColumn("status", status).Error; err != nil {
 			return err
 		}
 		result := tx.Model(&models.Source{}).Where("host_id = ? AND revision = ?", host.ID, source.Revision).Updates(map[string]any{
@@ -1028,6 +1060,12 @@ func (r *Relay) SetSourceBlocked(ctx context.Context, hostname string, blocked b
 	source.State, host.Status = state, status
 	source.Revision++
 	return r.reconcileSourceLocked(ctx, source, host)
+}
+
+// ensureHostOfflineUnlessBanned keeps a disabled or removed source's host offline while preserving bans.
+func ensureHostOfflineUnlessBanned(tx *gorm.DB, hostID uint64) error {
+	return tx.Model(&models.Host{}).Where("id = ? AND status <> ?", hostID, models.HostStatusBanned).
+		UpdateColumn("status", models.HostStatusOffline).Error
 }
 
 func sourcePageLimit(limit int) int {

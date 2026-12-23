@@ -30,6 +30,9 @@ func (r *Relay) GetHost(ctx context.Context, hostname string) (*models.Host, err
 		return nil, ErrHostNotFound
 	}
 
+	if err := r.applyEffectiveHostStatuses(ctx, []*models.Host{&host}); err != nil {
+		return nil, err
+	}
 	return &host, nil
 }
 
@@ -50,7 +53,40 @@ func (r *Relay) GetHostByID(ctx context.Context, hostID uint64) (*models.Host, e
 		return nil, ErrHostNotFound
 	}
 
+	if err := r.applyEffectiveHostStatuses(ctx, []*models.Host{&host}); err != nil {
+		return nil, err
+	}
+
 	return &host, nil
+}
+
+// applyEffectiveHostStatuses keeps public reads from reporting active hosts for
+// disabled or removed sources, including rows written before this deploy. Bans win.
+func (r *Relay) applyEffectiveHostStatuses(ctx context.Context, hosts []*models.Host) error {
+	if len(hosts) == 0 {
+		return nil
+	}
+	var rows []models.Source
+	query := r.db.WithContext(ctx).Select("host_id", "state").
+		Where("state IN ?", []models.SourceState{models.SourceStateDisabled, models.SourceStateRemoved})
+	if len(hosts) == 1 {
+		query = query.Where("host_id = ?", hosts[0].ID)
+	} else {
+		query = query.Where("host_id BETWEEN ? AND ?", hosts[0].ID, hosts[len(hosts)-1].ID)
+	}
+	if err := query.Find(&rows).Error; err != nil {
+		return err
+	}
+	disabled := make(map[uint64]struct{}, len(rows))
+	for _, row := range rows {
+		disabled[row.HostID] = struct{}{}
+	}
+	for _, host := range hosts {
+		if _, ok := disabled[host.ID]; ok && host.Status != models.HostStatusBanned {
+			host.Status = models.HostStatusOffline
+		}
+	}
+	return nil
 }
 
 // If `everActive` flag is true, then only hosts which have ever had a message received (seq > 0) are returned.
@@ -68,6 +104,9 @@ func (r *Relay) ListHosts(ctx context.Context, cursor int64, limit int, everActi
 	if err := r.db.WithContext(ctx).Model(&models.Host{}).Where(clause, cursor).Order("id").Limit(limit).Find(&hosts).Error; err != nil {
 		return nil, err
 	}
+	if err := r.applyEffectiveHostStatuses(ctx, hosts); err != nil {
+		return nil, err
+	}
 	return hosts, nil
 }
 
@@ -75,15 +114,29 @@ func (r *Relay) UpdateHostStatus(ctx context.Context, hostID uint64, status mode
 	r.sourcesLk.Lock()
 	defer r.sourcesLk.Unlock()
 
-	// hypercerts: Security bans also survive source-policy restarts.
+	// hypercerts: Automatic runtime status writes cannot override bans or source policy.
 	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if status == models.HostStatusBanned {
+		switch status {
+		case models.HostStatusBanned:
 			if err := tx.Model(&models.Source{}).Where("host_id = ? AND state = ?", hostID, models.SourceStateEnabled).
 				Updates(map[string]any{"state": models.SourceStateDisabled, "revision": gorm.Expr("revision + 1"), "last_operation": "ban", "recovery_required": true}).Error; err != nil {
 				return err
 			}
+			return tx.Model(models.Host{}).Where("id = ?", hostID).UpdateColumn("status", status).Error
+		case models.HostStatusOffline:
+			return tx.Model(models.Host{}).Where("id = ? AND status <> ?", hostID, models.HostStatusBanned).
+				UpdateColumn("status", status).Error
+		case models.HostStatusIdle:
+			return tx.Model(models.Host{}).Where("id = ? AND status <> ?", hostID, models.HostStatusBanned).
+				UpdateColumn("status", gorm.Expr(`CASE WHEN EXISTS (SELECT 1 FROM source WHERE source.host_id = host.id AND source.state = ? AND source.validation_status = ?) THEN ? ELSE ? END`,
+					models.SourceStateEnabled, models.SourceValidationPassed, models.HostStatusIdle, models.HostStatusOffline)).Error
+		case models.HostStatusActive, models.HostStatusThrottled:
+			return tx.Model(models.Host{}).Where("id = ? AND status <> ?", hostID, models.HostStatusBanned).
+				Where("EXISTS (SELECT 1 FROM source WHERE source.host_id = host.id AND source.state = ? AND source.validation_status = ?)", models.SourceStateEnabled, models.SourceValidationPassed).
+				UpdateColumn("status", status).Error
+		default:
+			return fmt.Errorf("unsupported host status %q", status)
 		}
-		return tx.Model(models.Host{}).Where("id = ?", hostID).Update("status", status).Error
 	})
 }
 
@@ -122,13 +175,20 @@ func (r *Relay) UpdateHostAccountLimit(ctx context.Context, hostID uint64, accou
 }
 
 // hypercerts: Save cursors atomically without changing source policy or reducing saved progress.
+// An advancing cursor promotes an offline host only while its managed source is enabled and validated.
 func (r *Relay) PersistHostCursors(ctx context.Context, cursors *[]HostCursor) error {
 	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		for _, cur := range *cursors {
 			if cur.LastSeq <= 0 {
 				continue
 			}
-			if err := tx.Model(models.Host{}).Where("id = ? AND last_seq < ?", cur.HostID, cur.LastSeq).UpdateColumn("last_seq", cur.LastSeq).Error; err != nil {
+			if err := tx.Model(models.Host{}).
+				Where("id = ? AND last_seq < ?", cur.HostID, cur.LastSeq).
+				UpdateColumns(map[string]any{
+					"last_seq": cur.LastSeq,
+					"status": gorm.Expr(`CASE WHEN status = ? AND EXISTS (SELECT 1 FROM source WHERE source.host_id = host.id AND source.state = ? AND source.validation_status = ?) THEN ? ELSE status END`,
+						models.HostStatusOffline, models.SourceStateEnabled, models.SourceValidationPassed, models.HostStatusActive),
+				}).Error; err != nil {
 				return fmt.Errorf("persisting host cursor: %w", err)
 			}
 		}

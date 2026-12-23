@@ -326,3 +326,118 @@ func TestRequestCrawlRejectsPlaintextRegardlessOfPrivilegeOrFlag(t *testing.T) {
 		}
 	}
 }
+
+func TestPublicHostStatusNeverReportsActiveForDisabledOrRemovedSources(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open("file:"+t.Name()+"?mode=memory&cache=shared"), &gorm.Config{})
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, sqlDB.Close()) })
+	require.NoError(t, db.AutoMigrate(&models.Host{}, &models.Source{}))
+
+	seed := func(hostname string, status models.HostStatus, state models.SourceState) {
+		host := &models.Host{Hostname: hostname, Status: status, LastSeq: 10}
+		require.NoError(t, db.Create(host).Error)
+		require.NoError(t, db.Create(&models.Source{
+			HostID:           host.ID,
+			State:            state,
+			Revision:         1,
+			ValidationStatus: models.SourceValidationPassed,
+			RecoveryRequired: true,
+		}).Error)
+	}
+	seed("disabled-existing.example", models.HostStatusActive, models.SourceStateDisabled)
+	seed("removed-existing.example", models.HostStatusIdle, models.SourceStateRemoved)
+	seed("banned-existing.example", models.HostStatusBanned, models.SourceStateDisabled)
+	seed("enabled-existing.example", models.HostStatusActive, models.SourceStateEnabled)
+
+	r, err := relay.NewRelay(db, nil, nil, nil)
+	require.NoError(t, err)
+	slurper := r.Slurper
+	r.Slurper = nil
+	t.Cleanup(func() { require.NoError(t, slurper.Shutdown()) })
+	svc, err := NewService(r, DefaultServiceConfig())
+	require.NoError(t, err)
+
+	// Rows written directly after startup must still never read back active.
+	seed("disabled-stale.example", models.HostStatusActive, models.SourceStateDisabled)
+	seed("removed-stale.example", models.HostStatusIdle, models.SourceStateRemoved)
+
+	want := map[string]string{
+		"disabled-existing.example": "offline",
+		"removed-existing.example":  "offline",
+		"banned-existing.example":   "banned",
+		"enabled-existing.example":  "active",
+		"disabled-stale.example":    "offline",
+		"removed-stale.example":     "offline",
+	}
+
+	e := echo.New()
+	listReq := httptest.NewRequest(http.MethodGet, "/xrpc/com.atproto.sync.listHosts", nil)
+	listOut, err := svc.handleComAtprotoSyncListHosts(e.NewContext(listReq, httptest.NewRecorder()), 0, 100)
+	require.NoError(t, err)
+	require.Len(t, listOut.Hosts, len(want))
+	for _, host := range listOut.Hosts {
+		require.NotNil(t, host.Status)
+		require.Equal(t, want[host.Hostname], *host.Status, host.Hostname)
+	}
+
+	for hostname, status := range want {
+		getReq := httptest.NewRequest(http.MethodGet, "/xrpc/com.atproto.sync.getHostStatus", nil)
+		getOut, err := svc.handleComAtprotoSyncGetHostStatus(e.NewContext(getReq, httptest.NewRecorder()), hostname)
+		require.NoError(t, err, hostname)
+		require.NotNil(t, getOut.Status)
+		require.Equal(t, status, *getOut.Status, hostname)
+	}
+}
+
+func TestAdminBlockAndUnblockHandlersPreserveBanAndOfflineRecovery(t *testing.T) {
+	ctx := context.Background()
+	svc, r, db := newSourceHandlerService(t)
+	r.HostChecker = &countingHostChecker{}
+
+	view, err := r.AddSource(ctx, "https://admin-block.example")
+	require.NoError(t, err)
+	validated, err := r.ValidateSource(ctx, view.HostID, view.Revision)
+	require.NoError(t, err)
+	require.Equal(t, models.SourceValidationPassed, validated.Validation.Status)
+
+	invoke := func(handler echo.HandlerFunc) *httptest.ResponseRecorder {
+		e := echo.New()
+		req := httptest.NewRequest(http.MethodPost, "/admin/pds/block?host=admin-block.example", nil)
+		rec := httptest.NewRecorder()
+		require.NoError(t, handler(e.NewContext(req, rec)))
+		return rec
+	}
+
+	require.Equal(t, http.StatusOK, invoke(svc.handleBlockHost).Code)
+	host, err := r.GetHost(ctx, "admin-block.example")
+	require.NoError(t, err)
+	require.Equal(t, models.HostStatusBanned, host.Status)
+	var source models.Source
+	require.NoError(t, db.Where("host_id = ?", host.ID).First(&source).Error)
+	require.Equal(t, models.SourceStateDisabled, source.State)
+	require.Equal(t, validated.Revision+1, source.Revision)
+
+	// Stale automatic status writes cannot clear the explicit ban.
+	require.NoError(t, r.UpdateHostStatus(ctx, host.ID, models.HostStatusOffline))
+	require.NoError(t, r.UpdateHostStatus(ctx, host.ID, models.HostStatusIdle))
+	host, err = r.GetHost(ctx, "admin-block.example")
+	require.NoError(t, err)
+	require.Equal(t, models.HostStatusBanned, host.Status)
+
+	require.Equal(t, http.StatusOK, invoke(svc.handleUnblockHost).Code)
+	host, err = r.GetHost(ctx, "admin-block.example")
+	require.NoError(t, err)
+	require.Equal(t, models.HostStatusOffline, host.Status)
+	require.NoError(t, db.Where("host_id = ?", host.ID).First(&source).Error)
+	require.Equal(t, models.SourceStateEnabled, source.State)
+	require.Equal(t, validated.Revision+2, source.Revision)
+
+	// Unblocking re-enables acquisition but only cursor progress activates the host.
+	require.NoError(t, r.PersistHostCursors(ctx, &[]relay.HostCursor{{HostID: host.ID, LastSeq: 5}}))
+	host, err = r.GetHost(ctx, "admin-block.example")
+	require.NoError(t, err)
+	require.Equal(t, models.HostStatusActive, host.Status)
+	require.Equal(t, int64(5), host.LastSeq)
+}

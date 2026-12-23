@@ -17,7 +17,7 @@ func testRelayWithHostDB(t *testing.T) (*Relay, *gorm.DB) {
 	t.Helper()
 	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
 	require.NoError(t, err)
-	require.NoError(t, db.AutoMigrate(&models.Host{}))
+	require.NoError(t, db.AutoMigrate(&models.Host{}, &models.Source{}))
 	return &Relay{db: db}, db
 }
 
