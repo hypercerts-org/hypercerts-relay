@@ -27,8 +27,10 @@ type Relay struct {
 	HostChecker HostChecker
 	Config      RelayConfig
 	// hypercerts: Serialize each account across source connections during migration.
-	eventLocks    [256]sync.Mutex
-	sourcesLk     sync.Mutex
+	eventLocks [256]sync.Mutex
+	sourcesLk  sync.Mutex
+	// hypercerts: Serialize continuity-loss bookkeeping with recovery receipts
+	// without holding sourcesLk across source shutdown.
 	recoveryLk    sync.Mutex
 	publicChecks  map[uint64]struct{}
 	publicCheckLk sync.Mutex
@@ -110,6 +112,7 @@ func NewRelay(db *gorm.DB, evtman *eventmgr.EventManager, dir identity.Directory
 	if err := r.MigrateDatabase(); err != nil {
 		return nil, err
 	}
+	// hypercerts: Restore open continuity-loss episodes before connections bind resumed sequences.
 	if err := r.loadPendingContinuityResumes(); err != nil {
 		return nil, err
 	}
@@ -127,6 +130,7 @@ func NewRelay(db *gorm.DB, evtman *eventmgr.EventManager, dir identity.Directory
 	// register callbacks to persist cursors and host state in database
 	slurpConfig.PersistCursorCallback = r.PersistHostCursors
 	slurpConfig.PersistHostStatusCallback = r.UpdateHostStatus
+	// hypercerts: Wire durable continuity-loss recording and restored episode binding into the Slurper.
 	slurpConfig.ContinuityLossCallback = r.handleContinuityLoss
 	slurpConfig.ResolvePendingContinuityEpisode = r.pendingContinuityEpisode
 

@@ -631,6 +631,7 @@ func (s *Slurper) handleConnection(ctx context.Context, conn *websocket.Conn, su
 			default:
 				return fmt.Errorf("error frame: %s: %s", evt.Error, evt.Message)
 			}
+		// hypercerts: turn upstream OutdatedCursor advisories into durable continuity-loss evidence while continuing ingestion.
 		case xev.RepoInfo != nil:
 			info := xev.RepoInfo
 			message := ""
