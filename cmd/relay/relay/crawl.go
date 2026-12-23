@@ -151,6 +151,7 @@ func (r *Relay) finalizePublicSourceCheck(hostID uint64, hostname string, revisi
 		if result.RowsAffected != 1 {
 			return ErrSourceRevisionConflict
 		}
+		// hypercerts: carry open continuity-loss evidence to the revision this validation produces.
 		if status == models.SourceValidationPassed {
 			if err := carryOpenContinuityLoss(tx, source.HostID, updatedRevision, source.RecoveryPolicyRevision); err != nil {
 				return err

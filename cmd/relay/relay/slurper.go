@@ -591,6 +591,8 @@ func (s *Slurper) handleConnection(ctx context.Context, conn *websocket.Conn, su
 
 	barrier := &infoBarrier{}
 	eventEpisodes := &sync.Map{}
+	// hypercerts: bind resumed-sequence evidence and durable OutdatedCursor
+	// handling to upstream stream callbacks without changing normal events.
 	handleEvent := func(eventCtx context.Context, xev *stream.XRPCStreamEvent) error {
 		switch {
 		case xev.RepoCommit != nil:
