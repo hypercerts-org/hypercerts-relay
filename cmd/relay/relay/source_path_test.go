@@ -126,7 +126,7 @@ func TestSourceHandlerFailurePreservesCursor(t *testing.T) {
 			sub.LastSeq.Store(10)
 			result := make(chan error, 1)
 			go func() {
-				_, _, err := s.handleConnection(ctx, conn, sub)
+				_, _, err := s.handleConnection(ctx, conn, sub, sub.LastSeq.Load())
 				result <- err
 			}()
 			did := "did:plc:abcdefghijklmnopqrstuvwx"
@@ -207,6 +207,63 @@ func TestSourceReconnectUsesSuccessfulCursor(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("source event was not retried")
 	}
+}
+
+func TestSourceProgressCursorPersistSurvivesConcurrentStop(t *testing.T) {
+	fixture := newSourceFixture(t)
+	r, _, processed := newSourceLifecycleRelay(t)
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	t.Cleanup(func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	})
+	var blocked atomic.Bool
+	var canceled atomic.Int32
+	r.Slurper.Config.PersistCursorCallback = func(ctx context.Context, cursors *[]HostCursor) error {
+		if blocked.CompareAndSwap(false, true) {
+			close(entered)
+			<-release
+		}
+		if ctx.Err() != nil {
+			canceled.Add(1)
+		}
+		return r.PersistHostCursors(ctx, cursors)
+	}
+	_, conn := addConnectedSourceAtCursor(t, r, fixture, 10)
+	conn.emit(t, sourceIdentityEvent(50))
+	requireProcessedSequence(t, processed, 50)
+	var sub *Subscription
+	require.Eventually(t, func() bool {
+		r.Slurper.subsLk.Lock()
+		sub = r.Slurper.subs[fixture.host]
+		r.Slurper.subsLk.Unlock()
+		if sub == nil {
+			return false
+		}
+		sub.UpdateSeq()
+		return sub.LastSeq.Load() == 50
+	}, 5*time.Second, time.Millisecond)
+	require.NoError(t, conn.conn.Close())
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("progress cursor persistence did not start")
+	}
+	stopDone := make(chan error, 1)
+	go func() { stopDone <- r.Slurper.StopSource(context.Background(), fixture.host) }()
+	require.Eventually(t, func() bool { return sub.ctx.Err() != nil }, 5*time.Second, time.Millisecond)
+	close(release)
+	select {
+	case err := <-stopDone:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("StopSource did not finish")
+	}
+	require.Zero(t, canceled.Load(), "in-flight cursor persistence must not use a canceled subscription context")
 }
 
 func TestSourceShutdownFlushesCursorWithoutCancelledWrite(t *testing.T) {

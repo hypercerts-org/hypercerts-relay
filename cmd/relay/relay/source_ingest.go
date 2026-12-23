@@ -10,6 +10,12 @@ import (
 )
 
 func (r *Relay) processSourceEvent(ctx context.Context, evt *stream.XRPCStreamEvent, hostname string, hostID uint64) error {
+	// hypercerts: Capture the first resumed position once an OutdatedCursor gap is durable.
+	if seq := evt.Sequence(); seq > 0 {
+		if err := r.recordContinuityResumedSeq(ctx, hostID, seq); err != nil {
+			return err
+		}
+	}
 	var did string
 	switch {
 	case evt.RepoCommit != nil:

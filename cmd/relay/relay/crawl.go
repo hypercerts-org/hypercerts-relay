@@ -152,7 +152,13 @@ func (r *Relay) finalizePublicSourceCheck(hostID uint64, hostname string, revisi
 			return ErrSourceRevisionConflict
 		}
 		if status == models.SourceValidationPassed {
+			if err := carryOpenContinuityLoss(tx, source.HostID, updatedRevision, source.RecoveryPolicyRevision); err != nil {
+				return err
+			}
 			return enqueueSourceHandoff(tx, host, updatedRevision, models.SourceStateEnabled)
+		}
+		if err := carryOpenContinuityLoss(tx, source.HostID, updatedRevision, source.RecoveryPolicyRevision); err != nil {
+			return err
 		}
 		return enqueueSourceHandoff(tx, host, updatedRevision, models.SourceStateDisabled)
 	})

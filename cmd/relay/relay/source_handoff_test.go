@@ -14,6 +14,23 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestEnqueueSourceHandoffDoesNotRegressRevision(t *testing.T) {
+	r, db := newSourceRelay(t)
+	host := &models.Host{Hostname: "handoff-order.example.com"}
+	require.NoError(t, db.Create(host))
+	require.NoError(t, db.Transaction(func(tx *gorm.DB) error {
+		return enqueueSourceHandoff(tx, host, 5, models.SourceStateEnabled)
+	}))
+	require.NoError(t, db.Transaction(func(tx *gorm.DB) error {
+		return enqueueSourceHandoff(tx, host, 4, models.SourceStateEnabled)
+	}))
+	var rows []models.SourceHandoff
+	require.NoError(t, r.db.Where("host_id = ?", host.ID).Find(&rows).Error)
+	require.Len(t, rows, 1)
+	require.Equal(t, uint64(5), rows[0].SourceRevision)
+	require.Equal(t, string(models.SourceStateEnabled), rows[0].State)
+}
+
 func TestSourceHandoffAcknowledgmentContracts(t *testing.T) {
 	valid := `{"id":"job-1","pds":"https://handoff.example.com","sourceRevision":3,"state":"pending","reason":"source_added","policyRevision":1,"policy":{"revision":1}}`
 	cases := []struct {

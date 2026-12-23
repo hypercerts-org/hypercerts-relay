@@ -35,6 +35,7 @@ func newSourceRelay(t *testing.T) (*Relay, sourceTestDB) {
 		&models.Account{},
 		&models.AccountSourceObservation{},
 		&models.SourceHandoff{},
+		&models.ContinuityLoss{},
 	))
 	r.Config = *DefaultRelayConfig()
 	r.HostChecker = NewMockHostChecker()

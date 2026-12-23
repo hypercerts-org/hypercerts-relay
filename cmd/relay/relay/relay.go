@@ -29,10 +29,13 @@ type Relay struct {
 	// hypercerts: Serialize each account across source connections during migration.
 	eventLocks    [256]sync.Mutex
 	sourcesLk     sync.Mutex
+	recoveryLk    sync.Mutex
 	publicChecks  map[uint64]struct{}
 	publicCheckLk sync.Mutex
 	rates         *ratePolicies // hypercerts: Durable source/global event admission policy.
 	admission     rateAdmissionState
+	// hypercerts: Host IDs with an open continuity-loss episode awaiting the lowest resumed sequence.
+	continuityResume sync.Map
 
 	// Management of Socket Consumers
 	consumersLk    sync.RWMutex
@@ -107,6 +110,9 @@ func NewRelay(db *gorm.DB, evtman *eventmgr.EventManager, dir identity.Directory
 	if err := r.MigrateDatabase(); err != nil {
 		return nil, err
 	}
+	if err := r.loadPendingContinuityResumes(); err != nil {
+		return nil, err
+	}
 
 	// hypercerts: Restore applied policies before any source socket starts.
 	if err := r.loadRatePolicies(); err != nil {
@@ -121,6 +127,8 @@ func NewRelay(db *gorm.DB, evtman *eventmgr.EventManager, dir identity.Directory
 	// register callbacks to persist cursors and host state in database
 	slurpConfig.PersistCursorCallback = r.PersistHostCursors
 	slurpConfig.PersistHostStatusCallback = r.UpdateHostStatus
+	slurpConfig.ContinuityLossCallback = r.handleContinuityLoss
+	slurpConfig.ResolvePendingContinuityEpisode = r.pendingContinuityEpisode
 
 	s, err := NewSlurper(r.processSourceEvent, slurpConfig)
 	if err != nil {
@@ -149,7 +157,7 @@ func (r *Relay) MigrateDatabase() error {
 		return err
 	}
 	// hypercerts: Preserve source policy and the cross-service completion boundary separately from runtime host status.
-	if err := r.db.AutoMigrate(models.Source{}, models.RecoveryReceipt{}, models.AccountSourceObservation{}, models.SourceHandoff{}); err != nil {
+	if err := r.db.AutoMigrate(models.Source{}, models.RecoveryReceipt{}, models.AccountSourceObservation{}, models.SourceHandoff{}, models.ContinuityLoss{}); err != nil {
 		return err
 	}
 	return r.db.Exec(`INSERT INTO source (host_id, state, revision, validation_status, recovery_required, last_operation)

@@ -30,11 +30,16 @@ an assumed successful mutation.
 
 ## Cross-service boundaries
 
-A Relay source remains recovery-required until a matching successful Jetstream
-job crosses the durable receipt boundary defined by [TECH-637](https://linear.app/hypercerts/issue/TECH-637/persist-cross-service-recovery-receipts-for-admitted-pdss).
+A Relay source can require recovery from source lifecycle changes or from an
+upstream continuity-loss (`OutdatedCursor`) notice, and remains recovery-required
+until a matching successful Jetstream job crosses the durable receipt boundary
+defined by [TECH-637](https://linear.app/hypercerts/issue/TECH-637/persist-cross-service-recovery-receipts-for-admitted-pdss).
 The receipt is keyed by admitted PDS, Relay source revision, Jetstream policy
-revision, job ID and durable completion boundary, so a lifecycle change cannot
-be acknowledged by earlier work.
+revision, job ID and durable completion boundary, and clears or resolves only the
+exact covering source/policy revision and continuity-loss episode. A notice
+observed while recovery is already pending requires one fresh covering recovery
+after the pending receipt, so an earlier receipt cannot clear or resolve the
+newer episode. A lifecycle change cannot be acknowledged by earlier work.
 Removing a PDS stops future acquisition and dependent work; it does not purge
 already retained Jetstream archive data. An admitted migration target requires an explicit
 Jetstream current-state job and does not restore unavailable history.

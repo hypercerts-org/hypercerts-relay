@@ -41,11 +41,13 @@ The Go adapter on `relay.Relay` separates durable desired state from connection 
 | `AddSource(ctx, origin)` | Register an origin with pending validation. Do not connect until validation passes. Repeated registration preserves disabled state and the stored TLS scheme. |
 | `ValidateSource(ctx, hostID, revision)` | Check the stored origin, persist a bounded result, then reconcile its connection. No insecure fallback. |
 | `SetSourceState(ctx, hostID, revision, state)` | Enable, disable, or remove acquisition. Stop waits for processing and cursor persistence. Removal retains host, account, rejection, and replay data. |
-| `ListSources(ctx, afterHostID, limit)` | Page through all sources, including quiet sources. Report desired/runtime state, validation, revision, durable cursor, and account quota. |
+| `ListSources(ctx, afterHostID, limit)` | Page through all sources, including quiet sources. Report desired/runtime state, validation, revision, recovery requirement, durable cursor, account quota, handoff state, and the latest bounded `ContinuityLoss` evidence (source/policy revision, requested cursor, first resumed sequence, notice count, follow-up requirement, observed/resolved times, and bounded notice text). |
 | `ListSourceAccounts(ctx, hostID, afterDID, limit)` | Page through source observations, current resolved hosts, account placement, quota exclusions, and incomplete/unknown target coverage. |
 | `ListRejectedEvents(ctx, afterID, limit)` | Page through non-payload rejection outcomes and their verification policy revisions. |
 
 Pages default to 100 entries and cap at 1,000. State and validation changes require the current revision; an immediate identical retry is idempotent. A stale conflicting request must refresh its revision.
+
+An upstream `OutdatedCursor` notice for an enabled source persists bounded continuity-loss evidence and bumps the source revision once with `last_operation=continuity_loss` to arm one current-state recovery handoff. Repeated notices while recovery is pending coalesce without an immediate revision bump or handoff storm and require one fresh covering recovery after the pending receipt; only that follow-up receipt resolves the episode. Disabled, removed, banned, and unmanaged sources record evidence without reactivation, revision changes, or recovery arming. The latest bounded evidence is exposed as `ContinuityLoss` on the private source view and survives restart. See [docs/contracts/jobs.md](docs/contracts/jobs.md) and the [upgrade and restore runbook](docs/upgrade-restore.md).
 
 Startup creates `source` and `account_source_observation` tables. Existing host rows become admitted sources; existing bans become disabled sources. Subsequent migrations preserve managed policy. Back up the database and event store together before upgrading. Restart reconnects only enabled, validated, non-banned sources from their saved cursors, including quiet or previously unavailable sources.
 

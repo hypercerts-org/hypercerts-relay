@@ -7,6 +7,20 @@ reconciliation, checkpoints and current-state coverage. Relay source admission
 and lifecycle remain Relay-owned. A [TECH-637 recovery receipt](https://linear.app/hypercerts/issue/TECH-637/persist-cross-service-recovery-receipts-for-admitted-pdss)
 must bridge those owners before Relay clears a source recovery requirement.
 
+When Relay receives an upstream `OutdatedCursor` notice for an enabled source,
+it durably records bounded continuity-loss evidence and arms at most one source
+recovery at the next source revision with a source handoff. Repeated notices
+while recovery is pending coalesce into the open continuity-loss episode without
+an immediate revision bump or additional handoff, and mark that the pending
+recovery cannot be assumed to cover the newer loss. A matching receipt records
+its completion, then arms exactly one fresh covering recovery at the next source
+revision; only that follow-up receipt resolves the episode for its exact source
+and policy revision. Disabled, removed, and banned sources record evidence
+without reactivation or recovery work, and unmanaged sources record evidence
+without arming or creating source policy. The private source view exposes the
+latest bounded episode: requested cursor, first resumed sequence, notice count,
+follow-up requirement, and resolution time.
+
 Before Jetstream commits a changed collection policy, its executor first
 advances Relay's durable expected policy revision for every enabled source over
 the private control seam. Relay atomically records that revision and re-arms

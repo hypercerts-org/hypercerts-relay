@@ -67,6 +67,24 @@ type SourceView struct {
 	LastDurableCursor int64
 	AccountQuota      SourceAccountQuota
 	Handoff           *models.SourceHandoff
+	ContinuityLoss    *ContinuityLossView
+}
+
+// ContinuityLossView reports the latest durable upstream continuity-loss evidence
+// for a source. Notice text is bounded and never carries event payloads.
+type ContinuityLossView struct {
+	ID               uint64
+	PDS              string
+	SourceRevision   uint64
+	PolicyRevision   uint64
+	RequestedCursor  int64
+	ObservedAt       time.Time
+	LastObservedAt   time.Time
+	Notice           string
+	NoticeCount      uint64
+	FollowupRequired bool
+	FirstResumedSeq  int64
+	ResolvedAt       *time.Time
 }
 
 type SourcePage struct {
@@ -340,7 +358,13 @@ func (r *Relay) finalizeSourceValidation(hostID, revision uint64, status models.
 			return ErrSourceRevisionConflict
 		}
 		if status == models.SourceValidationPassed {
+			if err := carryOpenContinuityLoss(tx, source.HostID, updatedRevision, source.RecoveryPolicyRevision); err != nil {
+				return err
+			}
 			return enqueueSourceHandoff(tx, host, updatedRevision, models.SourceStateEnabled)
+		}
+		if err := carryOpenContinuityLoss(tx, source.HostID, updatedRevision, source.RecoveryPolicyRevision); err != nil {
+			return err
 		}
 		return enqueueSourceHandoff(tx, host, updatedRevision, models.SourceStateDisabled)
 	})
@@ -446,6 +470,9 @@ func (r *Relay) SetSourceState(ctx context.Context, hostID, expectedRevision uin
 			if result.RowsAffected != 1 {
 				return ErrSourceRevisionConflict
 			}
+			if err := carryOpenContinuityLoss(tx, source.HostID, source.Revision+1, source.RecoveryPolicyRevision); err != nil {
+				return err
+			}
 			return enqueueSourceHandoff(tx, host, source.Revision+1, state)
 		})
 		if err != nil {
@@ -489,6 +516,8 @@ func (r *Relay) AcknowledgeSourceRecovery(ctx context.Context, input RecoveryRec
 
 	r.sourcesLk.Lock()
 	defer r.sourcesLk.Unlock()
+	r.recoveryLk.Lock()
+	defer r.recoveryLk.Unlock()
 
 	var host models.Host
 	if err := r.db.WithContext(ctx).Where(sourceHostnamePredicate, hostname).First(&host).Error; err != nil {
@@ -516,9 +545,59 @@ func (r *Relay) AcknowledgeSourceRecovery(ctx context.Context, input RecoveryRec
 		JobID:           input.JobID,
 		DurableBoundary: input.DurableBoundary,
 	}
+	updatedRevision := source.Revision
+	recoveryRequired := false
+	var resolvedLossIDs []uint64
 	if err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&receipt).Error; err != nil {
 			return fmt.Errorf("saving recovery receipt: %w", err)
+		}
+		var matching []models.ContinuityLoss
+		if err := tx.Where("host_id = ? AND resolved_at IS NULL AND source_revision = ? AND policy_revision = ?",
+			source.HostID, source.Revision, source.RecoveryPolicyRevision).
+			Order("id ASC").Find(&matching).Error; err != nil {
+			return fmt.Errorf("loading matching continuity loss: %w", err)
+		}
+		followupRequired := false
+		for _, loss := range matching {
+			if loss.FollowupRequired {
+				followupRequired = true
+				break
+			}
+		}
+		if followupRequired {
+			// A continuity loss observed while this recovery was pending is not
+			// proven covered by this receipt. Record the completed receipt and
+			// arm exactly one fresh recovery for the newer episode.
+			nextRevision := source.Revision + 1
+			result := tx.Model(&models.Source{}).
+				Where("host_id = ? AND revision = ? AND state = ?", source.HostID, source.Revision, models.SourceStateEnabled).
+				Updates(map[string]any{
+					"recovery_required": true,
+					"revision":          nextRevision,
+					"last_operation":    "continuity_loss",
+				})
+			if result.Error != nil {
+				return fmt.Errorf("arming follow-up source recovery: %w", result.Error)
+			}
+			if result.RowsAffected != 1 {
+				return ErrRecoveryReceiptConflict
+			}
+			if err := tx.Model(&models.ContinuityLoss{}).
+				Where("host_id = ? AND resolved_at IS NULL AND source_revision = ? AND policy_revision = ?", source.HostID, source.Revision, source.RecoveryPolicyRevision).
+				Updates(map[string]any{
+					"source_revision":   nextRevision,
+					"policy_revision":   source.RecoveryPolicyRevision,
+					"followup_required": false,
+				}).Error; err != nil {
+				return fmt.Errorf("renewing continuity loss: %w", err)
+			}
+			if err := enqueueSourceHandoff(tx, sourceHost, nextRevision, source.State); err != nil {
+				return fmt.Errorf("queuing follow-up source handoff: %w", err)
+			}
+			updatedRevision = nextRevision
+			recoveryRequired = true
+			return nil
 		}
 		// The source lock protects this process's lifecycle transitions. The
 		// revision predicate protects the durable state as well, so a stale
@@ -532,11 +611,27 @@ func (r *Relay) AcknowledgeSourceRecovery(ctx context.Context, input RecoveryRec
 		if result.RowsAffected != 1 {
 			return ErrRecoveryReceiptConflict
 		}
+		// Resolve only evidence attached to this exact source/policy revision.
+		// Older or differently-revisioned open evidence remains visible.
+		if len(matching) > 0 {
+			if err := tx.Model(&models.ContinuityLoss{}).
+				Where("host_id = ? AND resolved_at IS NULL AND source_revision = ? AND policy_revision = ?", source.HostID, source.Revision, source.RecoveryPolicyRevision).
+				Update("resolved_at", time.Now().UTC()).Error; err != nil {
+				return fmt.Errorf("resolving continuity loss: %w", err)
+			}
+			resolvedLossIDs = make([]uint64, 0, len(matching))
+			for _, loss := range matching {
+				resolvedLossIDs = append(resolvedLossIDs, loss.ID)
+			}
+		}
+		recoveryRequired = false
 		return nil
 	}); err != nil {
 		return nil, err
 	}
-	source.RecoveryRequired = false
+	source.Revision = updatedRevision
+	source.RecoveryRequired = recoveryRequired
+	r.clearContinuityResumeState(source.HostID, resolvedLossIDs)
 	return r.sourceViewLocked(ctx, source, sourceHost)
 }
 
@@ -555,6 +650,8 @@ func (r *Relay) AdvanceSourceRecoveryPolicy(ctx context.Context, input RecoveryP
 
 	r.sourcesLk.Lock()
 	defer r.sourcesLk.Unlock()
+	r.recoveryLk.Lock()
+	defer r.recoveryLk.Unlock()
 
 	var host models.Host
 	if err := r.db.WithContext(ctx).Where(sourceHostnamePredicate, hostname).First(&host).Error; err != nil {
@@ -583,6 +680,9 @@ func (r *Relay) AdvanceSourceRecoveryPolicy(ctx context.Context, input RecoveryP
 			}
 			if result.RowsAffected != 1 {
 				return ErrRecoveryReceiptConflict
+			}
+			if err := carryOpenContinuityLoss(tx, source.HostID, source.Revision, input.PolicyRevision); err != nil {
+				return err
 			}
 			return nil
 		}); err != nil {
@@ -869,6 +969,26 @@ func (r *Relay) sourceViewLocked(ctx context.Context, source *models.Source, hos
 	if err := r.db.WithContext(ctx).First(&row, "host_id = ?", source.HostID).Error; err == nil {
 		handoff = &row
 	}
+	var continuity *ContinuityLossView
+	var loss models.ContinuityLoss
+	if err := r.db.WithContext(ctx).Where("host_id = ?", source.HostID).Order("id DESC").First(&loss).Error; err == nil {
+		continuity = &ContinuityLossView{
+			ID:               loss.ID,
+			PDS:              loss.PDS,
+			SourceRevision:   loss.SourceRevision,
+			PolicyRevision:   loss.PolicyRevision,
+			RequestedCursor:  loss.RequestedCursor,
+			ObservedAt:       loss.ObservedAt,
+			LastObservedAt:   loss.LastObservedAt,
+			Notice:           boundContinuityNotice(loss.Notice),
+			NoticeCount:      loss.NoticeCount,
+			FollowupRequired: loss.FollowupRequired,
+			FirstResumedSeq:  loss.FirstResumedSeq,
+			ResolvedAt:       loss.ResolvedAt,
+		}
+	} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, fmt.Errorf("loading continuity loss: %w", err)
+	}
 	return &SourceView{
 		HostID:       host.ID,
 		Hostname:     host.Hostname,
@@ -888,7 +1008,8 @@ func (r *Relay) sourceViewLocked(ctx context.Context, source *models.Source, hos
 			Limit: host.AccountLimit,
 			Count: host.AccountCount,
 		},
-		Handoff: handoff,
+		Handoff:        handoff,
+		ContinuityLoss: continuity,
 	}, nil
 }
 
@@ -1019,6 +1140,9 @@ func (r *Relay) SetSourceBlocked(ctx context.Context, hostname string, blocked b
 		}
 		if result.RowsAffected != 1 {
 			return ErrSourceRevisionConflict
+		}
+		if err := carryOpenContinuityLoss(tx, host.ID, source.Revision+1, source.RecoveryPolicyRevision); err != nil {
+			return err
 		}
 		return enqueueSourceHandoff(tx, host, source.Revision+1, state)
 	})
