@@ -18,6 +18,7 @@ import (
 
 var tracer = otel.Tracer("relay")
 
+// hypercerts: Context-aware lock so source stop and status callbacks cannot deadlock.
 // contextMutex is a mutex whose acquisition can be abandoned when a context ends.
 // The zero value is ready for use.
 type contextMutex struct {

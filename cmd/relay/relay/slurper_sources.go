@@ -33,6 +33,7 @@ func (s *Slurper) StopSource(ctx context.Context, hostname string) error {
 	return s.waitForSubscription(ctx, sub)
 }
 
+// hypercerts: Wait for a canceled subscription to finish before committing source enable or unblock.
 // WaitForStoppingSubscription waits for a canceled subscription to finish draining.
 // It does nothing for an absent or active subscription.
 func (s *Slurper) WaitForStoppingSubscription(ctx context.Context, hostname string) error {

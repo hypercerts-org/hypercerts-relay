@@ -1177,6 +1177,7 @@ func (r *Relay) SetSourceBlocked(ctx context.Context, hostname string, blocked b
 	return r.reconcileSourceLocked(ctx, source, host)
 }
 
+// hypercerts: Validate that an unblocked source is still domain-allowed and passed validation.
 func (r *Relay) validateUnblockedSource(ctx context.Context, hostname string, source *models.Source) error {
 	banned, err := r.sourceDomainIsBanned(ctx, hostname)
 	if err != nil {
@@ -1218,6 +1219,7 @@ func (r *Relay) applySourceBlock(ctx context.Context, source *models.Source, hos
 	})
 }
 
+// hypercerts: Keep a disabled or removed source's host offline while preserving bans.
 // ensureHostOfflineUnlessBanned keeps a disabled or removed source's host offline while preserving bans.
 func ensureHostOfflineUnlessBanned(tx *gorm.DB, hostID uint64) error {
 	return tx.Model(&models.Host{}).Where("id = ? AND status <> ?", hostID, models.HostStatusBanned).
