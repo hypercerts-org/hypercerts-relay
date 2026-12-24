@@ -30,6 +30,23 @@ func (s *Slurper) StopSource(ctx context.Context, hostname string) error {
 	if sub == nil {
 		return nil
 	}
+	return s.waitForSubscription(ctx, sub)
+}
+
+// WaitForStoppingSubscription waits for a canceled subscription to finish draining.
+// It does nothing for an absent or active subscription.
+func (s *Slurper) WaitForStoppingSubscription(ctx context.Context, hostname string) error {
+	s.subsLk.Lock()
+	sub := s.subs[hostname]
+	stopping := sub != nil && sub.ctx.Err() != nil
+	s.subsLk.Unlock()
+	if !stopping {
+		return nil
+	}
+	return s.waitForSubscription(ctx, sub)
+}
+
+func (s *Slurper) waitForSubscription(ctx context.Context, sub *Subscription) error {
 	select {
 	case <-ctx.Done():
 		return ctx.Err()

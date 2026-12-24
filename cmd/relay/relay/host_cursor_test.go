@@ -158,6 +158,13 @@ func TestUpdateHostStatusPreservesBansAndSourcePolicy(t *testing.T) {
 		require.Equal(t, models.HostStatusBanned, got.Status)
 	}
 
+	requireStoredStatus := func(hostID uint64, want models.HostStatus) {
+		t.Helper()
+		var stored models.Host
+		require.NoError(t, db.First(&stored, hostID).Error)
+		require.Equal(t, want, stored.Status)
+	}
+
 	disabled := createHostWithSource(t, db, models.Host{Hostname: "disabled-status.example.com", Status: models.HostStatusOffline, LastSeq: 10}, &models.Source{
 		State: models.SourceStateDisabled, Revision: 1, ValidationStatus: models.SourceValidationPassed, RecoveryRequired: true,
 	})
@@ -166,6 +173,7 @@ func TestUpdateHostStatusPreservesBansAndSourcePolicy(t *testing.T) {
 		got, err := r.GetHostByID(ctx, disabled.ID)
 		require.NoError(t, err)
 		require.Equal(t, models.HostStatusOffline, got.Status)
+		requireStoredStatus(disabled.ID, models.HostStatusOffline)
 	}
 
 	removed := createHostWithSource(t, db, models.Host{Hostname: "removed-status.example.com", Status: models.HostStatusActive, LastSeq: 10}, &models.Source{
@@ -175,6 +183,7 @@ func TestUpdateHostStatusPreservesBansAndSourcePolicy(t *testing.T) {
 	got, err := r.GetHostByID(ctx, removed.ID)
 	require.NoError(t, err)
 	require.Equal(t, models.HostStatusOffline, got.Status)
+	requireStoredStatus(removed.ID, models.HostStatusOffline)
 
 	pending := createHostWithSource(t, db, models.Host{Hostname: "pending-status.example.com", Status: models.HostStatusActive, LastSeq: 10}, &models.Source{
 		State: models.SourceStateEnabled, Revision: 1, ValidationStatus: models.SourceValidationPending, RecoveryRequired: true,

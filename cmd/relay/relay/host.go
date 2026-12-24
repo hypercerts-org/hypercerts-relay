@@ -60,20 +60,20 @@ func (r *Relay) GetHostByID(ctx context.Context, hostID uint64) (*models.Host, e
 	return &host, nil
 }
 
-// applyEffectiveHostStatuses keeps public reads from reporting active hosts for
-// disabled or removed sources, including rows written before this deploy. Bans win.
+// hypercerts: Keep public reads from reporting active hosts for disabled or
+// removed sources, including rows written before this deploy. Bans win.
 func (r *Relay) applyEffectiveHostStatuses(ctx context.Context, hosts []*models.Host) error {
 	if len(hosts) == 0 {
 		return nil
 	}
+	ids := make([]uint64, len(hosts))
+	for i, host := range hosts {
+		ids[i] = host.ID
+	}
 	var rows []models.Source
 	query := r.db.WithContext(ctx).Select("host_id", "state").
-		Where("state IN ?", []models.SourceState{models.SourceStateDisabled, models.SourceStateRemoved})
-	if len(hosts) == 1 {
-		query = query.Where("host_id = ?", hosts[0].ID)
-	} else {
-		query = query.Where("host_id BETWEEN ? AND ?", hosts[0].ID, hosts[len(hosts)-1].ID)
-	}
+		Where("state IN ?", []models.SourceState{models.SourceStateDisabled, models.SourceStateRemoved}).
+		Where("host_id IN ?", ids)
 	if err := query.Find(&rows).Error; err != nil {
 		return err
 	}
@@ -110,8 +110,12 @@ func (r *Relay) ListHosts(ctx context.Context, cursor int64, limit int, everActi
 	return hosts, nil
 }
 
+const hostStatusNotBannedClause = "id = ? AND status <> ?"
+
 func (r *Relay) UpdateHostStatus(ctx context.Context, hostID uint64, status models.HostStatus) error {
-	r.sourcesLk.Lock()
+	if err := r.sourcesLk.LockContext(ctx); err != nil {
+		return err
+	}
 	defer r.sourcesLk.Unlock()
 
 	// hypercerts: Automatic runtime status writes cannot override bans or source policy.
@@ -133,14 +137,14 @@ func (r *Relay) UpdateHostStatus(ctx context.Context, hostID uint64, status mode
 			}
 			return tx.Model(models.Host{}).Where("id = ?", hostID).UpdateColumn("status", status).Error
 		case models.HostStatusOffline:
-			return tx.Model(models.Host{}).Where("id = ? AND status <> ?", hostID, models.HostStatusBanned).
+			return tx.Model(models.Host{}).Where(hostStatusNotBannedClause, hostID, models.HostStatusBanned).
 				UpdateColumn("status", status).Error
 		case models.HostStatusIdle:
-			return tx.Model(models.Host{}).Where("id = ? AND status <> ?", hostID, models.HostStatusBanned).
+			return tx.Model(models.Host{}).Where(hostStatusNotBannedClause, hostID, models.HostStatusBanned).
 				UpdateColumn("status", gorm.Expr(`CASE WHEN EXISTS (SELECT 1 FROM source WHERE source.host_id = host.id AND source.state = ? AND source.validation_status = ?) THEN ? ELSE ? END`,
 					models.SourceStateEnabled, models.SourceValidationPassed, models.HostStatusIdle, models.HostStatusOffline)).Error
 		case models.HostStatusActive, models.HostStatusThrottled:
-			return tx.Model(models.Host{}).Where("id = ? AND status <> ?", hostID, models.HostStatusBanned).
+			return tx.Model(models.Host{}).Where(hostStatusNotBannedClause, hostID, models.HostStatusBanned).
 				Where("EXISTS (SELECT 1 FROM source WHERE source.host_id = host.id AND source.state = ? AND source.validation_status = ?)", models.SourceStateEnabled, models.SourceValidationPassed).
 				UpdateColumn("status", status).Error
 		default:
