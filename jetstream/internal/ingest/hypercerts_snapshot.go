@@ -144,6 +144,7 @@ func (w *Writer) ReconcileSnapshot(ctx context.Context, snapshot Snapshot) error
 type snapshotArchiveState struct {
 	latest             map[string]segment.Event
 	syncRev            string
+	syncMarkers        map[string]bool
 	accountSeq         uint64
 	accountUnavailable bool
 }
@@ -167,6 +168,11 @@ func (s *snapshotArchiveState) observe(snapshot Snapshot, row segment.Event) err
 		}
 		if scope == nil {
 			s.syncRev = row.Rev
+		} else {
+			if s.syncMarkers == nil {
+				s.syncMarkers = map[string]bool{}
+			}
+			s.syncMarkers[row.Rev] = true
 		}
 	}
 	if row.Kind.IsCommit() && slices.Contains(snapshot.Collections, row.Collection) {
@@ -349,6 +355,34 @@ func (w *Writer) snapshotBoundaryBytes(snapshot Snapshot) ([]byte, []byte, error
 		return nil, nil, err
 	}
 	return w.snapshotKey(snapshot.DID), boundary, nil
+}
+
+// SnapshotBoundaryReached reports whether every collection in snapshot has a
+// persisted boundary at or above snapshot.Rev. Repair publication uses this to
+// recognize a final batch that committed before a crash without re-emitting
+// its marker or replacement rows.
+func (w *Writer) SnapshotBoundaryReached(did, rev string, collections []string) (bool, error) {
+	b, closer, err := w.cfg.Store.Get(w.snapshotKey(did))
+	if errors.Is(err, store.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	defer closer.Close()
+	var boundary snapshotBoundary
+	if err := json.Unmarshal(b, &boundary); err != nil {
+		return false, err
+	}
+	if len(collections) == 0 {
+		return false, nil
+	}
+	for _, collection := range collections {
+		if boundary.Revisions[collection] < rev {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 // Called only after the replacement rows have crossed the archive durability boundary.

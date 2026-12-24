@@ -23,6 +23,7 @@ import (
 	"github.com/bluesky-social/jetstream/internal/hypercerts/policygate"
 	"github.com/bluesky-social/jetstream/internal/hypercerts/selection"
 	"github.com/bluesky-social/jetstream/internal/ingest"
+	"github.com/bluesky-social/jetstream/internal/ingest/repair"
 	"github.com/bluesky-social/jetstream/internal/obs"
 	"github.com/bluesky-social/jetstream/internal/store"
 	"github.com/bluesky-social/jetstream/internal/tombstone"
@@ -96,6 +97,9 @@ func Open(cfg Config) (*Consumer, error) {
 		return nil, err
 	}
 	cfg.applyDefaults()
+	if cfg.RepairBooking == nil && cfg.Repair != nil {
+		cfg.RepairBooking = cfg.Repair
+	}
 
 	c := &Consumer{
 		cfg:    cfg,
@@ -358,10 +362,31 @@ func (c *Consumer) dropReplayedIdentityEvent(ctx context.Context, segEvts []segm
 // flow). The watermark is always <= the highest seq we've buffered,
 // so persisting it can never skip a still-in-flight smaller seq.
 func (c *Consumer) cursorValue() int64 {
+	// Sample first, then apply the latch. The hook/transport sets the latch
+	// before it returns while the failed event is still in flight, so any
+	// sample that could include that event's seq must observe the latch. The
+	// reverse order leaves a TOCTOU: the latch can set between check and
+	// sample, allowing a cursor past the failed event to be persisted.
+	return c.cursorValueWithSampler(c.sampleCursorValue)
+}
+
+// cursorValueWithSampler runs sample FIRST and checks the repair booking latch
+// AFTER, so tests can interleave a latch set between the two deterministically.
+func (c *Consumer) cursorValueWithSampler(sample func() int64) int64 {
+	cur := sample()
+	if c.repairBookingFailure() != nil {
+		return 0
+	}
+	return cur
+}
+
+// sampleCursorValue reads the current safe cursor without consulting the
+// repair booking latch.
+func (c *Consumer) sampleCursorValue() int64 {
 	// hypercerts: Selection-enabled consumption persists only the boundary
 	// of fully processed source events, so an upstream warning or gap can
 	// never be checkpointed past on a later restart.
-	if c.upstreamLossEnabled() {
+	if c.upstreamLossEnabled() || c.cfg.Repair != nil {
 		cur := c.processedUpstream.Load()
 		// processedUpstream is the highest completed seq, and events for
 		// different DIDs complete out of order. Never checkpoint past the
@@ -401,6 +426,14 @@ func (c *Consumer) onDurableBatch(ctx context.Context, b *pebble.Batch, _ uint64
 	cur, ok := prepareValue.(int64)
 	if !ok {
 		return nil, nil, fmt.Errorf("livestream: durable batch cursor sample has type %T", prepareValue)
+	}
+	if c.repairBookingFailure() != nil {
+		// A failed repair booking is fatal: never persist a cursor sample from
+		// this or any later batch. Prepared-async samples taken before the
+		// latch were captured while the failed event was still in flight, so
+		// they are already below it; forcing 0 here also prevents a later
+		// commit from advancing the cursor.
+		cur = 0
 	}
 	if cur < 0 {
 		return nil, nil, fmt.Errorf("livestream: refuse to save negative cursor %d to %s", cur, c.cfg.CursorKey)
@@ -512,7 +545,7 @@ func (c *Consumer) Run(ctx context.Context) error {
 			"got", loss.Got,
 		)
 	}
-	if c.upstreamLossEnabled() {
+	if c.upstreamLossEnabled() || c.cfg.Repair != nil {
 		c.processedUpstream.Store(startCursor)
 	}
 
@@ -625,6 +658,15 @@ func (c *Consumer) consumeEvents(ctx context.Context, events iter.Seq2[[]streami
 			// hypercerts: Kept to report why the iterator ended (TECH-883).
 			c.lastStreamErr = err
 			c.recordUpstreamLoss(ctx, err)
+			if fatalErr := c.handleRepairStreamError(err); fatalErr != nil {
+				return fatalErr
+			}
+			if c.cfg.RepairBooking != nil && repair.IsBookedFailure(err) {
+				// Booked verification/#sync failures were already counted and
+				// summarised by the verifier hook; do not also count or log
+				// one decode-error line per event.
+				continue
+			}
 			// Classify, log, and continue — the next iteration
 			// will either reconnect or yield the next batch.
 			c.noteStreamError(ctx, err)
@@ -634,8 +676,38 @@ func (c *Consumer) consumeEvents(ctx context.Context, events iter.Seq2[[]streami
 		if perr := c.processBatch(ctx, batch); perr != nil {
 			return perr
 		}
+		if failed := c.repairBookingFailure(); failed != nil {
+			return failed
+		}
 	}
 	return context.Cause(ctx)
+}
+
+func (c *Consumer) repairBookingFailure() error {
+	if c.cfg.RepairBooking == nil {
+		return nil
+	}
+	return c.cfg.RepairBooking.BookingFailed()
+}
+
+// handleRepairStreamError books the buildOpsFromCommit InversionError
+// exception (which returns without firing atmos's OnVerificationFailure hook)
+// and stops fatally on any failed booking. Other hook-reported failures are
+// already booked and idempotently re-checked here.
+func (c *Consumer) handleRepairStreamError(err error) error {
+	booking := c.cfg.RepairBooking
+	if booking == nil {
+		return nil
+	}
+	if failed := booking.BookingFailed(); failed != nil {
+		return failed
+	}
+	if did, reason, requiredRev, ok := repair.VerificationFailureNeed(err); ok {
+		if bookErr := booking.RequireRepair(did, reason, requiredRev); bookErr != nil {
+			return bookErr
+		}
+	}
+	return booking.BookingFailed()
 }
 
 // noteStreamError records one stream-level (nil, err) yield from the
@@ -660,6 +732,9 @@ func (c *Consumer) consumeEvents(ctx context.Context, events iter.Seq2[[]streami
 //     exact loss accounting.
 //   - anything else: a garbage frame we chose to skip (decode error).
 func (c *Consumer) noteStreamError(ctx context.Context, err error) {
+	if c.cfg.RepairBooking != nil && repair.IsBookedFailure(err) {
+		return
+	}
 	if gap, ok := errors.AsType[*streaming.GapError](err); ok {
 		c.cfg.Metrics.noteSequenceGap(gap.Got - gap.Expected)
 		c.logger.WarnContext(ctx, "upstream sequence gap",
@@ -839,6 +914,21 @@ func (c *Consumer) processBatch(ctx context.Context, batch []streaming.Event) er
 			} else if replayed {
 				c.noteUpstreamSeq(evt.Seq)
 				continue
+			}
+
+			// hypercerts: gated events are captured in the durable repair inbox
+			// instead of the main archive (TECH-1171).
+			if c.cfg.Repair != nil && evt.Sync == nil {
+				if did := evtDID(evt); did != "" && c.cfg.Repair.IsGated(did) {
+					handled, err := c.captureGatedEvent(ctx, evt, segEvts, witnessedAt)
+					if err != nil {
+						return err
+					}
+					if handled {
+						c.completeUpstreamEvent(evt.Seq)
+						continue
+					}
+				}
 			}
 
 			// hypercerts: A full sync must preserve newer per-collection snapshots.
@@ -1151,7 +1241,7 @@ func (c *Consumer) syncReconciled(segEvts []segment.Event) {
 // advancing the frontier the persisted cursor is taken from.
 func (c *Consumer) completeUpstreamEvent(seq int64) {
 	c.noteUpstreamSeq(seq)
-	if !c.upstreamLossEnabled() {
+	if !c.upstreamLossEnabled() && c.cfg.Repair == nil {
 		return
 	}
 	for {

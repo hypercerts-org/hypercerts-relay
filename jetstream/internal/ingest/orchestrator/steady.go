@@ -55,9 +55,14 @@ func (o *Orchestrator) runSteadyState(ctx context.Context) error {
 			tombstoneCap = 0
 		}
 
+		var repairCoordinator live.RepairCoordinator
+		if o.cfg.Repair != nil {
+			repairCoordinator = o.cfg.Repair
+		}
 		c, err := live.Open(live.Config{
 			// hypercerts: Bootstrap and restart share the same persisted collection policy.
 			CollectionPolicy:     o.cfg.CollectionPolicy,
+			Repair:               repairCoordinator,
 			SnapshotSelector:     o.cfg.SnapshotSelector,
 			SnapshotRewriteGuard: o,
 			PolicyGate:           o.currentPolicyGate(),
@@ -104,6 +109,9 @@ func (o *Orchestrator) runSteadyState(ctx context.Context) error {
 				o.cfg.OnManagedLiveError(err)
 			}
 			return fmt.Errorf("orchestrator: open steady-state live consumer: %w", err)
+		}
+		if o.cfg.Repair != nil {
+			o.cfg.Repair.SetPolicyGate(c.PolicyGate())
 		}
 		defer func() {
 			if cerr := c.Close(); cerr != nil {
@@ -165,6 +173,7 @@ func (o *Orchestrator) runSteadyWorkers(ctx context.Context, c *live.Consumer) e
 				Logger:        o.cfg.Logger,
 				Metrics:       o.cfg.BackfillMetrics,
 				DropMetrics:   o.cfg.DropMetrics,
+				Repair:        o.cfg.Repair,
 				NewHostClient: o.cfg.BackfillNewHostClient,
 				// hypercerts: Unserved-record confirmation client and chain-advance store (TECH-1011).
 				NewHostXRPCClient: o.cfg.BackfillNewHostXRPCClient,

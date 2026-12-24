@@ -17,6 +17,7 @@ import (
 	"github.com/bluesky-social/jetstream/internal/hypercerts/policygate"
 	"github.com/bluesky-social/jetstream/internal/hypercerts/selection"
 	"github.com/bluesky-social/jetstream/internal/ingest"
+	"github.com/bluesky-social/jetstream/internal/ingest/repair"
 	"github.com/bluesky-social/jetstream/internal/obs"
 	"github.com/bluesky-social/jetstream/segment"
 	"github.com/jcalabro/atmos"
@@ -42,6 +43,8 @@ type SegmentHandler struct {
 	policyGate    *policygate.Gate
 	attribution   *attribution.Manager
 	streamID      string
+	// hypercerts: optional durable per-DID repair pipeline (TECH-1171).
+	repair *repair.Coordinator
 }
 
 const segmentHandlerAppendBatchSize = 1024
@@ -63,6 +66,9 @@ func NewSegmentHandler(writer *ingest.Writer, logger *slog.Logger, m *Metrics) *
 func (h *SegmentHandler) SetDropMetrics(m *ingest.DropMetrics) { h.dropMetrics = m }
 
 func (h *SegmentHandler) SetCompletionBatcher(b *completionBatcher) { h.completions = b }
+
+// SetRepair wires the durable bounded repair coordinator (TECH-1171).
+func (h *SegmentHandler) SetRepair(r *repair.Coordinator) { h.repair = r }
 
 // HandleRepo snapshots managed policy once, then keeps its admission lease for
 // the complete projection and every attributed append batch.
@@ -96,6 +102,9 @@ func (h *SegmentHandler) HandleRepo(ctx context.Context, did atmos.DID, r *repo.
 // (collection/rkey) the serving PDS confirmed absent; the replacement omits
 // them, so reconciliation deletes any stale archived row.
 func (h *SegmentHandler) HandleRepoResync(ctx context.Context, did atmos.DID, r *repo.Repo, commit *repo.Commit, unserved map[string]struct{}) error {
+	if h.repair != nil {
+		return h.handleCoordinatorResync(ctx, did, r, commit, unserved)
+	}
 	if h.attribution != nil {
 		return h.handleManagedResync(ctx, did, r, commit, unserved)
 	}
@@ -141,6 +150,33 @@ func (h *SegmentHandler) HandleRepoResync(ctx context.Context, did atmos.DID, r 
 		}
 		return err
 	}
+}
+
+// hypercerts: note-driven repair path for failed-repo retries (TECH-1171).
+func (h *SegmentHandler) handleCoordinatorResync(ctx context.Context, did atmos.DID, r *repo.Repo, commit *repo.Commit, unserved map[string]struct{}) error {
+	host, pds := repair.Target(ctx)
+	chainCID := ""
+	if commit != nil && commit.Data.Defined() {
+		chainCID = commit.Data.String()
+	}
+	req := repair.ResyncRequest{
+		DID: string(did), Rev: commit.Rev,
+		Source: "failed_repo_retry", Reason: "repository_retry", Host: host, PDS: pds,
+		ChainDataCID: chainCID,
+		Iterate: func(collections []string, emit func(segment.Event) error) error {
+			rows, err := h.collectSelectedRows(ctx, did, r, commit, collections, segment.KindCreateResync, unserved)
+			if err != nil {
+				return err
+			}
+			for i := range rows {
+				if err := emit(rows[i]); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
+	}
+	return h.repair.RunRepair(ctx, req)
 }
 
 func (h *SegmentHandler) handleManagedResync(ctx context.Context, did atmos.DID, r *repo.Repo, commit *repo.Commit, unserved map[string]struct{}) error {

@@ -129,9 +129,14 @@ func (o *Orchestrator) openBootstrapLive(liveSegmentsDir string) (*live.Consumer
 			return gate, nil
 		}
 	}
+	var repairBooking live.RepairBooking
+	if o.cfg.Repair != nil {
+		repairBooking = o.cfg.Repair
+	}
 	return live.Open(live.Config{
 		// hypercerts: Bootstrap and restart share the same persisted collection policy.
 		CollectionPolicy:     o.cfg.CollectionPolicy,
+		RepairBooking:        repairBooking,
 		Attribution:          o.cfg.BootstrapAttribution,
 		AttributionDomain:    o.cfg.BootstrapAttributionDomain,
 		AttributionStreamID:  o.cfg.AttributionStreamID,

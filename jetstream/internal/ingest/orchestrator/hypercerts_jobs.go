@@ -13,6 +13,25 @@ import (
 // rewrite lock or policy admission token across the archive scan. The writer's
 // SnapshotRewriteGuard coordinates the short commit with compaction/import.
 func (o *Orchestrator) ReconcileSnapshot(ctx context.Context, snapshot ingest.Snapshot) error {
+	if o.cfg.Repair != nil && snapshot.DID != "" {
+		gen, err := o.cfg.Repair.BeginExternalGate(ctx, snapshot.DID, snapshot.Rev, "pds_job")
+		if err != nil {
+			return err
+		}
+		reconcileErr := o.reconcileSnapshotCore(ctx, snapshot)
+		finishErr := o.cfg.Repair.FinishExternalGate(ctx, snapshot.DID, gen, reconcileErr == nil)
+		if reconcileErr != nil {
+			if finishErr != nil {
+				o.logger.WarnContext(ctx, "finish failed external repair gate", "did", snapshot.DID, "err", finishErr)
+			}
+			return reconcileErr
+		}
+		return finishErr
+	}
+	return o.reconcileSnapshotCore(ctx, snapshot)
+}
+
+func (o *Orchestrator) reconcileSnapshotCore(ctx context.Context, snapshot ingest.Snapshot) error {
 	writer := o.steadyWriter.Load()
 	if writer == nil {
 		return errors.New("backfill requires steady state")

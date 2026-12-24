@@ -334,16 +334,35 @@ func (p *PebbleStateStore) LoadAppliedHosting(_ context.Context, did atmos.DID) 
 	}
 	p.mu.Unlock()
 	if buf == nil {
-		val, closer, err := p.s.Get(hostKey(did))
-		if errors.Is(err, store.ErrNotFound) {
-			return nil, nil
-		}
-		if err != nil {
-			return nil, fmt.Errorf("syncstate: load applied hosting %s: %w", did, err)
-		}
-		buf = append([]byte(nil), val...)
-		_ = closer.Close()
+		return p.loadDurableHosting(did)
 	}
+	state, err := decodeHostingState(buf)
+	if err != nil {
+		return nil, fmt.Errorf("syncstate: load applied hosting %s: %w", did, err)
+	}
+	return &state, nil
+}
+
+// LoadDurableHosting returns the hosting state persisted in Pebble,
+// excluding pending and promoted in-memory entries. Repair drain uses
+// it to decide whether an inbox account row is superseded: a durable
+// row/state pair written in the same batch can never be ahead of the
+// archive, while in-memory promotion could be left behind by a failed
+// append.
+func (p *PebbleStateStore) LoadDurableHosting(_ context.Context, did atmos.DID) (*atmossync.HostingState, error) {
+	return p.loadDurableHosting(did)
+}
+
+func (p *PebbleStateStore) loadDurableHosting(did atmos.DID) (*atmossync.HostingState, error) {
+	val, closer, err := p.s.Get(hostKey(did))
+	if errors.Is(err, store.ErrNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("syncstate: load applied hosting %s: %w", did, err)
+	}
+	buf := append([]byte(nil), val...)
+	_ = closer.Close()
 	state, err := decodeHostingState(buf)
 	if err != nil {
 		return nil, fmt.Errorf("syncstate: load applied hosting %s: %w", did, err)
@@ -375,7 +394,16 @@ func (p *PebbleStateStore) LoadAppliedIdentitySeq(_ context.Context, did atmos.D
 	if ok {
 		return seq, nil
 	}
+	return p.loadDurableIdentitySeq(did)
+}
 
+// LoadDurableIdentitySeq returns the applied #identity seq persisted in
+// Pebble, excluding promoted-but-unflushed in-memory state.
+func (p *PebbleStateStore) LoadDurableIdentitySeq(_ context.Context, did atmos.DID) (int64, error) {
+	return p.loadDurableIdentitySeq(did)
+}
+
+func (p *PebbleStateStore) loadDurableIdentitySeq(did atmos.DID) (int64, error) {
 	val, closer, err := p.s.Get(identKey(did))
 	if errors.Is(err, store.ErrNotFound) {
 		return 0, nil
@@ -403,7 +431,16 @@ func (p *PebbleStateStore) LoadAppliedAccountSeq(_ context.Context, did atmos.DI
 	if ok {
 		return seq, nil
 	}
+	return p.loadDurableAccountSeq(did)
+}
 
+// LoadDurableAccountSeq returns the applied #account seq persisted in
+// Pebble, excluding promoted-but-unflushed in-memory state.
+func (p *PebbleStateStore) LoadDurableAccountSeq(_ context.Context, did atmos.DID) (int64, error) {
+	return p.loadDurableAccountSeq(did)
+}
+
+func (p *PebbleStateStore) loadDurableAccountSeq(did atmos.DID) (int64, error) {
 	val, closer, err := p.s.Get(acctKey(did))
 	if errors.Is(err, store.ErrNotFound) {
 		return 0, nil
@@ -448,6 +485,175 @@ func (p *PebbleStateStore) RecordAccountSeq(did atmos.DID, seq int64) {
 		return
 	}
 	p.promotedAccount[did] = seq
+}
+
+// StageAppliedIdentitySeq writes the #identity applied-seq ratchet into the
+// caller's durable batch and keeps the in-memory promoted view in step until
+// the batch commits. Repair drain calls it from the writer's finalize hook so
+// the ratchet and the archived row commit atomically: a failed append leaves
+// no in-memory ratchet ahead of the archive, and a crash after the commit
+// leaves both durable. finish(committed) must be called after the commit
+// attempt; it restores the previous promoted view on failure.
+func (p *PebbleStateStore) StageAppliedIdentitySeq(b *pebble.Batch, did atmos.DID, seq int64) (func(bool), error) {
+	if seq <= 0 {
+		return func(bool) {}, nil
+	}
+	durable, err := p.loadDurableIdentitySeq(did)
+	if err != nil {
+		return nil, err
+	}
+	if seq <= durable {
+		return func(bool) {}, nil
+	}
+	buf := encodeIdentitySeq(seq)
+	if err := b.Set(identKey(did), buf, nil); err != nil {
+		return nil, fmt.Errorf("syncstate: stage applied identity seq %s: %w", did, err)
+	}
+	p.mu.Lock()
+	prev, hadPrev := p.promotedIdent[did]
+	staged := seq
+	if hadPrev && prev > staged {
+		staged = prev
+	} else {
+		p.promotedIdent[did] = seq
+	}
+	p.mu.Unlock()
+
+	finished := false
+	return func(committed bool) {
+		if finished {
+			return
+		}
+		finished = true
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		if committed {
+			if cur, ok := p.promotedIdent[did]; ok && cur <= seq {
+				delete(p.promotedIdent, did)
+			}
+			return
+		}
+		if cur, ok := p.promotedIdent[did]; ok && cur == staged {
+			if hadPrev {
+				p.promotedIdent[did] = prev
+			} else {
+				delete(p.promotedIdent, did)
+			}
+		}
+	}, nil
+}
+
+// StageAppliedAccountRow writes the #account applied-seq ratchet and, when
+// present, verifier hosting state into the caller's durable batch. It mirrors
+// StageAppliedIdentitySeq: both durable keys and the archived account row
+// commit atomically, and a failed commit restores any promoted entries it
+// touched so no applied state can run ahead of the archive.
+func (p *PebbleStateStore) StageAppliedAccountRow(b *pebble.Batch, did atmos.DID, seq int64, hosting *atmossync.HostingState) (func(bool), error) {
+	var writeAccount bool
+	if seq > 0 {
+		durable, err := p.loadDurableAccountSeq(did)
+		if err != nil {
+			return nil, err
+		}
+		if seq > durable {
+			if err := b.Set(acctKey(did), encodeIdentitySeq(seq), nil); err != nil {
+				return nil, fmt.Errorf("syncstate: stage applied account seq %s: %w", did, err)
+			}
+			writeAccount = true
+		}
+	}
+
+	var hostingBuf []byte
+	var hostingSeq int64
+	if hosting != nil && hosting.Seq > 0 {
+		durable, err := p.loadDurableHosting(did)
+		if err != nil {
+			return nil, err
+		}
+		if durable == nil || hosting.Seq > durable.Seq {
+			buf, err := encodeHostingState(*hosting)
+			if err != nil {
+				return nil, fmt.Errorf("syncstate: stage applied hosting %s: %w", did, err)
+			}
+			if err := b.Set(hostKey(did), buf, nil); err != nil {
+				return nil, fmt.Errorf("syncstate: stage applied hosting %s: %w", did, err)
+			}
+			hostingBuf = buf
+			hostingSeq = hosting.Seq
+		}
+	}
+	if !writeAccount && hostingBuf == nil {
+		return func(bool) {}, nil
+	}
+
+	p.mu.Lock()
+	prevAccount, hadAccount := p.promotedAccount[did]
+	stagedAccount := prevAccount
+	if writeAccount && (!hadAccount || prevAccount < seq) {
+		p.promotedAccount[did] = seq
+		stagedAccount = seq
+	}
+	prevHosting, hadHosting := p.promotedHosting[did]
+	stagedHosting := prevHosting
+	if hostingBuf != nil {
+		replace := !hadHosting
+		if hadHosting {
+			if st, err := decodeHostingState(prevHosting); err != nil || st.Seq < hostingSeq {
+				replace = true
+			}
+		}
+		if replace {
+			stagedHosting = append([]byte(nil), hostingBuf...)
+			p.promotedHosting[did] = stagedHosting
+		}
+	}
+	p.mu.Unlock()
+
+	finished := false
+	return func(committed bool) {
+		if finished {
+			return
+		}
+		finished = true
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		if committed {
+			if writeAccount {
+				if cur, ok := p.promotedAccount[did]; ok && cur <= seq {
+					delete(p.promotedAccount, did)
+				}
+			}
+			if hostingBuf != nil {
+				if cur, ok := p.promotedHosting[did]; ok {
+					if st, err := decodeHostingState(cur); err != nil || st.Seq <= hostingSeq {
+						delete(p.promotedHosting, did)
+					}
+				}
+				if pending, ok := p.pendingHosting[did]; ok && pending.seq <= hostingSeq {
+					delete(p.pendingHosting, did)
+				}
+			}
+			return
+		}
+		if writeAccount {
+			if cur, ok := p.promotedAccount[did]; ok && cur == stagedAccount {
+				if hadAccount {
+					p.promotedAccount[did] = prevAccount
+				} else {
+					delete(p.promotedAccount, did)
+				}
+			}
+		}
+		if hostingBuf != nil {
+			if cur, ok := p.promotedHosting[did]; ok && bytes.Equal(cur, stagedHosting) {
+				if hadHosting {
+					p.promotedHosting[did] = prevHosting
+				} else {
+					delete(p.promotedHosting, did)
+				}
+			}
+		}
+	}, nil
 }
 
 // PromoteChain marks the pending chain entry for did as flushable iff
@@ -546,6 +752,106 @@ func (p *PebbleStateStore) IsChainPromotionBlocked(did atmos.DID) bool {
 	_, blocked := p.blockedChain[did]
 	p.mu.Unlock()
 	return blocked
+}
+
+// hypercerts: StageRepairedChain prepares a chain-state advance to be written
+// into the caller's own durable batch (for example the snapshot publisher's
+// final chunk batch). The returned stage callback sets the chain key; finish
+// must be called after the batch commit attempt so in-memory promotion/cache
+// state is updated only when the batch committed. advancingChain prevents
+// StageFlush from staging a stale promoted value for the same DID into the
+// same or a concurrent batch while the caller owns the write. Ratchet-only:
+// an advance at or below the known durable revision returns a no-op stage.
+// A promotion-blocked DID returns ErrChainPromotionBlocked unless the caller
+// explicitly authorizes lifting the block after a successful durable
+// reconciliation (allowUnblock=true, e.g. a valid scoped sync). The caller
+// must lift the block only after its durable batch commits.
+func (p *PebbleStateStore) StageRepairedChain(ctx context.Context, did atmos.DID, rev string, data cbor.CID, allowUnblock bool) (func(*pebble.Batch) error, func(bool), error) {
+	buf, err := encodeChainState(atmossync.ChainState{Rev: rev, Data: data})
+	if err != nil {
+		return nil, nil, fmt.Errorf("syncstate: stage repaired chain %s: %w", did, err)
+	}
+
+	p.mu.Lock()
+	stop := context.AfterFunc(ctx, func() {
+		p.mu.Lock()
+		p.flushCond.Broadcast()
+		p.mu.Unlock()
+	})
+	defer stop()
+	for {
+		_, inFlightFlush := p.capturedChain[did]
+		_, inFlightAdvance := p.advancingChain[did]
+		if !inFlightFlush && !inFlightAdvance {
+			break
+		}
+		if ctx.Err() != nil {
+			p.mu.Unlock()
+			return nil, nil, ctx.Err()
+		}
+		p.flushCond.Wait()
+	}
+	committedBuf, hasCommitted := p.committedChain.get(did)
+	if hasCommitted {
+		committedBuf = append([]byte(nil), committedBuf...)
+	}
+	floor, hasFloor := p.repairedFloor[did]
+	if _, blocked := p.blockedChain[did]; blocked && !allowUnblock {
+		p.mu.Unlock()
+		return nil, nil, ErrChainPromotionBlocked
+	}
+	if p.advancingChain == nil {
+		p.advancingChain = make(map[atmos.DID]struct{})
+	}
+	p.advancingChain[did] = struct{}{}
+	p.mu.Unlock()
+
+	release := func(committed bool) {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		if committed {
+			if pend, ok := p.pendingChain[did]; ok && pend.rev <= rev {
+				delete(p.pendingChain, did)
+			}
+			if promoted, ok := p.promotedChain[did]; ok {
+				if st, decErr := decodeChainState(promoted); decErr != nil || st.Rev <= rev {
+					delete(p.promotedChain, did)
+				}
+			}
+			p.committedChain.put(did, buf)
+			if cur, ok := p.repairedFloor[did]; !ok || rev > cur {
+				p.repairedFloor[did] = rev
+			}
+		}
+		delete(p.advancingChain, did)
+		p.flushCond.Broadcast()
+	}
+
+	durableRev, hasDurable, err := p.durableChainRev(did, committedBuf, hasCommitted, floor, hasFloor)
+	if err != nil {
+		release(false)
+		return nil, nil, fmt.Errorf("syncstate: stage repaired chain %s: %w", did, err)
+	}
+	if hasDurable && rev <= durableRev {
+		release(false)
+		return func(*pebble.Batch) error { return nil }, func(bool) {}, nil
+	}
+
+	stage := func(b *pebble.Batch) error {
+		if err := b.Set(chainKey(did), buf, nil); err != nil {
+			return fmt.Errorf("syncstate: stage repaired chain %s: %w", did, err)
+		}
+		return nil
+	}
+	finished := false
+	finish := func(committed bool) {
+		if finished {
+			return
+		}
+		finished = true
+		release(committed)
+	}
+	return stage, finish, nil
 }
 
 // hypercerts: AdvanceReconciledChain moves a DID's durable chain state to a
