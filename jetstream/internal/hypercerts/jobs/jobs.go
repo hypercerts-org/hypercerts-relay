@@ -1290,15 +1290,34 @@ func (m *Manager) commitGuard(id string, admitted uint64) ingest.CommitGuard {
 	}
 }
 
-// Apply runs write if the job is active and holds the deactivation fence for
-// the whole write, so cancel and source removal wait for it to return. The
-// callback cannot carry a commit guard; long preparations and callbacks that
-// use the writer must use ApplyContext with its context instead.
+// Apply runs write if the job is active and holds the deactivation fence and,
+// when policy adoption is bound, the policy admission token for the whole
+// write, so cancel, source removal, and policy adoption wait for it to return.
+// The callback cannot carry a commit guard; long preparations and callbacks
+// that use the writer must use ApplyContext with its context instead. The
+// callback must not call Cancel, Retry, TransitionOnce,
+// AddSourceWithRevision, RemoveSourceWithRevision, or SetPolicy, because each
+// waits for the exclusive deactivation fence that Apply holds shared through
+// write and deadlocks; it must not call Adopt or Admit on the policy gate for
+// the same reason. A nested Apply can also block while a deactivation is
+// waiting for that fence.
 func (m *Manager) Apply(id string, write func() error) error {
+	m.mu.Lock()
+	gate := m.gate
+	m.mu.Unlock()
+	if gate == nil {
+		return m.applyFenced(id, 0, write)
+	}
+	return gate.Admit(context.Background(), func(policy selection.Policy) error {
+		return m.applyFenced(id, policy.Revision, write)
+	})
+}
+
+func (m *Manager) applyFenced(id string, admitted uint64, write func() error) error {
 	m.commitFence.RLock()
 	defer m.commitFence.RUnlock()
 	m.mu.Lock()
-	active := m.active(id)
+	active := m.active(id) && (admitted == 0 || m.policy.Current().Revision == admitted)
 	m.mu.Unlock()
 	if !active {
 		return ErrConflict

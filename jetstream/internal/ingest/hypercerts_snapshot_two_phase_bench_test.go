@@ -61,6 +61,124 @@ func recordMax(dst *atomic.Int64, value int64) {
 // The delayed selector models a slow archive scan so the benchmark captures the
 // lock ownership shift (older implementations hold writer locks across the
 // scan; the two-phase path scans off-lock and commits briefly).
+type reconcileBenchLive struct {
+	stop        chan struct{}
+	wg          sync.WaitGroup
+	appends     atomic.Int64
+	drains      atomic.Int64
+	appendTotal atomic.Int64
+	maxAppend   atomic.Int64
+	maxDrain    atomic.Int64
+}
+
+func openReconcileBenchWriter(b *testing.B, scanWait time.Duration) (*Writer, []byte) {
+	b.Helper()
+	fs := vfs.NewMem()
+	st, err := store.Open("/meta", nil, store.WithFS(fs))
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(func() { _ = st.Close() })
+	policy, err := selection.Open(st, []string{reconcileBenchCollection})
+	if err != nil {
+		b.Fatal(err)
+	}
+	selector := &delayedActiveSelector{delay: scanWait}
+	w, err := Open(Config{
+		SegmentsDir:           "/segments",
+		FS:                    fs,
+		Store:                 st,
+		CollectionPolicy:      policy,
+		SnapshotSelector:      selector,
+		Logger:                slog.New(slog.NewTextHandler(io.Discard, nil)),
+		MaxSegmentBytes:       1 << 30,
+		MaxEventsPerBlock:     4096,
+		ReadLogRetentionBytes: 1 << 20,
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	selector.activePath = filepath.Join(w.SegmentsDir(), SegmentFilename(w.ActiveIndex()))
+	b.Cleanup(func() { _ = w.Close() })
+	return w, []byte(`{"$type":"org.hypercerts.claim.activity","title":"bench"}`)
+}
+
+func seedReconcileBenchRows(b *testing.B, w *Writer, payload []byte) {
+	b.Helper()
+	batch := make([]segment.Event, 0, 4096)
+	for row := range 8192 {
+		rev := fmt.Sprintf("benchrev%07d", row)
+		batch = append(batch, segment.Event{
+			Kind: segment.KindCreate, DID: fmt.Sprintf("did:plc:bench%011d", row%1024),
+			Collection: reconcileBenchCollection, Rkey: rev, Rev: rev, Payload: payload,
+		})
+		if len(batch) == cap(batch) {
+			if err := w.AppendBatch(context.Background(), batch); err != nil {
+				b.Fatal(err)
+			}
+			batch = batch[:0]
+		}
+	}
+	if len(batch) > 0 {
+		if err := w.AppendBatch(context.Background(), batch); err != nil {
+			b.Fatal(err)
+		}
+	}
+	if err := w.Flush(context.Background()); err != nil {
+		b.Fatal(err)
+	}
+}
+
+func startReconcileBenchLiveWriter(b *testing.B, w *Writer, payload []byte) *reconcileBenchLive {
+	live := &reconcileBenchLive{stop: make(chan struct{})}
+	live.wg.Add(1)
+	go func() { live.run(b, w, payload) }()
+	return live
+}
+
+func (l *reconcileBenchLive) run(b *testing.B, w *Writer, payload []byte) {
+	defer l.wg.Done()
+	clock := atmos.NewTIDClock(3)
+	seq := 0
+	for {
+		select {
+		case <-l.stop:
+			return
+		default:
+		}
+		ev := segment.Event{
+			Kind: segment.KindCreate, DID: "did:plc:livelanebench",
+			Collection: reconcileBenchCollection, Rkey: fmt.Sprintf("live%d", seq),
+			Rev: clock.Next().String(), Payload: payload,
+		}
+		start := time.Now()
+		if appendErr := w.Append(context.Background(), &ev); appendErr != nil {
+			b.Error(appendErr)
+			return
+		}
+		elapsed := time.Since(start).Nanoseconds()
+		l.appendTotal.Add(elapsed)
+		l.appends.Add(1)
+		recordMax(&l.maxAppend, elapsed)
+		seq++
+		time.Sleep(200 * time.Microsecond)
+		if seq%16 == 0 {
+			start = time.Now()
+			if drainErr := w.DrainDurability(context.Background()); drainErr != nil {
+				b.Error(drainErr)
+				return
+			}
+			recordMax(&l.maxDrain, time.Since(start).Nanoseconds())
+			l.drains.Add(1)
+		}
+	}
+}
+
+func (l *reconcileBenchLive) stopAndWait() {
+	close(l.stop)
+	l.wg.Wait()
+}
+
 func BenchmarkWriterReconcileSnapshotConcurrentLive(b *testing.B) {
 	for _, shape := range []struct {
 		name     string
@@ -70,100 +188,9 @@ func BenchmarkWriterReconcileSnapshotConcurrentLive(b *testing.B) {
 		{name: "slow-scan-2ms", scanWait: 2 * time.Millisecond},
 	} {
 		b.Run(shape.name, func(b *testing.B) {
-			fs := vfs.NewMem()
-			st, err := store.Open("/meta", nil, store.WithFS(fs))
-			if err != nil {
-				b.Fatal(err)
-			}
-			b.Cleanup(func() { _ = st.Close() })
-			policy, err := selection.Open(st, []string{reconcileBenchCollection})
-			if err != nil {
-				b.Fatal(err)
-			}
-			selector := &delayedActiveSelector{delay: shape.scanWait}
-			w, err := Open(Config{
-				SegmentsDir:           "/segments",
-				FS:                    fs,
-				Store:                 st,
-				CollectionPolicy:      policy,
-				SnapshotSelector:      selector,
-				Logger:                slog.New(slog.NewTextHandler(io.Discard, nil)),
-				MaxSegmentBytes:       1 << 30,
-				MaxEventsPerBlock:     4096,
-				ReadLogRetentionBytes: 1 << 20,
-			})
-			if err != nil {
-				b.Fatal(err)
-			}
-			selector.activePath = filepath.Join(w.SegmentsDir(), SegmentFilename(w.ActiveIndex()))
-			b.Cleanup(func() { _ = w.Close() })
-
-			payload := []byte(`{"$type":"org.hypercerts.claim.activity","title":"bench"}`)
-			batch := make([]segment.Event, 0, 4096)
-			for row := range 8192 {
-				rev := fmt.Sprintf("benchrev%07d", row)
-				batch = append(batch, segment.Event{
-					Kind: segment.KindCreate, DID: fmt.Sprintf("did:plc:bench%011d", row%1024),
-					Collection: reconcileBenchCollection, Rkey: rev, Rev: rev, Payload: payload,
-				})
-				if len(batch) == cap(batch) {
-					if err := w.AppendBatch(context.Background(), batch); err != nil {
-						b.Fatal(err)
-					}
-					batch = batch[:0]
-				}
-			}
-			if len(batch) > 0 {
-				if err := w.AppendBatch(context.Background(), batch); err != nil {
-					b.Fatal(err)
-				}
-			}
-			if err := w.Flush(context.Background()); err != nil {
-				b.Fatal(err)
-			}
-
-			stop := make(chan struct{})
-			var liveWG sync.WaitGroup
-			var liveAppends, liveDrains, liveAppendTotal atomic.Int64
-			var maxAppend, maxDrain atomic.Int64
-			liveWG.Add(1)
-			go func() {
-				defer liveWG.Done()
-				clock := atmos.NewTIDClock(3)
-				seq := 0
-				for {
-					select {
-					case <-stop:
-						return
-					default:
-					}
-					ev := segment.Event{
-						Kind: segment.KindCreate, DID: "did:plc:livelanebench",
-						Collection: reconcileBenchCollection, Rkey: fmt.Sprintf("live%d", seq),
-						Rev: clock.Next().String(), Payload: payload,
-					}
-					start := time.Now()
-					if appendErr := w.Append(context.Background(), &ev); appendErr != nil {
-						b.Error(appendErr)
-						return
-					}
-					elapsed := time.Since(start).Nanoseconds()
-					liveAppendTotal.Add(elapsed)
-					liveAppends.Add(1)
-					recordMax(&maxAppend, elapsed)
-					seq++
-					time.Sleep(200 * time.Microsecond)
-					if seq%16 == 0 {
-						start = time.Now()
-						if drainErr := w.DrainDurability(context.Background()); drainErr != nil {
-							b.Error(drainErr)
-							return
-						}
-						recordMax(&maxDrain, time.Since(start).Nanoseconds())
-						liveDrains.Add(1)
-					}
-				}
-			}()
+			w, payload := openReconcileBenchWriter(b, shape.scanWait)
+			seedReconcileBenchRows(b, w, payload)
+			live := startReconcileBenchLiveWriter(b, w, payload)
 
 			const did = "did:plc:reconcilebench000000000"
 			clock := atmos.NewTIDClock(2)
@@ -189,19 +216,18 @@ func BenchmarkWriterReconcileSnapshotConcurrentLive(b *testing.B) {
 				}
 			}
 			b.StopTimer()
-			close(stop)
-			liveWG.Wait()
+			live.stopAndWait()
 
-			appends := liveAppends.Load()
+			appends := live.appends.Load()
 			if appends > 0 {
-				b.ReportMetric(float64(liveAppendTotal.Load())/float64(appends), "lock-wait-hold-avg-ns")
+				b.ReportMetric(float64(live.appendTotal.Load())/float64(appends), "lock-wait-hold-avg-ns")
 			}
-			b.ReportMetric(float64(maxAppend.Load()), "lock-wait-hold-max-ns")
-			b.ReportMetric(float64(maxDrain.Load()), "drain-lock-wait-hold-max-ns")
+			b.ReportMetric(float64(live.maxAppend.Load()), "lock-wait-hold-max-ns")
+			b.ReportMetric(float64(live.maxDrain.Load()), "drain-lock-wait-hold-max-ns")
 			b.ReportMetric(float64(appends)/float64(b.N), "live-appends/op")
 			b.ReportMetric(float64(reconcileTotal)/float64(b.N), "reconcile-wall-avg-ns")
 			b.ReportMetric(float64(maxReconcile), "reconcile-wall-max-ns")
-			_ = liveDrains.Load()
+			_ = live.drains.Load()
 		})
 	}
 }
