@@ -405,7 +405,7 @@ func Build(ctx context.Context, opts Options) (*Runtime, error) {
 		Cache:                  identcache.New(metaStore, identcache.DefaultTTL),
 		SkipHandleVerification: true,
 	}
-	rt.directory = directory
+	rt.directory = directory // hypercerts: repair fetch and policy recovery share the identity directory (TECH-1171).
 
 	stateStore := syncstate.New(metaStore)
 	tombstones := tombstone.New()
@@ -485,6 +485,7 @@ func Build(ctx context.Context, opts Options) (*Runtime, error) {
 	verifyFailures := newVerifyFailureLog(verifierLogger)
 	rt.verifyFailures = verifyFailures
 	rt.verifierMetrics = verifierMetrics
+	// hypercerts: coordinator-mode verifier wiring lives in verifier.go (TECH-1171).
 	verifier, err := newRuntimeVerifier(verifierBuildConfig{
 		opts:            opts,
 		directory:       directory,
@@ -596,7 +597,7 @@ func Build(ctx context.Context, opts Options) (*Runtime, error) {
 	orch, err := orchestrator.New(orchestrator.Config{
 		// hypercerts: A single policy owner spans bootstrap, live, retries and restart.
 		CollectionPolicy:           rt.CollectionPolicy,
-		Repair:                     rt.repair,
+		Repair:                     rt.repair, // hypercerts: TECH-1171
 		DroppedEvents:              recoverySink(recovery),
 		BackfillJobs:               rt.BackfillJobs,
 		Attribution:                eventAttribution,
@@ -1018,7 +1019,7 @@ func (r *Runtime) WaitSteadyState(ctx context.Context) error {
 	}
 }
 
-// newRepairFetchScheduler builds the steady-state repair fetch pool. Fetching
+// hypercerts: newRepairFetchScheduler builds the steady-state repair fetch pool. Fetching
 // passes nil Collections so ProjectResyncRows only performs replacement-set
 // validation during fetch; staging re-projects retained ops under the current
 // policy collections.
@@ -1115,6 +1116,7 @@ func (r *Runtime) Run(ctx context.Context) (runErr error) {
 		return r.orchestrator.Run(gctx)
 	}))
 
+	// hypercerts: run the durable repair coordinator and fetch scheduler after steady state (TECH-1171).
 	if r.repair != nil {
 		g.Go(r.goroutineRoot("repair", func() error {
 			if err := r.WaitSteadyState(gctx); err != nil {

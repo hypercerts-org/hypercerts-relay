@@ -62,6 +62,8 @@ var (
 
 const inboxSkipReason = "inbox_budget"
 
+const policyChangedAfterPartialPublish = "collection policy changed after partial snapshot publish"
+
 // InboxEnqueueOutcome reports the coordinator's exact decision for a gated
 // live event under the coordinator lock. InboxSkippedCommit means the commit
 // was not archived and a durable repair note was booked before returning.
@@ -2004,7 +2006,9 @@ func (c *Coordinator) unclaim(did string) {
 
 func (c *Coordinator) acquireHost(ctx context.Context, host string) func() {
 	if host == "" {
-		return func() {}
+		return func() {
+			// hypercerts: no host slot was acquired.
+		}
 	}
 	c.mu.Lock()
 	ch := c.hostLimits[host]
@@ -2296,7 +2300,7 @@ func (c *Coordinator) processJob(ctx context.Context, job *Job) error {
 			} else {
 				msg := "collection policy changed while repair was staged"
 				if cur.NextRow > 0 {
-					msg = "collection policy changed after partial snapshot publish"
+					msg = policyChangedAfterPartialPublish
 				}
 				c.abortPolicyChange(ctx, cur.DID, cur.Generation, msg)
 				continue
@@ -2402,7 +2406,7 @@ func (c *Coordinator) publishJob(ctx context.Context, job *Job, lease policygate
 			if !slices.Equal(unordered(policy.Collections), unordered(job.Collections)) || job.NextRow > 0 {
 				msg := "collection policy changed before snapshot publish"
 				if job.NextRow > 0 {
-					msg = "collection policy changed after partial snapshot publish"
+					msg = policyChangedAfterPartialPublish
 				}
 				c.abortPolicyChange(ctx, job.DID, job.Generation, msg)
 				return nil
@@ -2574,7 +2578,7 @@ func (c *Coordinator) publishJob(ctx context.Context, job *Job, lease policygate
 					if !slices.Equal(unordered(policy.Collections), unordered(job.Collections)) || job.NextRow > 0 {
 						msg := "collection policy changed before snapshot publish"
 						if job.NextRow > 0 {
-							msg = "collection policy changed after partial snapshot publish"
+							msg = policyChangedAfterPartialPublish
 						}
 						c.abortPolicyChange(ctx, job.DID, job.Generation, msg)
 						return nil
@@ -3112,7 +3116,9 @@ func (c *Coordinator) stageInboxAppliedState(b *pebble.Batch, rec *InboxRecord, 
 	case "identity":
 		return c.cfg.SyncStateStore.StageAppliedIdentitySeq(b, did, identitySeq)
 	default:
-		return func(bool) {}, nil
+		return func(bool) {
+			// hypercerts: no applied state to stage for this inbox record.
+		}, nil
 	}
 }
 

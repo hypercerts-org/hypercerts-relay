@@ -129,7 +129,7 @@ func acCommitFrame(t *testing.T, commit *comatproto.SyncSubscribeRepos_Commit) [
 	return encodeFrame(t, "#commit", body)
 }
 
-func acSyncFrame(t *testing.T, did string, rev string, seq int64) []byte {
+func acSyncFrame(t *testing.T, did, rev string, seq int64) []byte {
 	t.Helper()
 	syncEvt := &comatproto.SyncSubscribeRepos_Sync{
 		DID:  did,

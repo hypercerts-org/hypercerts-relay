@@ -55,6 +55,7 @@ func (o *Orchestrator) runSteadyState(ctx context.Context) error {
 			tombstoneCap = 0
 		}
 
+		// hypercerts: wire the durable repair coordinator into steady live ingest (TECH-1171).
 		var repairCoordinator live.RepairCoordinator
 		if o.cfg.Repair != nil {
 			repairCoordinator = o.cfg.Repair
@@ -62,7 +63,7 @@ func (o *Orchestrator) runSteadyState(ctx context.Context) error {
 		c, err := live.Open(live.Config{
 			// hypercerts: Bootstrap and restart share the same persisted collection policy.
 			CollectionPolicy:     o.cfg.CollectionPolicy,
-			Repair:               repairCoordinator,
+			Repair:               repairCoordinator, // hypercerts: TECH-1171
 			SnapshotSelector:     o.cfg.SnapshotSelector,
 			SnapshotRewriteGuard: o,
 			PolicyGate:           o.currentPolicyGate(),
@@ -110,6 +111,7 @@ func (o *Orchestrator) runSteadyState(ctx context.Context) error {
 			}
 			return fmt.Errorf("orchestrator: open steady-state live consumer: %w", err)
 		}
+		// hypercerts: repair staging must share the steady-state policy gate (TECH-1171).
 		if o.cfg.Repair != nil {
 			o.cfg.Repair.SetPolicyGate(c.PolicyGate())
 		}
@@ -173,7 +175,7 @@ func (o *Orchestrator) runSteadyWorkers(ctx context.Context, c *live.Consumer) e
 				Logger:        o.cfg.Logger,
 				Metrics:       o.cfg.BackfillMetrics,
 				DropMetrics:   o.cfg.DropMetrics,
-				Repair:        o.cfg.Repair,
+				Repair:        o.cfg.Repair, // hypercerts: TECH-1171
 				NewHostClient: o.cfg.BackfillNewHostClient,
 				// hypercerts: Unserved-record confirmation client and chain-advance store (TECH-1011).
 				NewHostXRPCClient: o.cfg.BackfillNewHostXRPCClient,
