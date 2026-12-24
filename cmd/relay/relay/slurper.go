@@ -399,6 +399,8 @@ func (s *Slurper) subscribeWithRedialer(ctx context.Context, host *models.Host, 
 			return
 		}
 		u := host.SubscribeReposURL()
+		// hypercerts: Keep the cursor requested by this dial so an OutdatedCursor
+		// advisory records the resume boundary that failed.
 		requestedCursor := int64(-1)
 		if hasCursor {
 			requestedCursor = cursor
