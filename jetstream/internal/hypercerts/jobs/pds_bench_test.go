@@ -454,19 +454,24 @@ func BenchmarkCheckpointRepositoryAcquisition(b *testing.B) {
 					job.close()
 					job = newCheckpointBenchJob(b, inventorySize)
 				}
-				did := job.dids[job.next]
-				job.next++
-				if _, err := job.manager.BeginRepositoryAttempt(job.jobID, did); err != nil {
-					b.Fatal(err)
-				}
-				b.StartTimer()
-				err := job.manager.CheckpointRepositoryAcquisition(job.jobID, did, revision, revision, "", 1)
-				b.StopTimer()
-				if err != nil {
-					b.Fatal(err)
-				}
+				checkpointBenchRepo(b, job, revision)
 			}
 		})
+	}
+}
+
+func checkpointBenchRepo(b *testing.B, job *checkpointBenchJob, revision string) {
+	b.Helper()
+	did := job.dids[job.next]
+	job.next++
+	if _, err := job.manager.BeginRepositoryAttempt(job.jobID, did); err != nil {
+		b.Fatal(err)
+	}
+	b.StartTimer()
+	err := job.manager.CheckpointRepositoryAcquisition(job.jobID, did, revision, revision, "", 1)
+	b.StopTimer()
+	if err != nil {
+		b.Fatal(err)
 	}
 }
 

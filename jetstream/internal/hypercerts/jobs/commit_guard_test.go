@@ -5,6 +5,7 @@ import (
 	"io"
 	"log/slog"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -217,4 +218,82 @@ func TestApplyHoldsDeactivationFence(t *testing.T) {
 		t.Fatal("cancel did not complete after Apply returned")
 	}
 	require.ErrorIs(t, f.m.Apply(f.job.ID, func() error { return nil }), ErrConflict)
+}
+
+type signalingPolicyDrainer struct {
+	*ingest.Writer
+	entered chan struct{}
+	once    sync.Once
+}
+
+func (d *signalingPolicyDrainer) DrainDurability(ctx context.Context) error {
+	d.once.Do(func() { close(d.entered) })
+	return d.Writer.DrainDurability(ctx)
+}
+
+func TestApplyHoldsPolicyAdmissionThroughWrite(t *testing.T) {
+	m, db := newManager(t, t.TempDir())
+	t.Cleanup(func() { _ = db.Close() })
+	const domain = "job-apply-policy"
+	history, err := attribution.Open(db, "stream", domain)
+	require.NoError(t, err)
+	require.NoError(t, history.EnsureInitialPolicyHistory(attribution.Policy{Revision: 1, Collections: []string{"app.bsky.feed.post"}}, nil))
+	writer, err := ingest.Open(ingest.Config{
+		SegmentsDir:       filepath.Join(t.TempDir(), "segments"),
+		Store:             db,
+		Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
+		CollectionPolicy:  m.policy,
+		Attribution:       history,
+		AttributionDomain: domain,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = writer.Close() })
+	drainer := &signalingPolicyDrainer{Writer: writer, entered: make(chan struct{})}
+	gate := policygate.New(m.policy, drainer, domain)
+	m.BindPolicyAdoption(gate, history, domain)
+	job, err := m.AddSourceWithRevision(guardSource, 1)
+	require.NoError(t, err)
+	prepareRunningJob(t, m, job)
+	m.SetPolicyAdvanceSender(func(context.Context, string, uint64, uint64) error { return nil })
+
+	started, release := make(chan struct{}), make(chan struct{})
+	applyDone := make(chan error, 1)
+	go func() {
+		applyDone <- m.Apply(job.ID, func() error {
+			close(started)
+			<-release
+			return nil
+		})
+	}()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Apply callback did not start")
+	}
+	adoptDone := make(chan error, 1)
+	go func() {
+		_, policyErr := m.SetPolicy(t.Context(), 1, []string{"app.bsky.feed.like"})
+		adoptDone <- policyErr
+	}()
+	select {
+	case <-drainer.entered:
+		close(release)
+		<-applyDone
+		t.Fatal("policy adoption drained durability while Apply write was in flight")
+	case <-time.After(200 * time.Millisecond):
+	}
+	close(release)
+	require.NoError(t, <-applyDone)
+	select {
+	case err := <-adoptDone:
+		require.NoError(t, err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("policy adoption did not complete after Apply returned")
+	}
+	select {
+	case <-drainer.entered:
+	default:
+		t.Fatal("policy adoption never drained durability")
+	}
+	require.Equal(t, uint64(2), m.policy.Current().Revision)
 }

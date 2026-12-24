@@ -60,21 +60,9 @@ func (r *mergeRunner) run(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		all, err := ingest.SegmentFilesFS(r.fs, r.sourceDir)
+		todo, err := r.collectMergeTodo(fromIdx)
 		if err != nil {
-			return fmt.Errorf("orchestrator: merge: list source segments: %w", err)
-		}
-		var todo []ingest.SegmentFile
-		expectIdx := fromIdx
-		for _, sf := range all {
-			if sf.Idx < fromIdx {
-				continue
-			}
-			if sf.Idx != expectIdx {
-				return fmt.Errorf("orchestrator: merge: source index gap: expected %d, got %d", expectIdx, sf.Idx)
-			}
-			todo = append(todo, sf)
-			expectIdx++
+			return err
 		}
 		for _, sf := range todo {
 			if err := ctx.Err(); err != nil {
@@ -95,6 +83,26 @@ func (r *mergeRunner) run(ctx context.Context) error {
 		}
 		return nil
 	})
+}
+
+func (r *mergeRunner) collectMergeTodo(fromIdx uint64) ([]ingest.SegmentFile, error) {
+	all, err := ingest.SegmentFilesFS(r.fs, r.sourceDir)
+	if err != nil {
+		return nil, fmt.Errorf("orchestrator: merge: list source segments: %w", err)
+	}
+	var todo []ingest.SegmentFile
+	expectIdx := fromIdx
+	for _, sf := range all {
+		if sf.Idx < fromIdx {
+			continue
+		}
+		if sf.Idx != expectIdx {
+			return nil, fmt.Errorf("orchestrator: merge: source index gap: expected %d, got %d", expectIdx, sf.Idx)
+		}
+		todo = append(todo, sf)
+		expectIdx++
+	}
+	return todo, nil
 }
 
 func (r *mergeRunner) simulateCrash(ctx context.Context, point crashpoint.Point) error {
