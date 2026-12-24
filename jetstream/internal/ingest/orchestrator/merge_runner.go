@@ -205,7 +205,11 @@ func (r *mergeRunner) processSourceSegment(ctx context.Context, sf ingest.Segmen
 						} else {
 							destination := ingest.AttributionMetadata{StreamID: r.destinationStreamID, Policy: full, Provenance: attribution.ProvenanceReconciliation}
 							plan, prepErr := prepareScopePlan(destination)
-							if prepErr != nil {
+							if errors.Is(prepErr, ingest.ErrAccountUnavailable) {
+								// A replay can meet a later inactive account already in
+								// the destination; skip the marker, as at commit.
+								ev.Seq = 0
+							} else if prepErr != nil {
 								appendErr = prepErr
 							} else if plan != nil {
 								commitErr := r.dst.CommitSnapshot(ctx, plan, ingest.SnapshotCommitOptions{})
@@ -237,6 +241,10 @@ func (r *mergeRunner) processSourceSegment(ctx context.Context, sf ingest.Segmen
 							plan, prepErr := prepareScopePlan(destination)
 							if errors.Is(prepErr, ingest.ErrSnapshotStale) {
 								continue
+							}
+							if errors.Is(prepErr, ingest.ErrAccountUnavailable) {
+								ev.Seq = 0
+								break
 							}
 							if prepErr != nil {
 								appendErr = prepErr
