@@ -27,6 +27,8 @@ func (s rateScheduler) AddWork(ctx context.Context, repo string, ev *stream.XRPC
 	if s.noteSeq != nil {
 		s.noteSeq(ev.Sequence())
 	}
+	// hypercerts: Hold later frames behind an in-flight #info continuity-loss
+	// callback and bind each frame to the episode active at admission.
 	if s.infoBarrier != nil {
 		if ev.RepoInfo != nil {
 			if err := s.infoBarrier.start(ctx); err != nil {
