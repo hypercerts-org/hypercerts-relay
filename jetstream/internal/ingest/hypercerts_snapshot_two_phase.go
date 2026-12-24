@@ -283,41 +283,13 @@ func (w *Writer) PrepareSnapshot(ctx context.Context, snapshot Snapshot) (*Snaps
 		}
 	}
 	state := &snapshotArchiveState{latest: map[string]segment.Event{}}
-	filtered := func(events []segment.Event) error {
-		if err := ctx.Err(); err != nil {
-			return fmt.Errorf("snapshot archive scan: %w", err)
-		}
-		for i := range events {
-			row := events[i]
-			if row.Seq >= cut.cutSeq {
-				continue
-			}
-			if err := state.observe(snapshot, row); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-	if err := w.scanSnapshotArchiveCut(ctx, snapshot, cut, filtered); err != nil {
+	if err := w.scanPreparedSnapshot(ctx, snapshot, cut, state); err != nil {
 		release()
 		return nil, err
 	}
-	for _, entry := range cut.pending {
-		if entry == nil {
-			continue
-		}
-		if err := ctx.Err(); err != nil {
-			release()
-			return nil, fmt.Errorf("snapshot archive scan: %w", err)
-		}
-		row := *entry.Event()
-		if row.Seq >= cut.cutSeq {
-			continue
-		}
-		if err := state.observe(snapshot, row); err != nil {
-			release()
-			return nil, err
-		}
+	if err := observePendingSnapshotRows(ctx, snapshot, cut, state); err != nil {
+		release()
+		return nil, err
 	}
 	if state.accountUnavailable {
 		release()
@@ -346,6 +318,44 @@ func (w *Writer) PrepareSnapshot(ctx context.Context, snapshot Snapshot) (*Snaps
 		watchID:  watchID,
 		epoch:    cut.epoch,
 	}, nil
+}
+
+func (w *Writer) scanPreparedSnapshot(ctx context.Context, snapshot Snapshot, cut snapshotCut, state *snapshotArchiveState) error {
+	filtered := func(events []segment.Event) error {
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("snapshot archive scan: %w", err)
+		}
+		for i := range events {
+			row := events[i]
+			if row.Seq >= cut.cutSeq {
+				continue
+			}
+			if err := state.observe(snapshot, row); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	return w.scanSnapshotArchiveCut(ctx, snapshot, cut, filtered)
+}
+
+func observePendingSnapshotRows(ctx context.Context, snapshot Snapshot, cut snapshotCut, state *snapshotArchiveState) error {
+	for _, entry := range cut.pending {
+		if entry == nil {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("snapshot archive scan: %w", err)
+		}
+		row := *entry.Event()
+		if row.Seq >= cut.cutSeq {
+			continue
+		}
+		if err := state.observe(snapshot, row); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func skipSnapshotSegmentPath(path string, activeIdx uint64) bool {
@@ -489,34 +499,35 @@ func (w *Writer) CommitSnapshot(ctx context.Context, plan *SnapshotPlan, opts Sn
 		return fmt.Errorf("ingest: invalid snapshot plan")
 	}
 	defer plan.Close()
-	run := func() error {
-		commit := func(current selection.Policy) error {
-			return runGuardedCommit(ctx, func() error {
-				if !plan.noop {
-					if err := w.commitSnapshotLocked(ctx, plan); err != nil {
-						return err
-					}
-				}
-				if opts.After != nil {
-					return opts.After(ctx, current)
-				}
-				return nil
-			})
-		}
-		if opts.Gate != nil {
-			return opts.Gate.Commit(ctx, opts.Lease, commit)
-		}
-		return commit(selection.Policy{})
-	}
 	if guard := w.cfg.SnapshotRewriteGuard; guard != nil {
 		return guard.WithSnapshotCommitLock(func() error {
 			if guard.RewriteEpoch() != plan.epoch {
 				return ErrSnapshotStale
 			}
-			return run()
+			return w.commitPreparedSnapshot(ctx, plan, opts)
 		})
 	}
-	return run()
+	return w.commitPreparedSnapshot(ctx, plan, opts)
+}
+
+func (w *Writer) commitPreparedSnapshot(ctx context.Context, plan *SnapshotPlan, opts SnapshotCommitOptions) error {
+	commit := func(current selection.Policy) error {
+		return runGuardedCommit(ctx, func() error {
+			if !plan.noop {
+				if err := w.commitSnapshotLocked(ctx, plan); err != nil {
+					return err
+				}
+			}
+			if opts.After != nil {
+				return opts.After(ctx, current)
+			}
+			return nil
+		})
+	}
+	if opts.Gate != nil {
+		return opts.Gate.Commit(ctx, opts.Lease, commit)
+	}
+	return commit(selection.Policy{})
 }
 
 func (w *Writer) commitSnapshotLocked(ctx context.Context, plan *SnapshotPlan) error {
@@ -534,20 +545,9 @@ func (w *Writer) commitSnapshotLocked(ctx context.Context, plan *SnapshotPlan) e
 	if w.closed {
 		return ErrClosed
 	}
-	var delta []snapshotWatchRow
-	if plan.watchID != 0 {
-		if watch := w.removeSnapshotWatchLocked(plan.watchID); watch != nil {
-			delta = watch.rows
-		}
-	}
 	state := plan.base.clone()
-	if len(delta) > 1 {
-		sort.SliceStable(delta, func(i, j int) bool { return delta[i].event.Seq < delta[j].event.Seq })
-	}
-	for i := range delta {
-		if err := state.observe(plan.snapshot, delta[i].event); err != nil {
-			return err
-		}
+	if err := w.applySnapshotWatchDeltaLocked(plan, state); err != nil {
+		return err
 	}
 	if state.accountUnavailable {
 		return ErrAccountUnavailable
@@ -577,34 +577,65 @@ func (w *Writer) commitSnapshotLocked(ctx context.Context, plan *SnapshotPlan) e
 			return err
 		}
 	}
-	finalFlushed := false
-	for i := range candidates {
-		accepted := &candidates[i]
-		full, appendErr := w.active.Append(accepted.event)
-		if appendErr != nil {
-			appendErr = w.wrapSegmentPersistenceError("appending batch event", fmt.Errorf("ingest: append: %w", appendErr))
-			return errors.Join(appendErr, w.discardCandidateAttributions(candidates[i:], metadata))
-		}
-		if publishErr := w.publishBatchCandidate(accepted, &rows[accepted.originalIndex], metadata); publishErr != nil {
-			return errors.Join(publishErr, w.discardCandidateAttributions(candidates[i+1:], metadata))
-		}
-		if full {
-			if i == len(candidates)-1 {
-				if err := w.flushAndRotateWithExtraLocked(ctx, extra); err != nil {
-					return err
-				}
-				finalFlushed = true
-			} else if err := w.flushAndRotateLocked(ctx); err != nil {
-				return err
-			}
+	return w.appendSnapshotCandidatesLocked(ctx, rows, candidates, metadata, extra)
+}
+
+func (w *Writer) applySnapshotWatchDeltaLocked(plan *SnapshotPlan, state *snapshotArchiveState) error {
+	var delta []snapshotWatchRow
+	if plan.watchID != 0 {
+		if watch := w.removeSnapshotWatchLocked(plan.watchID); watch != nil {
+			delta = watch.rows
 		}
 	}
-	if !finalFlushed {
-		if err := w.flushAndRotateWithExtraLocked(ctx, extra); err != nil {
+	if len(delta) > 1 {
+		sort.SliceStable(delta, func(i, j int) bool { return delta[i].event.Seq < delta[j].event.Seq })
+	}
+	for i := range delta {
+		if err := state.observe(plan.snapshot, delta[i].event); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func (w *Writer) appendSnapshotCandidatesLocked(ctx context.Context, rows []segment.Event, candidates []acceptedCandidate, metadata *AttributionMetadata, extra func(*pebble.Batch) error) error {
+	finalFlushed := false
+	for i := range candidates {
+		full, appendErr := w.appendSnapshotCandidateLocked(rows, candidates, i, metadata)
+		if appendErr != nil {
+			return appendErr
+		}
+		if !full {
+			continue
+		}
+		if i == len(candidates)-1 {
+			if err := w.flushAndRotateWithExtraLocked(ctx, extra); err != nil {
+				return err
+			}
+			finalFlushed = true
+			continue
+		}
+		if err := w.flushAndRotateLocked(ctx); err != nil {
+			return err
+		}
+	}
+	if finalFlushed {
+		return nil
+	}
+	return w.flushAndRotateWithExtraLocked(ctx, extra)
+}
+
+func (w *Writer) appendSnapshotCandidateLocked(rows []segment.Event, candidates []acceptedCandidate, i int, metadata *AttributionMetadata) (bool, error) {
+	accepted := &candidates[i]
+	full, appendErr := w.active.Append(accepted.event)
+	if appendErr != nil {
+		appendErr = w.wrapSegmentPersistenceError("appending batch event", fmt.Errorf("ingest: append: %w", appendErr))
+		return false, errors.Join(appendErr, w.discardCandidateAttributions(candidates[i:], metadata))
+	}
+	if publishErr := w.publishBatchCandidate(accepted, &rows[accepted.originalIndex], metadata); publishErr != nil {
+		return false, errors.Join(publishErr, w.discardCandidateAttributions(candidates[i+1:], metadata))
+	}
+	return full, nil
 }
 
 // flushAndRotateWithExtraLocked stages extra durable metadata into the same
