@@ -113,7 +113,9 @@ func (r *Relay) ListHosts(ctx context.Context, cursor int64, limit int, everActi
 const hostStatusNotBannedClause = "id = ? AND status <> ?"
 
 func (r *Relay) UpdateHostStatus(ctx context.Context, hostID uint64, status models.HostStatus) error {
-	r.sourcesLk.Lock()
+	if err := r.sourcesLk.LockContext(ctx); err != nil {
+		return err
+	}
 	defer r.sourcesLk.Unlock()
 
 	// hypercerts: Automatic runtime status writes cannot override bans or source policy.

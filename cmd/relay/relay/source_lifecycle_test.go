@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -219,6 +220,163 @@ func TestSourceDisableDuplicateAddAndReenableResumeDurableCursor(t *testing.T) {
 		host, err := r.GetHostByID(ctx, validated.HostID)
 		return err == nil && host.LastSeq == 8 && host.Status == models.HostStatusActive
 	}, 5*time.Second, time.Millisecond)
+}
+
+func TestSourceStopUnblocksCancelledStatusCallbackAndStopsBeforeRetry(t *testing.T) {
+	ctx := context.Background()
+	fixture := newSourceFixture(t)
+	r, db, _ := newSourceLifecycleRelay(t)
+	callbackEntered := make(chan struct{})
+	releaseCallback := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseCallback) }) }
+	t.Cleanup(release)
+	r.Slurper.Config.PersistHostStatusCallback = func(ctx context.Context, hostID uint64, status models.HostStatus) error {
+		close(callbackEntered)
+		<-releaseCallback
+		return r.UpdateHostStatus(ctx, hostID, status)
+	}
+
+	validated, connection := addPassedSource(t, r, fixture)
+	connection.emit(t, &stream.XRPCStreamEvent{Error: &stream.ErrorFrame{Error: "FutureCursor", Message: "future cursor"}})
+	select {
+	case <-callbackEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("status callback did not start")
+	}
+
+	result := make(chan error, 1)
+	go func() {
+		_, err := r.SetSourceState(ctx, validated.HostID, validated.Revision, models.SourceStateDisabled)
+		result <- err
+	}()
+	require.Eventually(t, func() bool {
+		r.Slurper.subsLk.Lock()
+		sub := r.Slurper.subs[fixture.host]
+		r.Slurper.subsLk.Unlock()
+		return sub != nil && sub.ctx.Err() != nil
+	}, 5*time.Second, time.Millisecond)
+	release()
+
+	select {
+	case err := <-result:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("source stop deadlocked waiting for the cancelled status callback")
+	}
+	require.False(t, r.Slurper.CheckIfSubscribed(fixture.host))
+	select {
+	case <-connection.closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("disabled source connection was not stopped before retry")
+	}
+
+	var storedSource models.Source
+	require.NoError(t, db.Where("host_id = ?", validated.HostID).First(&storedSource).Error)
+	require.Equal(t, models.SourceStateDisabled, storedSource.State)
+	var storedHost models.Host
+	require.NoError(t, db.First(&storedHost, validated.HostID).Error)
+	require.Equal(t, models.HostStatusOffline, storedHost.Status)
+
+	enabled, err := r.SetSourceState(ctx, validated.HostID, storedSource.Revision, models.SourceStateEnabled)
+	require.NoError(t, err)
+	require.Equal(t, models.SourceStateEnabled, enabled.DesiredState)
+	_ = fixture.next(t)
+}
+
+func TestReenableWaitsForDrainingSubscriptionBeforeCursorFlush(t *testing.T) {
+	ctx := context.Background()
+	fixture := newSourceFixture(t)
+	r, db, processed := newSourceLifecycleRelay(t)
+	flushEntered := make(chan struct{})
+	releaseFlush := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseFlush) }) }
+	t.Cleanup(release)
+	var blockOnce sync.Once
+	r.Slurper.Config.PersistCursorCallback = func(ctx context.Context, cursors *[]HostCursor) error {
+		blockOnce.Do(func() {
+			close(flushEntered)
+			<-releaseFlush
+		})
+		return r.PersistHostCursors(ctx, cursors)
+	}
+
+	validated, connection := addPassedSource(t, r, fixture)
+	connection.emit(t, &stream.XRPCStreamEvent{RepoIdentity: &comatproto.SyncSubscribeRepos_Identity{
+		Seq: 7, Did: "did:plc:abcdefghijklmnopqrstuvwx", Time: "2026-09-07T12:00:00Z",
+	}})
+	select {
+	case sequence := <-processed:
+		require.Equal(t, int64(7), sequence)
+	case <-time.After(5 * time.Second):
+		t.Fatal("source event was not processed")
+	}
+
+	disableCtx, cancelDisable := context.WithCancel(ctx)
+	disableResult := make(chan error, 1)
+	go func() {
+		_, err := r.SetSourceState(disableCtx, validated.HostID, validated.Revision, models.SourceStateDisabled)
+		disableResult <- err
+	}()
+	select {
+	case <-flushEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("draining subscription did not start its final cursor flush")
+	}
+	cancelDisable()
+	select {
+	case err := <-disableResult:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(5 * time.Second):
+		t.Fatal("disable did not return when its wait context was cancelled")
+	}
+	require.True(t, r.Slurper.CheckIfSubscribed(fixture.host), "the cancelled subscription is still draining")
+
+	enableResult := make(chan error, 1)
+	var enabled *SourceView
+	go func() {
+		var err error
+		enabled, err = r.SetSourceState(ctx, validated.HostID, validated.Revision+1, models.SourceStateEnabled)
+		enableResult <- err
+	}()
+	select {
+	case err := <-enableResult:
+		t.Fatalf("enable completed while the old subscription was draining: %v", err)
+	default:
+	}
+	require.Eventually(t, func() bool {
+		probeCtx, cancel := context.WithTimeout(ctx, 10*time.Millisecond)
+		defer cancel()
+		if err := r.sourcesLk.LockContext(probeCtx); err != nil {
+			return true
+		}
+		r.sourcesLk.Unlock()
+		return false
+	}, 5*time.Second, time.Millisecond, "enable did not block on the draining subscription")
+	select {
+	case err := <-enableResult:
+		t.Fatalf("enable completed while the old subscription was draining: %v", err)
+	default:
+	}
+	var duringDrain models.Source
+	require.NoError(t, db.Where("host_id = ?", validated.HostID).First(&duringDrain).Error)
+	require.Equal(t, models.SourceStateDisabled, duringDrain.State)
+
+	release()
+	select {
+	case err := <-enableResult:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("enable did not finish after the old subscription drained")
+	}
+	require.Equal(t, models.SourceStateEnabled, enabled.DesiredState)
+	resumed := fixture.next(t)
+	require.Equal(t, "7", resumed.cursor, "reconnect uses the cursor persisted by the drained subscription")
+	host, err := r.GetHostByID(ctx, validated.HostID)
+	require.NoError(t, err)
+	require.Equal(t, int64(7), host.LastSeq)
+	require.Equal(t, models.HostStatusOffline, host.Status, "old cursor flush must not activate the re-enabled host")
 }
 
 func TestSourceRestartOnlyReconnectsEnabledPassedPolicies(t *testing.T) {

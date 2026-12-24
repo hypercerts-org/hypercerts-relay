@@ -412,6 +412,17 @@ func (r *Relay) SetSourceState(ctx context.Context, hostID, expectedRevision uin
 		if err := r.checkSourceEnablement(ctx, source, host); err != nil {
 			return nil, err
 		}
+		if r.Slurper != nil {
+			// hypercerts: Do not commit an enable while an earlier subscription is still draining.
+			if err := r.Slurper.WaitForStoppingSubscription(ctx, host.Hostname); err != nil {
+				return nil, err
+			}
+			// The draining subscription may have persisted a newer saved cursor.
+			host, err = r.GetHostByID(ctx, host.ID)
+			if err != nil {
+				return nil, err
+			}
+		}
 	}
 	if source.State == state && state == models.SourceStateEnabled && source.ValidationStatus == models.SourceValidationPassed {
 		// An explicit enable acknowledges a newer validation revision even when
@@ -1025,6 +1036,17 @@ func (r *Relay) SetSourceBlocked(ctx context.Context, hostname string, blocked b
 	}
 	if source.State == state && host.Status == status {
 		return r.reconcileSourceLocked(ctx, source, host)
+	}
+	if state == models.SourceStateEnabled && r.Slurper != nil {
+		// hypercerts: Do not commit an enable while an earlier subscription is still draining.
+		if err := r.Slurper.WaitForStoppingSubscription(ctx, hostname); err != nil {
+			return err
+		}
+		// The draining subscription may have persisted a newer saved cursor.
+		host, err = r.GetHostByID(ctx, host.ID)
+		if err != nil {
+			return err
+		}
 	}
 	if err := r.applySourceBlock(ctx, source, host, state, status); err != nil {
 		return err
