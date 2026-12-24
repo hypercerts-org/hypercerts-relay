@@ -32,7 +32,11 @@ type PDSProcessor struct {
 	Manager    *Manager
 	HTTPClient *http.Client
 	Directory  *identity.Directory
-	Reconcile  func(context.Context, ingest.Snapshot) error
+	// Reconcile applies one repository snapshot. It must use the provided
+	// context for its durable writes (CommitSnapshot/WithCommitGuard) so job
+	// cancellation and source removal wait for an in-flight commit; writes
+	// outside that guarded path are not fenced by Manager.ApplyContext.
+	Reconcile func(context.Context, ingest.Snapshot) error
 	// RepoWorkers bounds how many repositories of one job are acquired at
 	// once. Zero or negative acquires one repository at a time.
 	RepoWorkers int

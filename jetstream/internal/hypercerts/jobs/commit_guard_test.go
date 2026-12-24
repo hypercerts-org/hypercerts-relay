@@ -182,3 +182,39 @@ func TestJobCommitAfterDeactivationWritesNothing(t *testing.T) {
 		})
 	}
 }
+
+func TestApplyHoldsDeactivationFence(t *testing.T) {
+	f := newCommitGuardFixture(t)
+	started, release := make(chan struct{}), make(chan struct{})
+	applyDone := make(chan error, 1)
+	go func() {
+		applyDone <- f.m.Apply(f.job.ID, func() error {
+			close(started)
+			<-release
+			return nil
+		})
+	}()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Apply callback did not start")
+	}
+	canceled := make(chan error, 1)
+	go func() { canceled <- f.m.Cancel(f.job.ID) }()
+	select {
+	case err := <-canceled:
+		close(release)
+		<-applyDone
+		t.Fatalf("cancel returned while Apply callback could still write: %v", err)
+	case <-time.After(200 * time.Millisecond):
+	}
+	close(release)
+	require.NoError(t, <-applyDone)
+	select {
+	case err := <-canceled:
+		require.NoError(t, err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("cancel did not complete after Apply returned")
+	}
+	require.ErrorIs(t, f.m.Apply(f.job.ID, func() error { return nil }), ErrConflict)
+}

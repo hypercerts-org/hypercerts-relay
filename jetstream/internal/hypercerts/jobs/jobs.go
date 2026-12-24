@@ -1290,10 +1290,20 @@ func (m *Manager) commitGuard(id string, admitted uint64) ingest.CommitGuard {
 	}
 }
 
-// Apply runs write if the job is active. Unlike a snapshot commit, write is not
-// protected against a concurrent cancellation.
+// Apply runs write if the job is active and holds the deactivation fence for
+// the whole write, so cancel and source removal wait for it to return. The
+// callback cannot carry a commit guard; long preparations and callbacks that
+// use the writer must use ApplyContext with its context instead.
 func (m *Manager) Apply(id string, write func() error) error {
-	return m.ApplyContext(context.Background(), id, func(context.Context) error { return write() })
+	m.commitFence.RLock()
+	defer m.commitFence.RUnlock()
+	m.mu.Lock()
+	active := m.active(id)
+	m.mu.Unlock()
+	if !active {
+		return ErrConflict
+	}
+	return write()
 }
 
 // ApplyContext validates job activity without holding Manager.mu across the
