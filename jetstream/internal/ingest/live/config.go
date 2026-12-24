@@ -42,14 +42,14 @@ const (
 	CursorKey = "relay/cursor"
 )
 
-// RepairBooking is the narrow repair dependency the live consumer needs in
+// hypercerts: RepairBooking is the narrow repair dependency the live consumer needs in
 // both bootstrap and steady state: latch inspection and exact-rev booking.
 type RepairBooking interface {
 	BookingFailed() error
 	RequireRepair(did, reason, requiredRev string) error
 }
 
-// RepairInbox is the steady-state repair dependency available to the live
+// hypercerts: RepairInbox is the steady-state repair dependency available to the live
 // consumer: gate inspection and non-blocking inbox capture. It deliberately
 // excludes resync admission and any waiting/budget operations.
 type RepairInbox interface {
@@ -57,7 +57,7 @@ type RepairInbox interface {
 	TryEnqueueInbox(ctx context.Context, in repair.InboxInput) (repair.InboxEnqueueOutcome, error)
 }
 
-// RepairCoordinator is the complete repair dependency the live consumer may
+// hypercerts: RepairCoordinator is the complete repair dependency the live consumer may
 // hold in steady state.
 type RepairCoordinator interface {
 	RepairBooking

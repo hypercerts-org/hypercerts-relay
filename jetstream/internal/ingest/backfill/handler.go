@@ -67,7 +67,7 @@ func (h *SegmentHandler) SetDropMetrics(m *ingest.DropMetrics) { h.dropMetrics =
 
 func (h *SegmentHandler) SetCompletionBatcher(b *completionBatcher) { h.completions = b }
 
-// SetRepair wires the durable bounded repair coordinator (TECH-1171).
+// hypercerts: SetRepair wires the durable bounded repair coordinator (TECH-1171).
 func (h *SegmentHandler) SetRepair(r *repair.Coordinator) { h.repair = r }
 
 // HandleRepo snapshots managed policy once, then keeps its admission lease for
@@ -102,6 +102,7 @@ func (h *SegmentHandler) HandleRepo(ctx context.Context, did atmos.DID, r *repo.
 // (collection/rkey) the serving PDS confirmed absent; the replacement omits
 // them, so reconciliation deletes any stale archived row.
 func (h *SegmentHandler) HandleRepoResync(ctx context.Context, did atmos.DID, r *repo.Repo, commit *repo.Commit, unserved map[string]struct{}) error {
+	// hypercerts: route managed resyncs through durable repair when configured (TECH-1171).
 	if h.repair != nil {
 		return h.handleCoordinatorResync(ctx, did, r, commit, unserved)
 	}

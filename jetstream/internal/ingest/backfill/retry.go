@@ -205,7 +205,7 @@ func newRetryRunner(cfg RetryConfig) (*retryRunner, error) {
 	handler.attribution = cfg.Attribution
 	handler.streamID = cfg.AttributionStreamID
 	handler.SetDropMetrics(cfg.DropMetrics)
-	handler.SetRepair(cfg.Repair)
+	handler.SetRepair(cfg.Repair) // hypercerts: TECH-1171
 	return &retryRunner{
 		cfg:             cfg,
 		syncClient:      atmossync.NewClient(atmossync.Options{Client: xc}),
@@ -396,6 +396,7 @@ func (r *retryRunner) tryRepo(ctx context.Context, cand retryCandidate) (string,
 	if len(unserved) > 0 && r.cfg.SyncStateStore != nil && r.cfg.SyncStateStore.IsChainPromotionBlocked(cand.DID) {
 		return host, viaFallback, syncstate.ErrChainPromotionBlocked
 	}
+	// hypercerts: carry the retry target host/PDS into the repair coordinator (TECH-1171).
 	handlerCtx := repair.WithTarget(ctx, cand.Host, cand.PDS)
 	if err := r.handler.HandleRepoResync(handlerCtx, cand.DID, rp, commit, unserved); err != nil {
 		if isLocalHandlerError(err) {

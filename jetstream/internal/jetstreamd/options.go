@@ -257,6 +257,7 @@ func (o Options) effectiveResyncInterval() time.Duration {
 	return DefaultResyncInterval
 }
 
+// hypercerts: effective repair fetch pool size (TECH-1171).
 func (o Options) effectiveResyncWorkers() int {
 	if o.ResyncWorkers > 0 {
 		return o.ResyncWorkers
@@ -264,6 +265,7 @@ func (o Options) effectiveResyncWorkers() int {
 	return DefaultResyncWorkers
 }
 
+// hypercerts: effective repair fetch timeout (TECH-1171).
 func (o Options) effectiveResyncTimeout() time.Duration {
 	if o.ResyncTimeout > 0 {
 		return o.ResyncTimeout

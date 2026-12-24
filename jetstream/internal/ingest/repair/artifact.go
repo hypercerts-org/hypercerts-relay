@@ -213,7 +213,7 @@ func blobSizeForRows(rows []segment.Event) int64 {
 	return total
 }
 
-func readBlob(fs vfs.FS, path string, wantSHA string, maxBytes int64) ([]segment.Event, blobInfo, error) {
+func readBlob(fs vfs.FS, path, wantSHA string, maxBytes int64) ([]segment.Event, blobInfo, error) {
 	info := blobInfo{}
 	file, err := repairFS(fs).Open(path)
 	if err != nil {

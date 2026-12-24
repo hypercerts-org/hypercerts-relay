@@ -308,6 +308,7 @@ func serveCommand() *cli.Command {
 				Sources: cli.EnvVars("JETSTREAM_RESYNC_INTERVAL"),
 				Value:   jetstreamd.DefaultResyncInterval,
 			},
+			// hypercerts: Durable repair pipeline limits (TECH-1171).
 			&cli.IntFlag{
 				Name:    "repair-max-active-jobs",
 				Usage:   "Maximum durable per-DID repair jobs active at once. 0 uses the production default.",
@@ -596,14 +597,14 @@ func serveOptionsFromCommand(cmd *cli.Command) (jetstreamd.Options, error) {
 		BackfillRepos:                  backfillRepos,
 		SkipMergeDiscovery:             skipMergeDiscovery,
 		FailedRepoRetryInterval:        cmd.Duration("failed-repo-retry-interval"),
-		ResyncInterval:                 cmd.Duration("resync-interval"), // hypercerts: TECH-1011
-		ResyncWorkers:                  cmd.Int("resync-workers"),       // hypercerts: TECH-1171
-		ResyncTimeout:                  cmd.Duration("resync-timeout"),  // hypercerts: TECH-1171
-		RepairMaxActiveJobs:            cmd.Int("repair-max-active-jobs"),
-		RepairMaxStageBytes:            cmd.Int64("repair-max-stage-bytes"),
-		RepairMaxInboxRows:             cmd.Int("repair-max-inbox-rows"),
-		RepairMaxInboxBytes:            cmd.Int64("repair-max-inbox-bytes"),
-		RepairChunkRows:                cmd.Int("repair-chunk-rows"),
+		ResyncInterval:                 cmd.Duration("resync-interval"),     // hypercerts: TECH-1011
+		ResyncWorkers:                  cmd.Int("resync-workers"),           // hypercerts: TECH-1171
+		ResyncTimeout:                  cmd.Duration("resync-timeout"),      // hypercerts: TECH-1171
+		RepairMaxActiveJobs:            cmd.Int("repair-max-active-jobs"),   // hypercerts: TECH-1171
+		RepairMaxStageBytes:            cmd.Int64("repair-max-stage-bytes"), // hypercerts: TECH-1171
+		RepairMaxInboxRows:             cmd.Int("repair-max-inbox-rows"),    // hypercerts: TECH-1171
+		RepairMaxInboxBytes:            cmd.Int64("repair-max-inbox-bytes"), // hypercerts: TECH-1171
+		RepairChunkRows:                cmd.Int("repair-chunk-rows"),        // hypercerts: TECH-1171
 		FailedRepoRetryWorkers:         cmd.Int("failed-repo-retry-workers"),
 		FailedRepoRetryHostWorkers:     cmd.Int("failed-repo-retry-host-workers"),
 		FailedRepoRetryMaxDelay:        cmd.Duration("failed-repo-retry-max-delay"),

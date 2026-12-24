@@ -247,7 +247,7 @@ func (f *ResyncNoteFetcher) verifyCommitSignature(ctx context.Context, did atmos
 	}
 	pubkey, keyErr := id.PublicKey()
 	if keyErr == nil {
-		if sigErr := c.VerifySignature(pubkey); sigErr == nil {
+		if c.VerifySignature(pubkey) == nil {
 			return nil
 		}
 	}

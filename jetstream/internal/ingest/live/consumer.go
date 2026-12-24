@@ -97,6 +97,7 @@ func Open(cfg Config) (*Consumer, error) {
 		return nil, err
 	}
 	cfg.applyDefaults()
+	// hypercerts: steady repair satisfies the booking dependency automatically (TECH-1171).
 	if cfg.RepairBooking == nil && cfg.Repair != nil {
 		cfg.RepairBooking = cfg.Repair
 	}
@@ -362,7 +363,7 @@ func (c *Consumer) dropReplayedIdentityEvent(ctx context.Context, segEvts []segm
 // flow). The watermark is always <= the highest seq we've buffered,
 // so persisting it can never skip a still-in-flight smaller seq.
 func (c *Consumer) cursorValue() int64 {
-	// Sample first, then apply the latch. The hook/transport sets the latch
+	// hypercerts: Sample first, then apply the latch. The hook/transport sets the latch
 	// before it returns while the failed event is still in flight, so any
 	// sample that could include that event's seq must observe the latch. The
 	// reverse order leaves a TOCTOU: the latch can set between check and
@@ -370,7 +371,7 @@ func (c *Consumer) cursorValue() int64 {
 	return c.cursorValueWithSampler(c.sampleCursorValue)
 }
 
-// cursorValueWithSampler runs sample FIRST and checks the repair booking latch
+// hypercerts: cursorValueWithSampler runs sample FIRST and checks the repair booking latch
 // AFTER, so tests can interleave a latch set between the two deterministically.
 func (c *Consumer) cursorValueWithSampler(sample func() int64) int64 {
 	cur := sample()
@@ -380,12 +381,12 @@ func (c *Consumer) cursorValueWithSampler(sample func() int64) int64 {
 	return cur
 }
 
-// sampleCursorValue reads the current safe cursor without consulting the
+// hypercerts: sampleCursorValue reads the current safe cursor without consulting the
 // repair booking latch.
 func (c *Consumer) sampleCursorValue() int64 {
-	// hypercerts: Selection-enabled consumption persists only the boundary
-	// of fully processed source events, so an upstream warning or gap can
-	// never be checkpointed past on a later restart.
+	// hypercerts: Selection-enabled consumption and repair booking persist only
+	// the boundary of fully processed source events, so an upstream warning or
+	// gap can never be checkpointed past on a later restart.
 	if c.upstreamLossEnabled() || c.cfg.Repair != nil {
 		cur := c.processedUpstream.Load()
 		// processedUpstream is the highest completed seq, and events for
@@ -427,6 +428,7 @@ func (c *Consumer) onDurableBatch(ctx context.Context, b *pebble.Batch, _ uint64
 	if !ok {
 		return nil, nil, fmt.Errorf("livestream: durable batch cursor sample has type %T", prepareValue)
 	}
+	// hypercerts: a failed repair booking is fatal and must freeze the cursor (TECH-1171).
 	if c.repairBookingFailure() != nil {
 		// A failed repair booking is fatal: never persist a cursor sample from
 		// this or any later batch. Prepared-async samples taken before the
@@ -545,6 +547,7 @@ func (c *Consumer) Run(ctx context.Context) error {
 			"got", loss.Got,
 		)
 	}
+	// hypercerts: repair booking requires tracking completed upstream events (TECH-1171).
 	if c.upstreamLossEnabled() || c.cfg.Repair != nil {
 		c.processedUpstream.Store(startCursor)
 	}
@@ -658,6 +661,7 @@ func (c *Consumer) consumeEvents(ctx context.Context, events iter.Seq2[[]streami
 			// hypercerts: Kept to report why the iterator ended (TECH-883).
 			c.lastStreamErr = err
 			c.recordUpstreamLoss(ctx, err)
+			// hypercerts: book repair needs from stream errors and stop on a failed booking (TECH-1171).
 			if fatalErr := c.handleRepairStreamError(err); fatalErr != nil {
 				return fatalErr
 			}
@@ -676,6 +680,7 @@ func (c *Consumer) consumeEvents(ctx context.Context, events iter.Seq2[[]streami
 		if perr := c.processBatch(ctx, batch); perr != nil {
 			return perr
 		}
+		// hypercerts: stop immediately once a repair booking has failed (TECH-1171).
 		if failed := c.repairBookingFailure(); failed != nil {
 			return failed
 		}
@@ -683,6 +688,7 @@ func (c *Consumer) consumeEvents(ctx context.Context, events iter.Seq2[[]streami
 	return context.Cause(ctx)
 }
 
+// hypercerts: repairBookingFailure reports the fatal repair-booking latch, if set.
 func (c *Consumer) repairBookingFailure() error {
 	if c.cfg.RepairBooking == nil {
 		return nil
@@ -690,7 +696,7 @@ func (c *Consumer) repairBookingFailure() error {
 	return c.cfg.RepairBooking.BookingFailed()
 }
 
-// handleRepairStreamError books the buildOpsFromCommit InversionError
+// hypercerts: handleRepairStreamError books the buildOpsFromCommit InversionError
 // exception (which returns without firing atmos's OnVerificationFailure hook)
 // and stops fatally on any failed booking. Other hook-reported failures are
 // already booked and idempotently re-checked here.
@@ -732,6 +738,7 @@ func (c *Consumer) handleRepairStreamError(err error) error {
 //     exact loss accounting.
 //   - anything else: a garbage frame we chose to skip (decode error).
 func (c *Consumer) noteStreamError(ctx context.Context, err error) {
+	// hypercerts: booked failures are counted by the verifier hook, not as decode errors (TECH-1171).
 	if c.cfg.RepairBooking != nil && repair.IsBookedFailure(err) {
 		return
 	}
@@ -1241,6 +1248,7 @@ func (c *Consumer) syncReconciled(segEvts []segment.Event) {
 // advancing the frontier the persisted cursor is taken from.
 func (c *Consumer) completeUpstreamEvent(seq int64) {
 	c.noteUpstreamSeq(seq)
+	// hypercerts: repair booking requires completed upstream events (TECH-1171).
 	if !c.upstreamLossEnabled() && c.cfg.Repair == nil {
 		return
 	}

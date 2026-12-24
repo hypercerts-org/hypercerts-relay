@@ -343,7 +343,7 @@ func (p *PebbleStateStore) LoadAppliedHosting(_ context.Context, did atmos.DID) 
 	return &state, nil
 }
 
-// LoadDurableHosting returns the hosting state persisted in Pebble,
+// hypercerts: LoadDurableHosting returns the hosting state persisted in Pebble,
 // excluding pending and promoted in-memory entries. Repair drain uses
 // it to decide whether an inbox account row is superseded: a durable
 // row/state pair written in the same batch can never be ahead of the
@@ -397,7 +397,7 @@ func (p *PebbleStateStore) LoadAppliedIdentitySeq(_ context.Context, did atmos.D
 	return p.loadDurableIdentitySeq(did)
 }
 
-// LoadDurableIdentitySeq returns the applied #identity seq persisted in
+// hypercerts: LoadDurableIdentitySeq returns the applied #identity seq persisted in
 // Pebble, excluding promoted-but-unflushed in-memory state.
 func (p *PebbleStateStore) LoadDurableIdentitySeq(_ context.Context, did atmos.DID) (int64, error) {
 	return p.loadDurableIdentitySeq(did)
@@ -434,7 +434,7 @@ func (p *PebbleStateStore) LoadAppliedAccountSeq(_ context.Context, did atmos.DI
 	return p.loadDurableAccountSeq(did)
 }
 
-// LoadDurableAccountSeq returns the applied #account seq persisted in
+// hypercerts: LoadDurableAccountSeq returns the applied #account seq persisted in
 // Pebble, excluding promoted-but-unflushed in-memory state.
 func (p *PebbleStateStore) LoadDurableAccountSeq(_ context.Context, did atmos.DID) (int64, error) {
 	return p.loadDurableAccountSeq(did)
@@ -487,7 +487,7 @@ func (p *PebbleStateStore) RecordAccountSeq(did atmos.DID, seq int64) {
 	p.promotedAccount[did] = seq
 }
 
-// StageAppliedIdentitySeq writes the #identity applied-seq ratchet into the
+// hypercerts: StageAppliedIdentitySeq writes the #identity applied-seq ratchet into the
 // caller's durable batch and keeps the in-memory promoted view in step until
 // the batch commits. Repair drain calls it from the writer's finalize hook so
 // the ratchet and the archived row commit atomically: a failed append leaves
@@ -496,14 +496,18 @@ func (p *PebbleStateStore) RecordAccountSeq(did atmos.DID, seq int64) {
 // attempt; it restores the previous promoted view on failure.
 func (p *PebbleStateStore) StageAppliedIdentitySeq(b *pebble.Batch, did atmos.DID, seq int64) (func(bool), error) {
 	if seq <= 0 {
-		return func(bool) {}, nil
+		return func(bool) {
+			// hypercerts: no applied identity state to stage.
+		}, nil
 	}
 	durable, err := p.loadDurableIdentitySeq(did)
 	if err != nil {
 		return nil, err
 	}
 	if seq <= durable {
-		return func(bool) {}, nil
+		return func(bool) {
+			// hypercerts: durable ratchet already covers seq.
+		}, nil
 	}
 	buf := encodeIdentitySeq(seq)
 	if err := b.Set(identKey(did), buf, nil); err != nil {
@@ -543,7 +547,7 @@ func (p *PebbleStateStore) StageAppliedIdentitySeq(b *pebble.Batch, did atmos.DI
 	}, nil
 }
 
-// StageAppliedAccountRow writes the #account applied-seq ratchet and, when
+// hypercerts: StageAppliedAccountRow writes the #account applied-seq ratchet and, when
 // present, verifier hosting state into the caller's durable batch. It mirrors
 // StageAppliedIdentitySeq: both durable keys and the archived account row
 // commit atomically, and a failed commit restores any promoted entries it
@@ -583,7 +587,9 @@ func (p *PebbleStateStore) StageAppliedAccountRow(b *pebble.Batch, did atmos.DID
 		}
 	}
 	if !writeAccount && hostingBuf == nil {
-		return func(bool) {}, nil
+		return func(bool) {
+			// hypercerts: no applied account state to stage.
+		}, nil
 	}
 
 	p.mu.Lock()
@@ -834,7 +840,9 @@ func (p *PebbleStateStore) StageRepairedChain(ctx context.Context, did atmos.DID
 	}
 	if hasDurable && rev <= durableRev {
 		release(false)
-		return func(*pebble.Batch) error { return nil }, func(bool) {}, nil
+		return func(*pebble.Batch) error { return nil }, func(bool) {
+			// hypercerts: no repaired chain write is needed.
+		}, nil
 	}
 
 	stage := func(b *pebble.Batch) error {
