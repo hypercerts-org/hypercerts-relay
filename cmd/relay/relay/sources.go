@@ -477,10 +477,6 @@ func (r *Relay) SetSourceState(ctx context.Context, hostID, expectedRevision uin
 		}
 	}
 
-	host, err = r.GetHostByID(ctx, source.HostID)
-	if err != nil {
-		return nil, err
-	}
 	view, viewErr := r.sourceViewLocked(ctx, source, host)
 	if viewErr != nil {
 		return nil, viewErr
@@ -916,12 +912,7 @@ func (r *Relay) sourceViewLocked(ctx context.Context, source *models.Source, hos
 func (r *Relay) reconcileSourceLocked(ctx context.Context, source *models.Source, host *models.Host) error {
 	if source.State == models.SourceStateEnabled && source.ValidationStatus == models.SourceValidationPassed {
 		if _, err := r.sourceURL(host.Hostname, host.NoSSL); err != nil {
-			if r.Slurper != nil {
-				if stopErr := r.Slurper.StopSource(ctx, host.Hostname); stopErr != nil {
-					return stopErr
-				}
-			}
-			return err
+			return r.stopInvalidHostSource(ctx, host.Hostname, err)
 		}
 	}
 	if r.Slurper == nil {
@@ -929,25 +920,39 @@ func (r *Relay) reconcileSourceLocked(ctx context.Context, source *models.Source
 	}
 	switch source.State {
 	case models.SourceStateEnabled:
-		banned, err := r.sourceDomainIsBanned(ctx, host.Hostname)
-		if err != nil {
-			return err
-		}
-		if source.ValidationStatus != models.SourceValidationPassed || banned || host.Status == models.HostStatusBanned {
-			return r.Slurper.StopSource(ctx, host.Hostname)
-		}
-		if err := r.requireRateAdmission(ctx); err != nil {
-			return err
-		}
-		if err := r.Slurper.Subscribe(host); err != nil {
-			return fmt.Errorf("starting source: %w", err)
-		}
+		return r.reconcileEnabledSourceLocked(ctx, source, host)
 	case models.SourceStateDisabled, models.SourceStateRemoved:
 		if err := r.Slurper.StopSource(ctx, host.Hostname); err != nil {
 			return fmt.Errorf("stopping source: %w", err)
 		}
+		return nil
 	default:
 		return ErrInvalidSourceState
+	}
+}
+
+func (r *Relay) stopInvalidHostSource(ctx context.Context, hostname string, cause error) error {
+	if r.Slurper != nil {
+		if err := r.Slurper.StopSource(ctx, hostname); err != nil {
+			return err
+		}
+	}
+	return cause
+}
+
+func (r *Relay) reconcileEnabledSourceLocked(ctx context.Context, source *models.Source, host *models.Host) error {
+	banned, err := r.sourceDomainIsBanned(ctx, host.Hostname)
+	if err != nil {
+		return err
+	}
+	if source.ValidationStatus != models.SourceValidationPassed || banned || host.Status == models.HostStatusBanned {
+		return r.Slurper.StopSource(ctx, host.Hostname)
+	}
+	if err := r.requireRateAdmission(ctx); err != nil {
+		return err
+	}
+	if err := r.Slurper.Subscribe(host); err != nil {
+		return fmt.Errorf("starting source: %w", err)
 	}
 	return nil
 }
@@ -1008,38 +1013,49 @@ func (r *Relay) SetSourceBlocked(ctx context.Context, hostname string, blocked b
 	state, status := models.SourceStateEnabled, models.HostStatusOffline
 	if blocked {
 		state, status = models.SourceStateDisabled, models.HostStatusBanned
-	} else {
-		banned, err := r.sourceDomainIsBanned(ctx, hostname)
-		if err != nil {
-			return err
-		}
-		if banned {
-			return ErrSourceDomainBanned
-		}
-		if source.ValidationStatus != models.SourceValidationPassed {
-			return ErrSourceValidationFailed
-		}
-	}
-	if source.State == state && host.Status == status {
-		if !blocked {
-			if err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-				return enqueueSourceHandoff(tx, host, source.Revision, state)
-			}); err != nil {
-				return err
-			}
-		}
-		return r.reconcileSourceLocked(ctx, source, host)
+	} else if err := r.validateUnblockedSource(ctx, hostname, source); err != nil {
+		return err
 	}
 	if !blocked && source.State == models.SourceStateEnabled && host.Status != models.HostStatusBanned {
-		// hypercerts: Repeated unblock preserves a live runtime status and only restores the handoff.
-		if err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-			return enqueueSourceHandoff(tx, host, source.Revision, state)
-		}); err != nil {
+		// hypercerts: Unblocking an already enabled source preserves live runtime status and only restores the handoff.
+		if err := r.queueSourceHandoff(ctx, host, source.Revision, state); err != nil {
 			return err
 		}
 		return r.reconcileSourceLocked(ctx, source, host)
 	}
-	err = r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	if source.State == state && host.Status == status {
+		return r.reconcileSourceLocked(ctx, source, host)
+	}
+	if err := r.applySourceBlock(ctx, source, host, state, status); err != nil {
+		return err
+	}
+	source.State, host.Status = state, status
+	source.Revision++
+	return r.reconcileSourceLocked(ctx, source, host)
+}
+
+func (r *Relay) validateUnblockedSource(ctx context.Context, hostname string, source *models.Source) error {
+	banned, err := r.sourceDomainIsBanned(ctx, hostname)
+	if err != nil {
+		return err
+	}
+	if banned {
+		return ErrSourceDomainBanned
+	}
+	if source.ValidationStatus != models.SourceValidationPassed {
+		return ErrSourceValidationFailed
+	}
+	return nil
+}
+
+func (r *Relay) queueSourceHandoff(ctx context.Context, host *models.Host, revision uint64, state models.SourceState) error {
+	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		return enqueueSourceHandoff(tx, host, revision, state)
+	})
+}
+
+func (r *Relay) applySourceBlock(ctx context.Context, source *models.Source, host *models.Host, state models.SourceState, status models.HostStatus) error {
+	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if err := tx.Model(&models.Host{}).Where("id = ?", host.ID).UpdateColumn("status", status).Error; err != nil {
 			return err
 		}
@@ -1054,12 +1070,6 @@ func (r *Relay) SetSourceBlocked(ctx context.Context, hostname string, blocked b
 		}
 		return enqueueSourceHandoff(tx, host, source.Revision+1, state)
 	})
-	if err != nil {
-		return err
-	}
-	source.State, host.Status = state, status
-	source.Revision++
-	return r.reconcileSourceLocked(ctx, source, host)
 }
 
 // ensureHostOfflineUnlessBanned keeps a disabled or removed source's host offline while preserving bans.

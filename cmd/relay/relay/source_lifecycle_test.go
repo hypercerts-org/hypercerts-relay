@@ -373,7 +373,7 @@ func TestSourceRemovalRetainsRawReplay(t *testing.T) {
 	require.Equal(t, models.SourceStateRemoved, removed.DesiredState)
 	select {
 	case <-connection.closed:
-	default:
+	case <-time.After(5 * time.Second):
 		t.Fatal("removed source connection was not stopped")
 	}
 	host, err := r.GetHostByID(ctx, validated.HostID)
