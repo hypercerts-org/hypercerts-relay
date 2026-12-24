@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bluesky-social/indigo/cmd/relay/relay/models"
 	"github.com/stretchr/testify/require"
 )
 
@@ -129,6 +130,76 @@ func TestRecoveryReceiptAcceptance(t *testing.T) {
 	status, body = call("POST", "/hypercerts/v1/source/recovery-receipt", receipt, true)
 	require.Equal(t, http.StatusOK, status, string(body))
 	require.False(t, decodeSource(body).RecoveryRequired)
+}
+
+func TestControlSourceViewExposesLatestContinuityLoss(t *testing.T) {
+	svc, r, db := newSourceHandlerService(t)
+	r.HostChecker = &countingHostChecker{}
+	token := strings.Repeat("x", 32)
+	handler, err := svc.controlHandler(token)
+	require.NoError(t, err)
+	call := func(method, path, body string) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+token)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec
+	}
+	rec := call("PUT", "/hypercerts/v1/source", `{"pds":"https://continuity-control.example","state":"enabled"}`)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var created struct {
+		HostID uint64 `json:"HostID"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &created))
+	now := time.Now().UTC()
+	loss := &models.ContinuityLoss{
+		HostID:          created.HostID,
+		PDS:             "https://continuity-control.example",
+		SourceRevision:  2,
+		RequestedCursor: 42,
+		ObservedAt:      now,
+		LastObservedAt:  now,
+		Notice:          "cursor older than retained history",
+		NoticeCount:     2,
+		FirstResumedSeq: 100,
+	}
+	require.NoError(t, db.Create(loss).Error)
+
+	type continuityView struct {
+		ContinuityLoss *struct {
+			ID              uint64    `json:"ID"`
+			PDS             string    `json:"PDS"`
+			RequestedCursor int64     `json:"RequestedCursor"`
+			ObservedAt      time.Time `json:"ObservedAt"`
+			Notice          string    `json:"Notice"`
+			NoticeCount     uint64    `json:"NoticeCount"`
+			FirstResumedSeq int64     `json:"FirstResumedSeq"`
+		} `json:"ContinuityLoss"`
+	}
+	rec = call("GET", "/hypercerts/v1/source?pds=https://continuity-control.example", "")
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var view continuityView
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &view))
+	require.NotNil(t, view.ContinuityLoss)
+	require.Equal(t, loss.ID, view.ContinuityLoss.ID)
+	require.Equal(t, "https://continuity-control.example", view.ContinuityLoss.PDS)
+	require.Equal(t, int64(42), view.ContinuityLoss.RequestedCursor)
+	require.Equal(t, "cursor older than retained history", view.ContinuityLoss.Notice)
+	require.Equal(t, uint64(2), view.ContinuityLoss.NoticeCount)
+	require.Equal(t, int64(100), view.ContinuityLoss.FirstResumedSeq)
+	require.False(t, view.ContinuityLoss.ObservedAt.IsZero())
+
+	rec = call("GET", "/hypercerts/v1/sources", "")
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var page struct {
+		Sources []continuityView `json:"Sources"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &page))
+	require.Len(t, page.Sources, 1)
+	require.NotNil(t, page.Sources[0].ContinuityLoss)
+	require.Equal(t, loss.ID, page.Sources[0].ContinuityLoss.ID)
+	require.Equal(t, int64(42), page.Sources[0].ContinuityLoss.RequestedCursor)
 }
 
 // Launched only by the cross-language management acceptance harness.

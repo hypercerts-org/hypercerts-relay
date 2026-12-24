@@ -65,6 +65,26 @@ rollback.
 
 ## Upstream continuity loss with selected collections
 
+### Relay source continuity loss
+
+Relay records an upstream `OutdatedCursor` notice as durable bounded
+`continuity_loss` evidence, logs it at error level with host/PDS and requested
+cursor, increments bounded continuity-loss metrics, and exposes the latest bounded
+episode on the private source view. For an enabled source it bumps the source
+revision once and arms one current-state source recovery handoff. A notice
+observed while recovery is already pending coalesces without an immediate
+revision bump or handoff storm and requires one fresh covering recovery after the
+pending receipt; only the follow-up receipt resolves that episode. Disabled,
+removed, banned, and unmanaged sources record evidence without reactivation,
+revision changes, or recovery arming. If Relay cannot persist continuity-loss
+evidence, it logs and counts the failure and stops that source connection;
+resumed events remain blocked on that connection, and the source reconnects from
+the last successfully processed cursor rather than continuing log-only, so the
+PDS can resend the signal. Current-state source recovery does not reconstruct
+missing raw history.
+
+### Jetstream selected-collection archive continuity loss
+
 When collection selection is enabled, a known upstream discontinuity is logged
 at error level and recorded durably in the Jetstream metadata store at
 `hypercerts/selected/upstream-loss/v1`, then skipped so ingestion continues.

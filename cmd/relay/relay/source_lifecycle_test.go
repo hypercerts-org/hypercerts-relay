@@ -25,17 +25,29 @@ import (
 
 func newSourceLifecycleRelay(t *testing.T) (*Relay, sourceTestDB, chan int64) {
 	t.Helper()
+	return newSourceLifecycleRelayWithConcurrency(t, 1)
+}
+
+func newSourceLifecycleRelayWithConcurrency(t *testing.T, concurrency int) (*Relay, sourceTestDB, chan int64) {
+	t.Helper()
 
 	r, db := newSourceRelay(t)
 	processed := make(chan int64, 8)
 	config := DefaultSlurperConfig()
-	config.ConcurrencyPerHost = 1
+	config.ConcurrencyPerHost = concurrency
 	config.PersistCursorPeriod = time.Hour
 	config.PersistCursorCallback = r.PersistHostCursors
 	config.PersistHostStatusCallback = r.UpdateHostStatus
+	config.ContinuityLossCallback = r.handleContinuityLoss
+	config.ResolvePendingContinuityEpisode = r.pendingContinuityEpisode
 	config.TestDialContext = (&net.Dialer{}).DialContext
 	r.Config.TestDialContext = config.TestDialContext
-	slurper, err := NewSlurper(func(_ context.Context, evt *stream.XRPCStreamEvent, _ string, _ uint64) error {
+	slurper, err := NewSlurper(func(ctx context.Context, evt *stream.XRPCStreamEvent, _ string, hostID uint64) error {
+		if seq := evt.Sequence(); seq > 0 {
+			if err := r.recordContinuityResumedSeq(ctx, hostID, seq); err != nil {
+				return err
+			}
+		}
 		processed <- evt.Sequence()
 		return nil
 	}, config)

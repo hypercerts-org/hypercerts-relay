@@ -21,14 +21,21 @@ const sourceHandoffPath = "/hypercerts/v1/sources"
 func enqueueSourceHandoff(tx *gorm.DB, host *models.Host, revision uint64, state models.SourceState) error {
 	pds := sourceHostURL(host)
 	var existing models.SourceHandoff
-	if err := tx.Where("host_id = ?", host.ID).First(&existing).Error; err == nil && existing.SourceRevision == revision && existing.State == string(state) {
-		return nil
+	if err := tx.Where("host_id = ?", host.ID).First(&existing).Error; err == nil {
+		if existing.SourceRevision == revision && existing.State == string(state) {
+			return nil
+		}
+		// A stale caller must not roll the desired handoff back to an older revision.
+		if existing.SourceRevision > revision {
+			return nil
+		}
 	}
 	row := models.SourceHandoff{HostID: host.ID, PDS: pds, SourceRevision: revision, State: string(state), NextRetryAt: time.Now().UTC()}
 	return tx.Clauses(clause.OnConflict{
 		Columns: []clause.Column{{Name: "host_id"}},
 		DoUpdates: clause.Assignments(map[string]any{"pds": row.PDS, "source_revision": row.SourceRevision, "state": row.State,
 			"attempts": 0, "next_retry_at": row.NextRetryAt, "updated_at": time.Now().UTC()}),
+		Where: clause.Where{Exprs: []clause.Expression{gorm.Expr("source_handoff.source_revision <= ?", revision)}},
 	}).Create(&row).Error
 }
 

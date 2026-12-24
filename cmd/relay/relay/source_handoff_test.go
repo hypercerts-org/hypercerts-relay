@@ -5,14 +5,77 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
 
 	"github.com/bluesky-social/indigo/cmd/relay/relay/models"
 	"github.com/stretchr/testify/require"
 )
+
+type sqlCaptureLogger struct {
+	logger.Interface
+	mu  sync.Mutex
+	sql []string
+}
+
+func (l *sqlCaptureLogger) Trace(_ context.Context, _ time.Time, fc func() (string, int64), _ error) {
+	statement, _ := fc()
+	l.mu.Lock()
+	l.sql = append(l.sql, statement)
+	l.mu.Unlock()
+}
+
+func (l *sqlCaptureLogger) statements() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]string(nil), l.sql...)
+}
+
+func TestEnqueueSourceHandoffQualifiesConflictPredicateForPostgres(t *testing.T) {
+	capture := &sqlCaptureLogger{Interface: logger.Default.LogMode(logger.Silent)}
+	db, err := gorm.Open(postgres.New(postgres.Config{
+		DSN: "host=127.0.0.1 port=1 user=relay dbname=relay sslmode=disable",
+	}), &gorm.Config{
+		DryRun: true, SkipDefaultTransaction: true, DisableAutomaticPing: true, Logger: capture,
+	})
+	require.NoError(t, err)
+	host := &models.Host{ID: 7, Hostname: "handoff.example.com"}
+	require.NoError(t, enqueueSourceHandoff(db, host, 5, models.SourceStateEnabled))
+
+	var insert string
+	for _, statement := range capture.statements() {
+		if strings.Contains(statement, `INSERT INTO "source_handoff"`) {
+			insert = statement
+		}
+	}
+	require.NotEmpty(t, insert, "enqueue must generate an insert statement")
+	require.Contains(t, insert, `ON CONFLICT ("host_id") DO UPDATE SET`)
+	require.Contains(t, insert, "WHERE source_handoff.source_revision <=",
+		"the conflict predicate must qualify the target table so PostgreSQL does not treat source_revision as ambiguous")
+}
+
+func TestEnqueueSourceHandoffDoesNotRegressRevision(t *testing.T) {
+	r, db := newSourceRelay(t)
+	host := &models.Host{Hostname: "handoff-order.example.com"}
+	require.NoError(t, db.Create(host))
+	require.NoError(t, db.Transaction(func(tx *gorm.DB) error {
+		return enqueueSourceHandoff(tx, host, 5, models.SourceStateEnabled)
+	}))
+	require.NoError(t, db.Transaction(func(tx *gorm.DB) error {
+		return enqueueSourceHandoff(tx, host, 4, models.SourceStateEnabled)
+	}))
+	var rows []models.SourceHandoff
+	require.NoError(t, r.db.Where("host_id = ?", host.ID).Find(&rows).Error)
+	require.Len(t, rows, 1)
+	require.Equal(t, uint64(5), rows[0].SourceRevision)
+	require.Equal(t, string(models.SourceStateEnabled), rows[0].State)
+}
 
 func TestSourceHandoffAcknowledgmentContracts(t *testing.T) {
 	valid := `{"id":"job-1","pds":"https://handoff.example.com","sourceRevision":3,"state":"pending","reason":"source_added","policyRevision":1,"policy":{"revision":1}}`

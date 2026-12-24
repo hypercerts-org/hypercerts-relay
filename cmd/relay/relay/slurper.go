@@ -13,7 +13,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	comatproto "github.com/bluesky-social/indigo/api/atproto"
 	"github.com/bluesky-social/indigo/cmd/relay/relay/models"
 	"github.com/bluesky-social/indigo/cmd/relay/stream"
 	"github.com/bluesky-social/indigo/cmd/relay/stream/schedulers/parallel"
@@ -28,6 +27,16 @@ var ErrFutureCursor = errors.New("host rejected future cursor")
 type ProcessMessageFunc func(ctx context.Context, evt *stream.XRPCStreamEvent, hostname string, hostID uint64) error
 type PersistCursorFunc func(ctx context.Context, cursors *[]HostCursor) error
 type PersistHostStatusFunc func(ctx context.Context, hostID uint64, state models.HostStatus) error
+
+// hypercerts: ContinuityLossNotice reports an upstream OutdatedCursor advisory
+// for the cursor requested by the current connection.
+type ContinuityLossNotice struct {
+	HostID          uint64
+	RequestedCursor int64
+	Notice          string
+}
+
+type ContinuityLossFunc func(ctx context.Context, notice ContinuityLossNotice) error
 
 // `Slurper` is the sub-system of the relay which manages active websocket firehose connections to upstream hosts (eg, PDS instances).
 //
@@ -72,6 +81,10 @@ type SlurperConfig struct {
 	// callback functions. technically optional but effectively required
 	PersistCursorCallback     PersistCursorFunc
 	PersistHostStatusCallback PersistHostStatusFunc
+	// hypercerts: Persist an upstream OutdatedCursor before resumed events are admitted.
+	ContinuityLossCallback ContinuityLossFunc
+	// hypercerts: Resolve the host's open continuity-loss episode at connection start.
+	ResolvePendingContinuityEpisode func(ctx context.Context, hostID uint64) (uint64, error)
 	// Test-only socket injection seam; production defaults remain public-only.
 	TestDialContext func(context.Context, string, string) (net.Conn, error)
 }
@@ -337,10 +350,8 @@ func (s *Slurper) subscribeWithRedialer(ctx context.Context, host *models.Host, 
 		// hypercerts: Save completed work even when source cancellation ends the connection.
 		sub.UpdateSeq()
 		if s.Config.PersistCursorCallback != nil {
-			flushCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			batch := []HostCursor{sub.HostCursor()}
-			sub.finishErr = s.Config.PersistCursorCallback(flushCtx, &batch)
-			cancel()
+			sub.finishErr = s.persistCursorBatch(batch)
 		}
 		s.subsLk.Lock()
 		if s.subs[host.Hostname] == sub {
@@ -388,7 +399,9 @@ func (s *Slurper) subscribeWithRedialer(ctx context.Context, host *models.Host, 
 			return
 		}
 		u := host.SubscribeReposURL()
+		requestedCursor := int64(-1)
 		if hasCursor {
+			requestedCursor = cursor
 			u = fmt.Sprintf("%s?cursor=%d", u, cursor)
 		}
 		hdr := make(http.Header)
@@ -436,7 +449,7 @@ func (s *Slurper) subscribeWithRedialer(ctx context.Context, host *models.Host, 
 		logger.Debug("event subscription response", "code", resp.StatusCode, "url", u)
 		sub.setState("connected")
 		connectedInbound.Inc()
-		connFirstSeen, connFailedSeq, connErr := s.handleConnection(ctx, conn, sub)
+		connFirstSeen, connFailedSeq, connErr := s.handleConnection(ctx, conn, sub, requestedCursor)
 		connectedInbound.Dec()
 		_ = conn.Close()
 		sub.setState("failing")
@@ -463,7 +476,7 @@ func (s *Slurper) subscribeWithRedialer(ctx context.Context, host *models.Host, 
 			// persist updated cursor
 			if s.Config.PersistCursorCallback != nil {
 				batch := []HostCursor{sub.HostCursor()}
-				if err := s.Config.PersistCursorCallback(ctx, &batch); err != nil {
+				if err := s.persistCursorBatch(batch); err != nil {
 					logger.Warn("failed to persist cursor", "err", err)
 				}
 			}
@@ -560,39 +573,56 @@ func (s *Slurper) processEvent(ctx context.Context, evt *stream.XRPCStreamEvent,
 //
 // hypercerts: firstSeen is the lowest source sequence handed to the scheduler
 // on the connection, or zero when none was; it is recorded at hand-off, before
-// dispatch, and read after the reader and workers have stopped.
-func (s *Slurper) handleConnection(ctx context.Context, conn *websocket.Conn, sub *Subscription) (firstSeen int64, failedSeq int64, err error) {
+// dispatch, and read after the reader and workers have stopped. requestedCursor
+// is the cursor this connection asked the PDS to resume from (-1 when none).
+func (s *Slurper) handleConnection(ctx context.Context, conn *websocket.Conn, sub *Subscription, requestedCursor int64) (firstSeen int64, failedSeq int64, err error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	ctx = withContinuityConnectionState(ctx)
+	if s.Config.ResolvePendingContinuityEpisode != nil {
+		episodeID, resolveErr := s.Config.ResolvePendingContinuityEpisode(ctx, sub.HostID)
+		if resolveErr != nil {
+			return 0, 0, fmt.Errorf("resolving pending continuity episode: %w", resolveErr)
+		}
+		if episodeID != 0 {
+			setContinuityEpisodeInContext(ctx, episodeID)
+		}
+	}
 
-	rsc := &stream.RepoStreamCallbacks{
-		RepoCommit: func(evt *comatproto.SyncSubscribeRepos_Commit) error {
+	barrier := &infoBarrier{}
+	eventEpisodes := &sync.Map{}
+	// hypercerts: bind resumed-sequence evidence and durable OutdatedCursor
+	// handling to upstream stream callbacks without changing normal events.
+	handleEvent := func(eventCtx context.Context, xev *stream.XRPCStreamEvent) error {
+		switch {
+		case xev.RepoCommit != nil:
+			evt := xev.RepoCommit
 			logger := s.logger.With("host", sub.Hostname, "did", evt.Repo, "seq", evt.Seq, "eventType", "commit")
 			logger.Debug("got remote repo event")
 			// hypercerts: Return processing failures before the scheduler acknowledges the source event.
-			return s.processEvent(ctx, &stream.XRPCStreamEvent{RepoCommit: evt}, sub)
-		},
-		RepoSync: func(evt *comatproto.SyncSubscribeRepos_Sync) error {
+			return s.processEvent(eventCtx, xev, sub)
+		case xev.RepoSync != nil:
+			evt := xev.RepoSync
 			logger := s.logger.With("host", sub.Hostname, "did", evt.Did, "seq", evt.Seq, "eventType", "sync")
 			logger.Debug("commit event")
-			return s.processEvent(ctx, &stream.XRPCStreamEvent{RepoSync: evt}, sub)
-		},
-		RepoIdentity: func(evt *comatproto.SyncSubscribeRepos_Identity) error {
+			return s.processEvent(eventCtx, xev, sub)
+		case xev.RepoIdentity != nil:
+			evt := xev.RepoIdentity
 			logger := s.logger.With("host", sub.Hostname, "did", evt.Did, "seq", evt.Seq, "eventType", "identity")
 			logger.Debug("identity event")
-			return s.processEvent(ctx, &stream.XRPCStreamEvent{RepoIdentity: evt}, sub)
-		},
-		RepoAccount: func(evt *comatproto.SyncSubscribeRepos_Account) error {
+			return s.processEvent(eventCtx, xev, sub)
+		case xev.RepoAccount != nil:
+			evt := xev.RepoAccount
 			logger := s.logger.With("host", sub.Hostname, "did", evt.Did, "seq", evt.Seq, "eventType", "account")
 			logger.Debug("account event")
-			return s.processEvent(ctx, &stream.XRPCStreamEvent{RepoAccount: evt}, sub)
-		},
-		Error: func(evt *stream.ErrorFrame) error {
+			return s.processEvent(eventCtx, xev, sub)
+		case xev.Error != nil:
+			evt := xev.Error
 			logger := s.logger.With("host", sub.Hostname)
 			logger.Warn("error event from upstream", "name", evt.Error, "message", evt.Message)
 			switch evt.Error {
 			case "FutureCursor":
-				if err := s.Config.PersistHostStatusCallback(ctx, sub.HostID, models.HostStatusIdle); err != nil {
+				if err := s.Config.PersistHostStatusCallback(eventCtx, sub.HostID, models.HostStatusIdle); err != nil {
 					logger.Error("failed updating host status due to future cursor", "err", err)
 				}
 				logger.Warn("dropping connection to host due to future cursor")
@@ -601,11 +631,32 @@ func (s *Slurper) handleConnection(ctx context.Context, conn *websocket.Conn, su
 			default:
 				return fmt.Errorf("error frame: %s: %s", evt.Error, evt.Message)
 			}
-		},
-		RepoInfo: func(info *comatproto.SyncSubscribeRepos_Info) error {
-			s.logger.Debug("info event", "name", info.Name, "message", info.Message, "host", sub.Hostname)
+		// hypercerts: turn upstream OutdatedCursor advisories into durable continuity-loss evidence while continuing ingestion.
+		case xev.RepoInfo != nil:
+			info := xev.RepoInfo
+			message := ""
+			if info.Message != nil {
+				message = *info.Message
+			}
+			notice := boundContinuityNotice(message)
+			logger := s.logger.With("host", sub.Hostname, "name", info.Name)
+			if info.Name != outdatedCursorInfoName {
+				logger.Debug("info event", "message", notice)
+				barrier.end()
+				return nil
+			}
+			logger.Warn("outdated cursor continuity loss", "requestedCursor", requestedCursor, "message", notice)
+			if s.Config.ContinuityLossCallback != nil {
+				if err := s.Config.ContinuityLossCallback(eventCtx, ContinuityLossNotice{HostID: sub.HostID, RequestedCursor: requestedCursor, Notice: notice}); err != nil {
+					// Keep the barrier armed; scheduler stop cancels ctx and closes the connection.
+					return err
+				}
+			}
+			barrier.end()
 			return nil
-		},
+		default:
+			return nil
+		}
 	}
 
 	limiters := []*slidingwindow.Limiter{
@@ -615,7 +666,7 @@ func (s *Slurper) handleConnection(ctx context.Context, conn *websocket.Conn, su
 	}
 
 	// NOTE: `InstrumentedRepoStreamCallbacks` is where event limiters get called/enforced
-	instrumentedRSC := stream.NewInstrumentedRepoStreamCallbacks(limiters, rsc.EventHandler)
+	instrumentedRSC := stream.NewInstrumentedRepoStreamCallbacks(limiters, handleEvent)
 
 	// hypercerts: remember the lowest sequence handed to the scheduler on this
 	// connection — recorded at hand-off, before dispatch, so an event whose
@@ -639,7 +690,8 @@ func (s *Slurper) handleConnection(ctx context.Context, conn *websocket.Conn, su
 		s.Config.QueueDepthPerHost,
 		conn.RemoteAddr().String(),
 		func(_ context.Context, evt *stream.XRPCStreamEvent) error {
-			return instrumentedRSC.EventHandler(ctx, evt)
+			eventCtx := withAdmittedContinuityEpisode(ctx, eventEpisodes, evt)
+			return instrumentedRSC.EventHandler(eventCtx, evt)
 		},
 	)
 	sub.lk.Lock()
@@ -661,7 +713,7 @@ func (s *Slurper) handleConnection(ctx context.Context, conn *websocket.Conn, su
 		_ = conn.Close()
 	}()
 	connLogger := s.logger.With("host", sub.Hostname)
-	err = stream.HandleRepoStream(ctx, conn, rateScheduler{Scheduler: scheduler, wait: s.Config.WaitRateCapacity, host: sub.Hostname, noteSeq: noteSeen}, connLogger)
+	err = stream.HandleRepoStream(ctx, conn, rateScheduler{Scheduler: scheduler, wait: s.Config.WaitRateCapacity, host: sub.Hostname, noteSeq: noteSeen, infoBarrier: barrier, continuityEpisodes: eventEpisodes}, connLogger)
 	if processErr := scheduler.Err(); processErr != nil {
 		err = processErr
 	}
@@ -680,6 +732,18 @@ func (s *Slurper) handleConnection(ctx context.Context, conn *websocket.Conn, su
 type HostCursor struct {
 	HostID  uint64
 	LastSeq int64
+}
+
+// hypercerts: save a completed cursor batch with a bounded context that is
+// not canceled by a concurrent source stop, so shutdown cannot abort an
+// in-flight durable cursor write.
+func (s *Slurper) persistCursorBatch(batch []HostCursor) error {
+	if s.Config.PersistCursorCallback == nil {
+		return nil
+	}
+	persistCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	return s.Config.PersistCursorCallback(persistCtx, &batch)
 }
 
 // persistCursors sends all cursors to callback to be persisted in database (if registered)
