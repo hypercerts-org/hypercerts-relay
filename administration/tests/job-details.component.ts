@@ -94,26 +94,30 @@ test("a running job's next retry is a detail, a waiting job's is not repeated", 
   ).toEqual(["Retry limit"]);
 });
 
-test("a PDS cooldown on the status line does not hide the next retry", () => {
-  const value = job({
-    state: "pending",
-    diagnostics: {
-      execution: "waiting",
-      retryAt: "2026-09-09T00:00:01Z",
-      pdsCooldownUntil: "2026-09-09T00:00:02Z",
-      maxRepositoryAttempts: 3,
-    },
-  });
-  renderJob(value);
-  expect(screen.getByText(/^PDS cooldown until /)).toBeTruthy();
-  expect(jobRunDetails(value)).toEqual([
-    {
-      label: "Next retry",
-      value: new Date("2026-09-09T00:00:01Z").toLocaleString(),
-      datetime: "2026-09-09T00:00:01Z",
-    },
-  ]);
-});
+test.each([
+  { name: "earlier than", retryAt: "2026-09-09T00:00:01Z", shown: false },
+  { name: "equal to", retryAt: "2026-09-09T00:00:02Z", shown: false },
+  { name: "later than", retryAt: "2026-09-09T00:00:03Z", shown: true },
+  { name: "not a date beside", retryAt: "soon", shown: false },
+])(
+  "a retry time $name the PDS cooldown is listed: $shown",
+  ({ retryAt, shown }) => {
+    const value = job({
+      state: "pending",
+      diagnostics: {
+        execution: "waiting",
+        retryAt,
+        pdsCooldownUntil: "2026-09-09T00:00:02Z",
+        maxRepositoryAttempts: 3,
+      },
+    });
+    renderJob(value);
+    expect(screen.getByText(/^PDS cooldown until /)).toBeTruthy();
+    expect(jobRunDetails(value).map((detail) => detail.datetime)).toEqual(
+      shown ? [retryAt] : [],
+    );
+  },
+);
 
 test("a stopped job without a listing failure names its error", () => {
   expect(

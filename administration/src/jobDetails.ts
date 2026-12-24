@@ -53,13 +53,24 @@ function timeDetail(label: string, value?: string | null): JobDetail[] {
   return datetime ? [{ label, value: timeLabel(datetime), datetime }] : [];
 }
 
+// retryAt, unless the status line already gives the time that matters.
+function unshownRetryAt(job: Job) {
+  const { retryAt, pdsCooldownUntil } = job.diagnostics;
+  if (!pdsCooldownUntil) {
+    return isWaitingForRetry(job) ? undefined : retryAt;
+  }
+  // Jetstream waits for both, so a retry due within the cooldown is not next.
+  // A missing or invalid date compares false.
+  return Date.parse(retryAt ?? "") > Date.parse(pdsCooldownUntil)
+    ? retryAt
+    : undefined;
+}
+
 function retryDetails(job: Job): JobDetail[] {
-  const { retryAt, retryingRepos, maxRepositoryAttempts } = job.diagnostics;
-  // The status line shows retryAt only when no cooldown takes its place.
-  const inStatusLine =
-    !job.diagnostics.pdsCooldownUntil && isWaitingForRetry(job);
-  const details =
-    isActive(job) && !inStatusLine ? timeDetail("Next retry", retryAt) : [];
+  const { retryingRepos, maxRepositoryAttempts } = job.diagnostics;
+  const details = isActive(job)
+    ? timeDetail("Next retry", unshownRetryAt(job))
+    : [];
   if (retryingRepos && maxRepositoryAttempts !== undefined) {
     details.push({
       label: "Retry limit",
