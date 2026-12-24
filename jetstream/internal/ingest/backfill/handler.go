@@ -113,11 +113,12 @@ func (h *SegmentHandler) HandleRepoResync(ctx context.Context, did atmos.DID, r 
 			return err
 		}
 		policy := lease.Policy()
-		selectedRows, err := h.collectSelectedRows(ctx, did, r, commit, policy.Collections, segment.KindCreateResync, unserved)
+		collections := selectedCollections(policy.Collections)
+		selectedRows, err := h.collectSelectedRows(ctx, did, r, commit, collections, segment.KindCreateResync, unserved)
 		if err != nil {
 			return err
 		}
-		snapshot, err := ingest.SyncSnapshot(string(did), commit.Rev, selectedRows, policy.Collections, nil)
+		snapshot, err := ingest.SyncSnapshot(string(did), commit.Rev, selectedRows, collections, nil)
 		if err != nil {
 			return err
 		}
@@ -177,13 +178,14 @@ func (h *SegmentHandler) handleManagedResync(ctx context.Context, did atmos.DID,
 		if err != nil {
 			return fmt.Errorf("backfill: lookup policy history: %w", err)
 		}
-		selectedRows, err := h.collectSelectedRows(ctx, did, r, commit, policy.Collections, segment.KindCreateResync, unserved)
+		collections := selectedCollections(policy.Collections)
+		selectedRows, err := h.collectSelectedRows(ctx, did, r, commit, collections, segment.KindCreateResync, unserved)
 		if err != nil {
 			return err
 		}
 		id := string(did) + "/" + commit.Rev
 		metadata := ingest.AttributionMetadata{StreamID: h.streamID, Policy: fullPolicy, Provenance: attribution.ProvenanceReconciliation, Boundary: attribution.Boundary{SnapshotID: &id}}
-		snapshot, err := ingest.SyncSnapshot(string(did), commit.Rev, selectedRows, policy.Collections, &metadata)
+		snapshot, err := ingest.SyncSnapshot(string(did), commit.Rev, selectedRows, collections, &metadata)
 		if err != nil {
 			return err
 		}
@@ -211,11 +213,12 @@ func (h *SegmentHandler) handleRepoResyncAdmitted(ctx context.Context, did atmos
 		return ErrManagedPolicyConfig
 	}
 	if len(metadata) > 0 {
-		selectedRows, err := h.collectSelectedRows(ctx, did, r, commit, policy.Collections, segment.KindCreateResync, unserved)
+		collections := selectedCollections(policy.Collections)
+		selectedRows, err := h.collectSelectedRows(ctx, did, r, commit, collections, segment.KindCreateResync, unserved)
 		if err != nil {
 			return err
 		}
-		_, err = h.writer.ReconcileSyncWithMetadata(ctx, string(did), commit.Rev, selectedRows, policy.Collections, metadata[0])
+		_, err = h.writer.ReconcileSyncWithMetadata(ctx, string(did), commit.Rev, selectedRows, collections, metadata[0])
 		return err
 	}
 	return h.handleRepoResyncCore(ctx, repoProjection{did: did, repository: r, commit: commit, kind: segment.KindCreateResync, unserved: unserved}, policy.Collections, true)
@@ -253,6 +256,16 @@ func (h *SegmentHandler) collectSelectedRows(ctx context.Context, did atmos.DID,
 	return rows, err
 }
 
+// hypercerts: an admitted empty policy selects nothing, but collectSelectedRows
+// reads a nil filter as "every collection" and would validate records that the
+// snapshot then drops.
+func selectedCollections(admitted []string) []string {
+	if admitted == nil {
+		return []string{}
+	}
+	return admitted
+}
+
 func containsCollection(collections []string, collection string) bool {
 	for _, candidate := range collections {
 		if candidate == collection {
@@ -273,8 +286,8 @@ func (h *SegmentHandler) handleRepoResyncCore(ctx context.Context, projection re
 	}
 	if needed {
 		collections := admittedCollections
-		if managed && collections == nil {
-			collections = []string{}
+		if managed {
+			collections = selectedCollections(collections)
 		}
 		rows, err := h.collectSelectedRows(ctx, projection.did, projection.repository, projection.commit, collections, segment.KindCreateResync, projection.unserved)
 		if err != nil {
