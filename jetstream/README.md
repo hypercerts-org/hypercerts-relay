@@ -476,11 +476,28 @@ rather than under the writer lock. Commit briefly excludes in-place rewrites
 (checked against a rewrite epoch and retried if it changed), validates the
 captured policy revision under a short admission commit, and appends the
 replacement/deletes. The final durable batch carries the final snapshot block's
-seq/next, attribution metadata, per-collection snapshot boundary, and staged
-chain state together. Multi-block snapshots flush earlier blocks first under
-normal durability ordering; a crash before the final batch leaves no boundary or
-chain-state promotion and recovery relies on idempotent retry/rescan. Rows
-appended for the same DID after the prepare cut are merged at commit, so newer
+seq/next, attribution metadata, and per-collection snapshot boundary together.
+Multi-block snapshots flush earlier blocks first under normal durability
+ordering; a crash before the final batch leaves no boundary and recovery relies
+on idempotent retry/rescan.
+
+The snapshot boundary and a live `#sync`'s verifier chain state are not durable
+together. The live consumer appends the scoped `#sync` marker (managed mode
+only) and promotes the chain state after the snapshot batch returns, so both
+reach disk in a later batch. A crash in between leaves the replacement rows and
+boundary without them:
+
+- For an upstream `#sync`, the saved Relay cursor has normally not passed the
+  event, so the Relay redelivers it and it is reconciled again. If the
+  repository fetched for it has moved past the `#sync`'s revision by then, it is
+  dropped like any other mismatched `#sync` and left to later recovery.
+- A verifier-triggered resync has no Relay sequence and is not redelivered. The
+  repository's next commit fails the check against the old chain state and
+  triggers another resync. Until then the chain state stays old and the marker
+  is missing. A repository with no earlier chain state (possible after a dropped
+  `#sync`) is instead accepted as first seen, with no resync.
+
+Rows appended for the same DID after the prepare cut are merged at commit, so newer
 live rows still win and stale snapshot rows or deletes are skipped. If policy or the rewrite epoch changes during prepare,
 the plan is discarded and rebuilt under a fresh lease/cut; live appends,
 `DrainDurability`, and policy adoption only wait for short durable commit
