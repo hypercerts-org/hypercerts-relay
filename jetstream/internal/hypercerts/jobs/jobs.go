@@ -20,6 +20,7 @@ import (
 	"github.com/bluesky-social/jetstream/internal/hypercerts/attribution"
 	"github.com/bluesky-social/jetstream/internal/hypercerts/policygate"
 	"github.com/bluesky-social/jetstream/internal/hypercerts/selection"
+	"github.com/bluesky-social/jetstream/internal/ingest"
 	"github.com/bluesky-social/jetstream/internal/store"
 	"github.com/cockroachdb/pebble"
 	"github.com/jcalabro/atmos"
@@ -173,21 +174,26 @@ type Manager struct {
 	repositoryDetailRows      int
 	wake                      chan struct{}
 	mu                        sync.Mutex
-	db                        *store.Store
-	policy                    *selection.Manager
-	data                      data
-	cancel                    context.CancelFunc
-	running                   bool
-	runningID                 string
-	receiptSender             ReceiptSender
-	policyAdvancer            PolicyAdvanceSender
-	gate                      *policygate.Gate
-	attribution               *attribution.Manager
-	attributionDomain         string
-	requirePolicyAdoption     bool
-	receiptRunning            map[string]bool
-	receiptCancel             context.CancelFunc
-	receiptDone               chan struct{}
+	// commitFence keeps job and source state stable across a job's durable
+	// archive commit without holding mu through it: commits hold it shared,
+	// state changes that can deactivate a job hold it exclusively. Acquire it
+	// after the policy admission token and before mu.
+	commitFence           sync.RWMutex
+	db                    *store.Store
+	policy                *selection.Manager
+	data                  data
+	cancel                context.CancelFunc
+	running               bool
+	runningID             string
+	receiptSender         ReceiptSender
+	policyAdvancer        PolicyAdvanceSender
+	gate                  *policygate.Gate
+	attribution           *attribution.Manager
+	attributionDomain     string
+	requirePolicyAdoption bool
+	receiptRunning        map[string]bool
+	receiptCancel         context.CancelFunc
+	receiptDone           chan struct{}
 	// completions is guarded by mu; see completion_batcher.go.
 	completions completionBatcher
 }
@@ -488,8 +494,7 @@ func (m *Manager) AddSourceWithRevision(raw string, sourceRevision uint64) (Job,
 	if err != nil {
 		return Job{}, err
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	defer m.lockDeactivation()()
 	if err := m.flushCompletionsLocked(); err != nil {
 		return Job{}, err
 	}
@@ -557,8 +562,7 @@ func (m *Manager) RemoveSourceWithRevision(raw string, sourceRevision uint64) er
 	if err != nil {
 		return err
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	defer m.lockDeactivation()()
 	if err := m.flushCompletionsLocked(); err != nil {
 		return err
 	}
@@ -637,8 +641,7 @@ func (m *Manager) SetPolicy(ctx context.Context, expected uint64, collections []
 }
 
 func (m *Manager) setPolicyLocked(ctx context.Context, expected uint64, collections []string, boundary *uint64, boundAdoption bool) (selection.Policy, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	defer m.lockDeactivation()()
 	if err := m.flushCompletionsLocked(); err != nil {
 		return selection.Policy{}, err
 	}
@@ -930,8 +933,7 @@ func (m *Manager) TransitionOnce(id string, state State, requestID string) error
 	if len(requestID) > 128 || (state != Pending && state != Canceled) {
 		return ErrInvalidInput
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	defer m.lockDeactivation()()
 	// A cancellation must not leave completions queued behind the new state.
 	if err := m.flushCompletionsLocked(); err != nil {
 		return err
@@ -1258,11 +1260,76 @@ func (m *Manager) active(id string) bool {
 	return ok && j.State == Running && m.data.Sources[j.PDS] && j.Policy.Revision == m.policy.Current().Revision && (m.data.SourceRevisions[j.PDS] == 0 || j.SourceRevision == m.data.SourceRevisions[j.PDS])
 }
 
-// Apply holds the policy/source cancellation boundary through the archive write.
-func (m *Manager) Apply(id string, write func() error) error {
-	return m.ApplyContext(context.Background(), id, func(context.Context) error { return write() })
+// lockDeactivation is taken by every change that can make a job inactive
+// (cancel, source removal or revision advance, policy update). It waits for
+// in-flight job commits, so once the change returns no canceled job can still
+// write. Never call it from inside a commit.
+func (m *Manager) lockDeactivation() (unlock func()) {
+	m.commitFence.Lock()
+	m.mu.Lock()
+	return func() {
+		m.mu.Unlock()
+		m.commitFence.Unlock()
+	}
 }
 
+// commitGuard rejects a job's archive commit if the job became inactive or the
+// policy moved past the admitted revision (0 if none was admitted), and
+// otherwise blocks deactivation until the commit returns.
+func (m *Manager) commitGuard(id string, admitted uint64) ingest.CommitGuard {
+	return func(_ context.Context, commit func() error) error {
+		m.commitFence.RLock()
+		defer m.commitFence.RUnlock()
+		m.mu.Lock()
+		active := m.active(id) && (admitted == 0 || m.policy.Current().Revision == admitted)
+		m.mu.Unlock()
+		if !active {
+			return ErrConflict
+		}
+		return commit()
+	}
+}
+
+// Apply runs write if the job is active and holds the deactivation fence and,
+// when policy adoption is bound, the policy admission token for the whole
+// write, so cancel, source removal, and policy adoption wait for it to return.
+// The callback cannot carry a commit guard; long preparations and callbacks
+// that use the writer must use ApplyContext with its context instead. The
+// callback must not call Cancel, Retry, TransitionOnce,
+// AddSourceWithRevision, RemoveSourceWithRevision, or SetPolicy, because each
+// waits for the exclusive deactivation fence that Apply holds shared through
+// write and deadlocks; it must not call Adopt or Admit on the policy gate for
+// the same reason. A nested Apply can also block while a deactivation is
+// waiting for that fence.
+func (m *Manager) Apply(id string, write func() error) error {
+	m.mu.Lock()
+	gate := m.gate
+	m.mu.Unlock()
+	if gate == nil {
+		return m.applyFenced(id, 0, write)
+	}
+	return gate.Admit(context.Background(), func(policy selection.Policy) error {
+		return m.applyFenced(id, policy.Revision, write)
+	})
+}
+
+func (m *Manager) applyFenced(id string, admitted uint64, write func() error) error {
+	m.commitFence.RLock()
+	defer m.commitFence.RUnlock()
+	m.mu.Lock()
+	active := m.active(id) && (admitted == 0 || m.policy.Current().Revision == admitted)
+	m.mu.Unlock()
+	if !active {
+		return ErrConflict
+	}
+	return write()
+}
+
+// ApplyContext validates job activity without holding Manager.mu across the
+// caller's preparation or archive scan. A policy lease supplies the admitted
+// revision for compatibility with callers reading policygate.Admission(ctx),
+// and the commit guard on write's context keeps the job active through the
+// durable snapshot commit.
 func (m *Manager) ApplyContext(ctx context.Context, id string, write func(context.Context) error) error {
 	m.mu.Lock()
 	if !m.active(id) {
@@ -1272,21 +1339,20 @@ func (m *Manager) ApplyContext(ctx context.Context, id string, write func(contex
 	gate := m.gate
 	m.mu.Unlock()
 	if gate == nil {
-		m.mu.Lock()
-		defer m.mu.Unlock()
-		if !m.active(id) {
-			return ErrConflict
-		}
-		return write(ctx)
+		return write(ingest.WithCommitGuard(ctx, m.commitGuard(id, 0)))
 	}
-	return gate.Admit(ctx, func(policy selection.Policy) error {
-		m.mu.Lock()
-		defer m.mu.Unlock()
-		if !m.active(id) || m.policy.Current().Revision != policy.Revision {
-			return ErrConflict
-		}
-		return write(policygate.WithAdmission(ctx, policy))
-	})
+	lease, err := gate.Lease(ctx)
+	if err != nil {
+		return err
+	}
+	policy := lease.Policy()
+	m.mu.Lock()
+	active := m.active(id) && m.policy.Current().Revision == policy.Revision
+	m.mu.Unlock()
+	if !active {
+		return ErrConflict
+	}
+	return write(ingest.WithCommitGuard(policygate.WithAdmission(ctx, policy), m.commitGuard(id, policy.Revision)))
 }
 
 // SetTotalRepos records a known PDS snapshot size. PDSProcessor normally uses

@@ -46,6 +46,16 @@ type Writer struct {
 
 	pendingAttributions []attribution.Prepared
 
+	// hypercerts: per-DID watches let an off-lock snapshot prepare revalidate
+	// against every row appended after its archive cut. Guarded by mu.
+	snapshotWatchers      map[uint64]*snapshotWatch
+	snapshotWatchersByDID map[string][]*snapshotWatch
+	nextSnapshotWatcherID uint64
+
+	// hypercerts: one-shot durable metadata staged into the same Pebble batch
+	// as the next seq/next commit, used for snapshot boundaries. Guarded by mu.
+	durableBatchExtra func(*pebble.Batch) error
+
 	async            *asyncFlushPipeline
 	asyncJobs        sync.WaitGroup
 	nextAsyncFlushID uint64
@@ -474,6 +484,7 @@ func (w *Writer) appendAttributedLocked(ctx context.Context, ev *segment.Event, 
 	}
 	ev.Seq = candidate.Seq
 	ev.IndexedAt = candidate.IndexedAt
+	w.recordSnapshotWatchLocked(&candidate)
 	if metadata != nil {
 		w.pendingAttributions = append(w.pendingAttributions, prepared)
 	}
@@ -1005,6 +1016,11 @@ func (w *Writer) commitDurableBatchWithAttributionsLocked(ctx context.Context, n
 		if err := stageNextSeq(b, w.cfg.SeqKey, nextSeq); err != nil {
 			return err
 		}
+		if w.durableBatchExtra != nil {
+			if err := w.durableBatchExtra(b); err != nil {
+				return fmt.Errorf("ingest: stage durable metadata extra: %w", err)
+			}
+		}
 		if w.cfg.OnDurableBatch != nil {
 			cb, done, err := w.cfg.OnDurableBatch(ctx, b, nextSeq, force, prepareValue)
 			afterDone = done
@@ -1081,10 +1097,25 @@ func (w *Writer) prepareBatchCandidates(ctx context.Context, events []segment.Ev
 
 func (w *Writer) prepareCandidateAttributions(candidates []acceptedCandidate, metadata *AttributionMetadata) error {
 	// Run all persistence-bearing preparations before the first segment write.
-	for i := range candidates {
-		if metadata == nil {
-			break
+	if metadata == nil || len(candidates) == 0 {
+		return nil
+	}
+	if metadata.Source == nil {
+		events := make([]segment.Event, len(candidates))
+		for i := range candidates {
+			events[i] = candidates[i].event
 		}
+		prepared, err := w.cfg.Attribution.PrepareSegments(events, metadata.StreamID, metadata.Policy, metadata.Provenance, metadata.Boundary)
+		if err != nil {
+			prepareErr := w.wrapSegmentPersistenceError("preparing batch attribution", fmt.Errorf("ingest: prepare attribution: %w", err))
+			return prepareErr
+		}
+		for i := range candidates {
+			candidates[i].prepared = prepared[i]
+		}
+		return nil
+	}
+	for i := range candidates {
 		prepared, err := w.cfg.Attribution.PrepareSegment(candidates[i].event, metadata.StreamID, metadata.Policy, metadata.Provenance, metadata.Boundary, metadata.Source)
 		if err != nil {
 			prepareErr := w.wrapSegmentPersistenceError("preparing batch attribution", fmt.Errorf("ingest: prepare attribution: %w", err))
@@ -1137,6 +1168,7 @@ func (w *Writer) batchCandidate(ctx context.Context, event *segment.Event, nextS
 
 func (w *Writer) publishBatchCandidate(accepted *acceptedCandidate, event *segment.Event, metadata *AttributionMetadata) error {
 	event.Seq, event.IndexedAt = accepted.event.Seq, accepted.event.IndexedAt
+	w.recordSnapshotWatchLocked(&accepted.event)
 	if metadata != nil {
 		w.pendingAttributions = append(w.pendingAttributions, accepted.prepared)
 	}

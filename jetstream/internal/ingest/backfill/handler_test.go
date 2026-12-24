@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bluesky-social/jetstream/internal/hypercerts/attribution"
 	"github.com/bluesky-social/jetstream/internal/hypercerts/policygate"
 	"github.com/bluesky-social/jetstream/internal/hypercerts/selection"
 	"github.com/bluesky-social/jetstream/internal/ingest"
@@ -560,5 +561,62 @@ func TestSplitRecordPath(t *testing.T) {
 	} {
 		_, _, reason := splitRecordPath(tc.in)
 		require.Equal(t, tc.reason, reason, "input %q", tc.in)
+	}
+}
+
+// An empty policy selects nothing: every resync path must skip records without
+// reading or validating them.
+func TestResyncWithEmptyPolicySkipsUnselectedInvalidRecords(t *testing.T) {
+	for _, managed := range []bool{false, true} {
+		for _, custom := range []bool{false, true} {
+			t.Run(fmt.Sprintf("managed=%t custom=%t", managed, custom), func(t *testing.T) {
+				runEmptyPolicyResyncCase(t, managed, custom)
+			})
+		}
+	}
+}
+
+func runEmptyPolicyResyncCase(t *testing.T, managed, custom bool) {
+	t.Helper()
+	dir := t.TempDir()
+	db, err := store.Open(filepath.Join(dir, "db"), nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
+	policy, err := selection.Open(db, nil)
+	require.NoError(t, err)
+	cfg := ingest.Config{SegmentsDir: filepath.Join(dir, "segments"), Store: db, CollectionPolicy: policy, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	var history *attribution.Manager
+	if managed {
+		history, err = attribution.Open(db, "stream", "domain")
+		require.NoError(t, err)
+		require.NoError(t, history.EnsureInitialPolicyHistory(attribution.Policy{Revision: policy.Current().Revision, Collections: []string{}}, nil))
+		cfg.Attribution, cfg.AttributionDomain = history, "domain"
+	}
+	var reconciled []ingest.Snapshot
+	if custom {
+		cfg.ReconcileSnapshot = func(_ context.Context, snapshot ingest.Snapshot) error {
+			reconciled = append(reconciled, snapshot)
+			return nil
+		}
+	}
+	writer, err := ingest.Open(cfg)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, writer.Close()) })
+	handler := NewSegmentHandler(writer, nil, nil)
+	handler.policyGate = policygate.New(policy, writer, "domain")
+	if managed {
+		handler.attribution, handler.streamID = history, "stream"
+	}
+	did := atmos.DID("did:plc:emptypolicy")
+	// A collection wider than the segment column fails validation, and
+	// the second record's block is absent so reading it fails too.
+	repository, commit := buildHostileKeyRepo(t, did, "com.example."+strings.Repeat("a", 60)+"."+strings.Repeat("b", 60)+"."+strings.Repeat("c", 60)+"."+strings.Repeat("d", 60)+".record/key")
+	require.NoError(t, repository.Tree.Insert("app.bsky.feed.like/missing", cbor.ComputeCID(cbor.CodecDagCBOR, []byte("absent"))))
+
+	require.NoError(t, handler.HandleRepoResync(t.Context(), did, repository, commit, nil))
+	if custom {
+		require.Len(t, reconciled, 1)
+		require.Empty(t, reconciled[0].Records)
+		require.Empty(t, reconciled[0].Collections)
 	}
 }

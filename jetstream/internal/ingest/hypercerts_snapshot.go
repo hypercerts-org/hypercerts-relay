@@ -48,6 +48,19 @@ type SnapshotArchiveSelector interface {
 	ActiveSegmentPaths(ctx context.Context) ([]string, error)
 }
 
+// SnapshotRewriteGuard coordinates snapshot archive scans and commits with
+// in-place segment rewrites (delete compaction and timestamp import).
+// RewriteEpoch must change whenever a mutating rewrite may have replaced a
+// segment file; prepare captures it and commit rejects a changed epoch.
+// WithSnapshotCommitLock runs the short commit while excluding a rewrite, and
+// must not be held across archive scans. CommitSnapshot acquires this guard
+// before the policy admission token (rewrite guard -> policy token -> writer
+// locks); policy adoption callbacks must never acquire writer or rewrite locks.
+type SnapshotRewriteGuard interface {
+	RewriteEpoch() uint64
+	WithSnapshotCommitLock(func() error) error
+}
+
 // ErrSnapshotSelectorUnavailable reports that a configured selector cannot
 // provide a complete view yet, for example while the manifest warms up.
 // Snapshot reconciliation treats it as a signal to use the direct full scan
@@ -107,50 +120,24 @@ func (w *Writer) snapshotSupersedes(ev *segment.Event, metadata *AttributionMeta
 	return false, nil
 }
 
-// ReconcileSnapshot serializes reconciliation with live appends. The caller
-// also holds the orchestrator rewrite lock so the archive scan is stable.
-// Completion follows archive fsync and a durable per-DID snapshot boundary.
+// ReconcileSnapshot runs snapshot reconciliation in two phases: an off-lock
+// archive scan/plan that never holds drainMu/mu, the policy gate token, or the
+// archive rewrite lock across IO, followed by a bounded durable commit.
 func (w *Writer) ReconcileSnapshot(ctx context.Context, snapshot Snapshot) error {
-	w.drainMu.Lock()
-	defer w.drainMu.Unlock()
-	if w.async != nil {
-		if err := w.drainAsync(ctx); err != nil {
+	for {
+		plan, err := w.PrepareSnapshot(ctx, snapshot)
+		if err != nil {
+			if errors.Is(err, ErrSnapshotStale) {
+				continue
+			}
 			return err
 		}
-	}
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if w.closed {
-		return ErrClosed
-	}
-	if err := w.flushAndRotateLocked(ctx); err != nil {
+		err = w.CommitSnapshot(ctx, plan, SnapshotCommitOptions{})
+		if errors.Is(err, ErrSnapshotStale) {
+			continue
+		}
 		return err
 	}
-	state, err := w.scanSnapshotArchive(ctx, snapshot)
-	if err != nil {
-		return err
-	}
-	if state.accountUnavailable {
-		return ErrAccountUnavailable
-	}
-	if state.syncRev > snapshot.Rev {
-		return nil
-	} // A newer whole-repo replacement already won.
-	if w.cfg.Attribution != nil && snapshot.AppendMetadata == nil {
-		return fmt.Errorf("ingest: managed snapshot requires append metadata: %w", attribution.ErrInvalid)
-	}
-	if snapshot.AppendMetadata != nil && w.cfg.Attribution == nil {
-		return fmt.Errorf("ingest: snapshot append metadata requires attribution manager: %w", attribution.ErrInvalid)
-	}
-	rows, err := state.planReplacement(snapshot)
-	if err != nil {
-		return err
-	}
-	metadata, err := w.prepareSnapshotMetadata(snapshot)
-	if err != nil {
-		return err
-	}
-	return w.publishSnapshotLocked(ctx, snapshot, rows, metadata)
 }
 
 // snapshotArchiveState retains only metadata needed to reconcile one DID.
@@ -195,105 +182,6 @@ func (s *snapshotArchiveState) observeRecord(row segment.Event) {
 		row.Payload = nil
 		s.latest[key] = row
 	}
-}
-
-// Caller holds writer/rewrite locks throughout this scan and the later write.
-func (w *Writer) scanSnapshotArchive(ctx context.Context, snapshot Snapshot) (*snapshotArchiveState, error) {
-	state := &snapshotArchiveState{latest: map[string]segment.Event{}}
-	visit := func(rows []segment.Event) error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		for _, row := range rows {
-			if err := state.observe(snapshot, row); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-	if err := w.scanSnapshotArchiveWithSelector(ctx, snapshot.DID, visit); err != nil {
-		return nil, err
-	}
-	return state, nil
-}
-
-// scanSnapshotArchiveWithSelector walks only segments the selector attributes to
-// the DID, falling back to the full directory scan when the selector has no
-// usable view or is not ready. Context cancellation never falls back.
-func (w *Writer) scanSnapshotArchiveWithSelector(ctx context.Context, did string, visit func([]segment.Event) error) error {
-	selector := w.cfg.SnapshotSelector
-	if selector == nil {
-		return w.walkAllSnapshotSegments(ctx, did, visit)
-	}
-	if err := ctx.Err(); err != nil {
-		return fmt.Errorf("snapshot archive scan: %w", err)
-	}
-	// Query active/unresident paths before sealed selections: a segment that
-	// seals between the two calls is then both walked directly and selected from
-	// the manifest, never missed. Double coverage is idempotent.
-	activePaths, activeErr := selector.ActiveSegmentPaths(ctx)
-	var selections []SnapshotBlockSelection
-	var selectionErr error
-	if activeErr == nil {
-		selections, selectionErr = selector.SelectBlocksForDID(ctx, did)
-	}
-	if activeErr != nil || selectionErr != nil {
-		return w.scanSnapshotArchiveFallback(ctx, did, visit)
-	}
-	return w.walkSelectedSnapshotArchive(ctx, did, selections, activePaths, visit)
-}
-
-// scanSnapshotArchiveFallback runs the full directory scan when the selector
-// cannot provide a complete view, but never masks context cancellation.
-func (w *Writer) scanSnapshotArchiveFallback(ctx context.Context, did string, visit func([]segment.Event) error) error {
-	if err := ctx.Err(); err != nil {
-		return fmt.Errorf("snapshot archive scan: %w", err)
-	}
-	return w.walkAllSnapshotSegments(ctx, did, visit)
-}
-
-func (w *Writer) walkSelectedSnapshotArchive(ctx context.Context, did string, selections []SnapshotBlockSelection, activePaths []string, visit func([]segment.Event) error) error {
-	if err := ctx.Err(); err != nil {
-		return fmt.Errorf("snapshot archive scan: %w", err)
-	}
-	for _, selection := range selections {
-		if len(selection.Blocks) == 0 {
-			continue
-		}
-		if err := ctx.Err(); err != nil {
-			return fmt.Errorf("snapshot archive scan: %w", err)
-		}
-		if err := w.walkSnapshotSelectedBlocks(selection.Path, selection.Blocks, visit); err != nil {
-			return fmt.Errorf("snapshot archive scan: %w", err)
-		}
-	}
-	for _, path := range activePaths {
-		if err := ctx.Err(); err != nil {
-			return fmt.Errorf("snapshot archive scan: %w", err)
-		}
-		if err := w.walkSnapshotSegment(path, did, visit); err != nil {
-			return fmt.Errorf("snapshot archive scan: %w", err)
-		}
-	}
-	return nil
-}
-
-func (w *Writer) walkAllSnapshotSegments(ctx context.Context, did string, visit func([]segment.Event) error) error {
-	files, err := SegmentFilesFS(w.cfg.FS, w.cfg.SegmentsDir)
-	if err != nil {
-		return err
-	}
-	for _, file := range files {
-		// Checked here as well as in visit: a segment whose blooms miss the DID
-		// never calls visit, so cancellation would otherwise open every file.
-		if err := ctx.Err(); err != nil {
-			return fmt.Errorf("snapshot archive scan: %w", err)
-		}
-		if err := w.walkSnapshotSegment(file.Path, did, visit); err != nil {
-			return fmt.Errorf("snapshot archive scan: %w", err)
-		}
-	}
-	return nil
 }
 
 // walkSnapshotSelectedBlocks visits only the blocks a SnapshotArchiveSelector
@@ -434,17 +322,19 @@ func (s *snapshotArchiveState) missingRecordDeletes(snapshot Snapshot, keys map[
 	return rows
 }
 
-// Called only after the replacement rows have crossed the archive durability boundary.
-func (w *Writer) persistSnapshotBoundary(snapshot Snapshot) error {
+// snapshotBoundaryBytes computes the merged per-collection revision boundary
+// for snapshot from the current persisted boundary without writing it. Callers
+// that commit rows stage this value into the same durable Pebble batch.
+func (w *Writer) snapshotBoundaryBytes(snapshot Snapshot) ([]byte, []byte, error) {
 	previous := snapshotBoundary{Revisions: map[string]string{}}
 	if b, closer, err := w.cfg.Store.Get(w.snapshotKey(snapshot.DID)); err == nil {
 		err = json.Unmarshal(b, &previous)
 		closer.Close()
 		if err != nil {
-			return err
+			return nil, nil, err
 		}
 	} else if !errors.Is(err, store.ErrNotFound) {
-		return err
+		return nil, nil, err
 	}
 	if previous.Revisions == nil {
 		previous.Revisions = map[string]string{}
@@ -456,9 +346,18 @@ func (w *Writer) persistSnapshotBoundary(snapshot Snapshot) error {
 	}
 	boundary, err := json.Marshal(previous)
 	if err != nil {
+		return nil, nil, err
+	}
+	return w.snapshotKey(snapshot.DID), boundary, nil
+}
+
+// Called only after the replacement rows have crossed the archive durability boundary.
+func (w *Writer) persistSnapshotBoundary(snapshot Snapshot) error {
+	key, boundary, err := w.snapshotBoundaryBytes(snapshot)
+	if err != nil {
 		return err
 	}
-	return w.cfg.Store.Set(w.snapshotKey(snapshot.DID), boundary, store.SyncWrites)
+	return w.cfg.Store.Set(key, boundary, store.SyncWrites)
 }
 
 // ErrAccountUnavailable prevents snapshots from resurrecting a concurrently
@@ -472,7 +371,7 @@ func (w *Writer) NeedsScopedSync(did string) (bool, error) {
 		return false, nil
 	}
 	// Managed steady-state syncs always serialize with first-snapshot publication.
-	if w.cfg.ReconcileSnapshot != nil {
+	if w.cfg.ReconcileSnapshot != nil || w.cfg.Attribution != nil {
 		return true, nil
 	}
 	_, closer, err := w.cfg.Store.Get(w.snapshotKey(did))
@@ -549,19 +448,9 @@ func ValidateSyncReplacementRows(did, rev string, rows []segment.Event) error {
 // ReconcileSyncWithMetadata always reconciles a managed projection using the
 // policy and provenance captured by the caller's admission.
 func (w *Writer) ReconcileSyncWithMetadata(ctx context.Context, did, rev string, rows []segment.Event, collections []string, metadata AttributionMetadata) (bool, error) {
-	snapshot := Snapshot{DID: did, Rev: rev, Collections: slices.Clone(collections), AppendMetadata: &metadata}
-	for _, row := range rows {
-		if !row.Kind.IsMaterialization() {
-			continue
-		}
-		// hypercerts: check every row's DID/rev, not only selected collections,
-		// so filtered rows cannot hide a fetched-at-another-revision set.
-		if row.DID != did || row.Rev != rev {
-			return true, ErrSyncRecordMismatch
-		}
-		if slices.Contains(snapshot.Collections, row.Collection) {
-			snapshot.Records = append(snapshot.Records, row)
-		}
+	snapshot, err := SyncSnapshot(did, rev, rows, collections, &metadata)
+	if err != nil {
+		return true, err
 	}
 	reconcile := w.cfg.ReconcileSnapshot
 	if reconcile == nil {
@@ -570,8 +459,12 @@ func (w *Writer) ReconcileSyncWithMetadata(ctx context.Context, did, rev string,
 	return true, reconcile(ctx, snapshot)
 }
 
-func (w *Writer) reconcileSync(ctx context.Context, did, rev string, rows []segment.Event, collections []string) error {
-	snapshot := Snapshot{DID: did, Rev: rev, Collections: slices.Clone(collections)}
+// SyncSnapshot projects a verified sync replacement set into a Snapshot,
+// validating every materialization row (including filtered rows) belongs to
+// did/rev and keeping only selected collections. A duplicate/foreign row
+// returns ErrSyncRecordMismatch before anything is reconciled.
+func SyncSnapshot(did, rev string, rows []segment.Event, collections []string, metadata *AttributionMetadata) (Snapshot, error) {
+	snapshot := Snapshot{DID: did, Rev: rev, Collections: slices.Clone(collections), AppendMetadata: metadata}
 	for _, row := range rows {
 		if !row.Kind.IsMaterialization() {
 			continue
@@ -579,11 +472,19 @@ func (w *Writer) reconcileSync(ctx context.Context, did, rev string, rows []segm
 		// hypercerts: check every row's DID/rev, not only selected collections,
 		// so filtered rows cannot hide a fetched-at-another-revision set.
 		if row.DID != did || row.Rev != rev {
-			return ErrSyncRecordMismatch
+			return Snapshot{}, ErrSyncRecordMismatch
 		}
 		if slices.Contains(snapshot.Collections, row.Collection) {
 			snapshot.Records = append(snapshot.Records, row)
 		}
+	}
+	return snapshot, nil
+}
+
+func (w *Writer) reconcileSync(ctx context.Context, did, rev string, rows []segment.Event, collections []string) error {
+	snapshot, err := SyncSnapshot(did, rev, rows, collections, nil)
+	if err != nil {
+		return err
 	}
 	reconcile := w.cfg.ReconcileSnapshot
 	if reconcile == nil {
@@ -615,23 +516,4 @@ func (w *Writer) prepareSnapshotMetadata(snapshot Snapshot) (*AttributionMetadat
 		}
 	}
 	return metadata, nil
-}
-
-func (w *Writer) publishSnapshotLocked(ctx context.Context, snapshot Snapshot, rows []segment.Event, metadata *AttributionMetadata) error {
-	if err := w.flushAndRotateLocked(ctx); err != nil {
-		return err
-	}
-	if metadata != nil {
-		if err := w.appendBatchAttributedLocked(ctx, rows, metadata); err != nil {
-			return err
-		}
-	} else if err := w.appendBatchLocked(ctx, rows); err != nil {
-		return err
-	}
-	if len(rows) > 0 {
-		if err := w.flushAndRotateLocked(ctx); err != nil {
-			return err
-		}
-	}
-	return w.persistSnapshotBoundary(snapshot)
 }

@@ -174,7 +174,12 @@ The acquisition writers enforce the same policy on bootstrap segments, temporary
 bootstrap live segments, steady-state live commits, failed-repository retries,
 and sync replacement rows, before segment or readable-log writes. Selected deletes
 and required identity/account/sync markers are retained. Filtered-only commits
-still advance the durable source/verifier boundary. Archive merging and compaction
+still advance the durable source/verifier boundary. Snapshot reconciliation and
+retry preparation capture a policy revision lease instead of holding the global
+admission token; the short commit revalidates that revision and requeues if
+policy adoption advanced it. Managed bootstrap `HandleRepo` still holds its
+admission callback across projection because it emits multi-batch
+snapshot-provenance rows without a reconcile plan. Archive merging and compaction
 do not apply the current acquisition policy to previously retained rows.
 
 ### Selected `subscribeEvents` contract
@@ -442,9 +447,9 @@ unavailable after the attempt budget, leaves the job `incomplete`; permanently
 invalid or unverifiable input leaves it `failed`. Operators can retry either
 status with the same job retry action. Local persistence failures stop the
 runtime without acknowledging completion. Each repository's identity checks,
-download and verification share a two-minute deadline. Reconciliation, and
-time spent waiting for another repository's reconciliation, do not count
-against it. A repository that exceeds it is retried as a timeout.
+download and verification share a two-minute deadline. Reconciliation
+(preparation or commit) does not count against it. A repository that exceeds it
+is retried as a timeout.
 
 `lastFailure` contains only `stage`, `category`, optional `httpStatus`, and UTC
 `failedAt`. For inventory listing failures, `stage` is `listRepos`; `category`
@@ -456,12 +461,54 @@ text, response bodies, headers, or secrets. Authenticated `GET /jobs` and
 Failures emit a warning with the job ID, stage, and bounded cause category; HTTP
 status and repository DID are included only when known.
 
-Reconciliation scans the archive under its rewrite lock, so live appends wait
-while it runs. Sealed segments are read only in the blocks whose DID filters
-may contain the repository, so a repository with few archived rows costs
-little there. The unsealed active segment is always read in full, so a large
-active segment (up to 256 MiB) can still pause live appends during an
-individual repository reconciliation.
+Snapshot and `#sync` reconciliation is two-phase. Preparation captures a short
+archive cut (cut sequence, active segment flushed byte range, and pinned
+pending/async rows), then scans sealed segments through the manifest/bloom
+selector (or the full directory fallback when the selector is unavailable) and
+the captured active byte range off-lock. The writer locks, policy admission
+token, and segment rewrite lock are not held across scans or directory I/O.
+When the manifest/bloom selector is available, sealed segments are read only in
+the blocks whose DID filters may contain the repository; a sealed-active
+rotation race or stale/invalid selection falls back to decoding the whole
+block or file, and an unavailable selector falls back to the full directory
+scan. Active/unsealed segments are read by the captured frame-aligned range
+rather than under the writer lock. Commit briefly excludes in-place rewrites
+(checked against a rewrite epoch and retried if it changed), validates the
+captured policy revision under a short admission commit, and appends the
+replacement/deletes. The final durable batch carries the final snapshot block's
+seq/next, attribution metadata, and per-collection snapshot boundary together.
+Multi-block snapshots flush earlier blocks first under normal durability
+ordering; a crash before the final batch leaves no boundary and recovery relies
+on idempotent retry/rescan.
+
+The snapshot boundary and a live `#sync`'s verifier chain state are not durable
+together. The live consumer appends the scoped `#sync` marker (managed mode
+only) and promotes the chain state after the snapshot batch returns, so both
+reach disk in a later batch. A crash in between leaves the replacement rows and
+boundary without them:
+
+- For an upstream `#sync`, the saved Relay cursor has normally not passed the
+  event, so the Relay redelivers it and it is reconciled again. If the
+  repository fetched for it has moved past the `#sync`'s revision by then, it is
+  dropped like any other mismatched `#sync` and left to later recovery.
+- A verifier-triggered resync has no Relay sequence and is not redelivered. The
+  repository's next commit fails the check against the old chain state and
+  triggers another resync. Until then the chain state stays old and the marker
+  is missing. A repository with no earlier chain state (possible after a dropped
+  `#sync`) is instead accepted as first seen, with no resync.
+
+Rows appended for the same DID after the prepare cut are merged at commit, so newer
+live rows still win and stale snapshot rows or deletes are skipped. If policy or the rewrite epoch changes during prepare,
+the plan is discarded and rebuilt under a fresh lease/cut; live appends,
+`DrainDurability`, and policy adoption only wait for short durable commit
+boundaries, never for a long scan. The commit lock order is rewrite guard ->
+policy admission token -> writer locks: a snapshot commit waits for an in-place
+rewrite before taking the policy token, so policy adoption never waits for
+compaction or import. Policy `Adopt` callbacks hold the admission token and
+must never acquire writer or segment-rewrite locks; any such acquisition would
+invert the rewrite -> policy-token order and can deadlock with a snapshot commit
+waiting for a rewrite. Adopt callbacks are expected to update durable metadata
+only.
 
 ### Repository download concurrency
 
@@ -476,10 +523,10 @@ The `JETSTREAM_BACKFILL_*` settings size bootstrap backfill only; they do not
 apply to PDS jobs.
 
 Each worker can hold one repository of up to 64 MiB in memory while it is
-verified, so allow about 64 MiB per worker. Reconciliation into the archive
-stays serial: workers overlap downloads and identity checks, not archive
-writes. When reconciliation dominates, as described above, more workers add
-little.
+verified, so allow about 64 MiB per worker. Preparation, projection, and
+archive scans may overlap across workers; only archive writes/commits, snapshot
+boundary commits, and job checkpoints serialize. When archive commit work
+dominates, more workers add little.
 
 After an HTTP 429 is recorded, the job starts no further `getRepo` request,
 lets downloads already under way finish, and waits for the PDS cooldown. A

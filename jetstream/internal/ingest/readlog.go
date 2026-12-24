@@ -250,6 +250,30 @@ func (l *ReadableLog) ReadFrom(cursor uint64, max int) (entries []*ReadLogEntry,
 	return nil, nil, false, false
 }
 
+// readLogEntriesInRange returns immutable handles to every resident entry whose
+// Seq is in [lo, hi). Entries below durable are evicted by retention; callers
+// rely on the writer's pinned non-durable range.
+func (l *ReadableLog) readLogEntriesInRange(lo, hi uint64) []*ReadLogEntry {
+	if l == nil || hi <= lo {
+		return nil
+	}
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	start := max(lo, l.baseSeq)
+	if start >= l.tipSeq || start >= hi {
+		return nil
+	}
+	end := min(hi, l.tipSeq)
+	startIdx := start - l.baseSeq
+	endIdx := end - l.baseSeq
+	if endIdx > uint64(len(l.entries)) {
+		return nil
+	}
+	out := make([]*ReadLogEntry, endIdx-startIdx)
+	copy(out, l.entries[startIdx:endIdx])
+	return out
+}
+
 func (l *ReadableLog) FloorSeq() uint64 {
 	if l == nil {
 		return 0

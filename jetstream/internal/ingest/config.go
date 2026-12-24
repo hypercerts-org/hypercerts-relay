@@ -49,6 +49,10 @@ type Config struct {
 	// the resident manifest blooms and reports active/unresident segment paths
 	// that still need a direct scan. Nil scans every segment file on disk.
 	SnapshotSelector SnapshotArchiveSelector
+	// SnapshotRewriteGuard coordinates snapshot prepare/commit with in-place
+	// segment rewrites (compaction and timestamp import). Optional; nil means
+	// callers do not share an archive rewrite lock.
+	SnapshotRewriteGuard SnapshotRewriteGuard
 	// DataDir is the root jetstream data directory. Optional outside the
 	// production orchestrator; when set it is included in fatal persistence
 	// errors such as ENOSPC.

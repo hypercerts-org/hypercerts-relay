@@ -38,7 +38,8 @@ type latencyFixtureRepo struct {
 
 // latencyFixture serves listRepos/getRepo and DID resolution in-process after
 // fixed latencies, so PDS job throughput can be measured without a network.
-// Reconcile is serialized by one mutex, like the archive rewrite lock.
+// The fixture deliberately serializes its reconcile callback with one mutex to
+// model serialized archive commits in throughput tests.
 type latencyFixture struct {
 	repos            []latencyFixtureRepo
 	byDID            map[string]int
@@ -62,7 +63,7 @@ type latencyFixture struct {
 	// response is returned without latency.
 	getRepoHook func(request *http.Request, index int) *http.Response
 	// reconcileHook, when set, runs after the reconcile latency while the
-	// serial reconcile lock is held.
+	// fixture reconcile mutex is held.
 	reconcileHook func(context.Context, ingest.Snapshot) error
 	// resolveDelay, when set, adds a per-DID delay to every DID resolution.
 	resolveDelay func(did string) time.Duration
@@ -453,19 +454,24 @@ func BenchmarkCheckpointRepositoryAcquisition(b *testing.B) {
 					job.close()
 					job = newCheckpointBenchJob(b, inventorySize)
 				}
-				did := job.dids[job.next]
-				job.next++
-				if _, err := job.manager.BeginRepositoryAttempt(job.jobID, did); err != nil {
-					b.Fatal(err)
-				}
-				b.StartTimer()
-				err := job.manager.CheckpointRepositoryAcquisition(job.jobID, did, revision, revision, "", 1)
-				b.StopTimer()
-				if err != nil {
-					b.Fatal(err)
-				}
+				checkpointBenchRepo(b, job, revision)
 			}
 		})
+	}
+}
+
+func checkpointBenchRepo(b *testing.B, job *checkpointBenchJob, revision string) {
+	b.Helper()
+	did := job.dids[job.next]
+	job.next++
+	if _, err := job.manager.BeginRepositoryAttempt(job.jobID, did); err != nil {
+		b.Fatal(err)
+	}
+	b.StartTimer()
+	err := job.manager.CheckpointRepositoryAcquisition(job.jobID, did, revision, revision, "", 1)
+	b.StopTimer()
+	if err != nil {
+		b.Fatal(err)
 	}
 }
 
