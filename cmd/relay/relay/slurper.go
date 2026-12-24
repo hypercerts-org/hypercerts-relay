@@ -399,6 +399,8 @@ func (s *Slurper) subscribeWithRedialer(ctx context.Context, host *models.Host, 
 			return
 		}
 		u := host.SubscribeReposURL()
+		// hypercerts: Keep the cursor requested by this dial so an OutdatedCursor
+		// advisory records the resume boundary that failed.
 		requestedCursor := int64(-1)
 		if hasCursor {
 			requestedCursor = cursor
@@ -578,6 +580,8 @@ func (s *Slurper) processEvent(ctx context.Context, evt *stream.XRPCStreamEvent,
 func (s *Slurper) handleConnection(ctx context.Context, conn *websocket.Conn, sub *Subscription, requestedCursor int64) (firstSeen int64, failedSeq int64, err error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	// hypercerts: Bind the connection before frame admission and restore the
+	// host's open continuity-loss episode so resumed sequences attach to it.
 	ctx = withContinuityConnectionState(ctx)
 	if s.Config.ResolvePendingContinuityEpisode != nil {
 		episodeID, resolveErr := s.Config.ResolvePendingContinuityEpisode(ctx, sub.HostID)
@@ -589,6 +593,8 @@ func (s *Slurper) handleConnection(ctx context.Context, conn *websocket.Conn, su
 		}
 	}
 
+	// hypercerts: Serialize OutdatedCursor evidence ahead of later frames and bind
+	// each admitted frame to the episode active when the scheduler accepts it.
 	barrier := &infoBarrier{}
 	eventEpisodes := &sync.Map{}
 	// hypercerts: bind resumed-sequence evidence and durable OutdatedCursor
@@ -690,6 +696,7 @@ func (s *Slurper) handleConnection(ctx context.Context, conn *websocket.Conn, su
 		s.Config.QueueDepthPerHost,
 		conn.RemoteAddr().String(),
 		func(_ context.Context, evt *stream.XRPCStreamEvent) error {
+			// hypercerts: Carry the episode captured at admission into the async handler.
 			eventCtx := withAdmittedContinuityEpisode(ctx, eventEpisodes, evt)
 			return instrumentedRSC.EventHandler(eventCtx, evt)
 		},
@@ -713,6 +720,8 @@ func (s *Slurper) handleConnection(ctx context.Context, conn *websocket.Conn, su
 		_ = conn.Close()
 	}()
 	connLogger := s.logger.With("host", sub.Hostname)
+	// hypercerts: Wire the continuity barrier and per-frame episode binding into
+	// the upstream stream reader.
 	err = stream.HandleRepoStream(ctx, conn, rateScheduler{Scheduler: scheduler, wait: s.Config.WaitRateCapacity, host: sub.Hostname, noteSeq: noteSeen, infoBarrier: barrier, continuityEpisodes: eventEpisodes}, connLogger)
 	if processErr := scheduler.Err(); processErr != nil {
 		err = processErr
