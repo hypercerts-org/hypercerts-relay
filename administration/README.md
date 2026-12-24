@@ -174,10 +174,15 @@ queued, running, waiting, stopped or complete. Ready work keeps a job queued;
 retry delays do not make a stopped job active. Each job row is compact: the
 target combines purpose with a collections disclosure (one NSID per line,
 single collection inline, empty policy as `No collections`), the Backfill summary
-shows job-wide progress and counters, and the status cell shows the state and one
-short reason line (which may include the listing failure, PDS cooldown, retry
-wait, or diagnostic reason). Details contains the full retry and cooldown
-timestamps, last progress, last failure and error code. Repository details load on request,
+shows job-wide progress, repositories retrying and repositories not done, and the
+status cell shows the state and at most one line: the listing failure, PDS
+cooldown or next retry. A listing failure is shown only while the job has no
+repository list, because Jetstream keeps the last one after a later listing
+succeeds. Details lists the recorded next retry, retry limit, error (or, for a
+job Jetstream canceled itself, the reason), affected
+repository, job runs, last progress, created time and matched, no-match and
+record counts. It does not show last failure times or full diagnostics.
+Repository details load on request,
 keep the same snapshot across pages, and show safe failure information and
 recorded failure times, never raw response bodies. Repository details show “Not
 recorded” for a failure without a recorded time. No time is inferred from job
@@ -202,7 +207,9 @@ failed jobs. The Backfill jobs table offers no Retry action for complete jobs.
 
 The administration UI presents the authoritative aggregate for all enabled sources under the current policy, independent of page and exact-source filters. It shows nullable `Initial inventory`, `Repositories scanned`, matching, successful no-match, unresolved and attributable-record counts as job-wide progress—not per-collection progress. Missing values show `—` / `Not recorded` with a small legend, zero is a measured value, and `Unknown` is reserved for unmeasured states such as history and live freshness. Failure category, last progress timestamp, attempts, affected repository DID and explicit retry action are shown only when supplied; throttling and incomplete work do not imply a retry countdown or ETA. History and live freshness remain independently unknown; completed acquisition does not establish either. Acquisition diagnostics show recorded repository retry and PDS cooldown deadlines and the current wait reason when supplied. Retry-waiting evidence without either deadline explicitly reports unknown timing; no countdown or ETA is inferred. Stopped work still requires the explicit job retry action when reported.
 
-Collection coverage shows one summary per PDS with the collection list in a disclosure when there are multiple collections (a single collection is inline and an empty policy reads `No collections`) and the full counters and diagnostics behind a Details disclosure, not a repeated per-collection table. PDS sources keeps one Backfill summary, collection directory, account limit and configured sources table; table columns use `Connection check`, `Account limit`, `Repositories in inventory` and `Repositories scanned`. Job, coverage and source details keep full counters and diagnostics behind a Details disclosure.
+The Backfill jobs page shows less than coverage does. Each row has progress, repositories retrying and, once a job has stopped, repositories not done. **Details** lists only recorded values: next retry, retry limit, error (reason on a job Jetstream canceled itself), affected repository, job runs, last progress, created time, and the matched, no-match and record counts. It does not show the unresolved acquisition count. The unresolved repository list is disabled above 50,000 repositories, Jetstream's listing limit.
+
+Collection coverage shows one summary per PDS with the collection list in a disclosure when there are multiple collections (a single collection is inline and an empty policy reads `No collections`) and the full counters and diagnostics behind a Details disclosure, not a repeated per-collection table. PDS sources keeps one Backfill summary, collection directory, account limit and configured sources table; table columns use `Connection check`, `Account limit`, `Repositories in inventory` and `Repositories scanned`. Coverage and source details keep full counters and diagnostics behind a Details disclosure; job Details are compact, as described above.
 
 ### Machine API for PDS discovery
 

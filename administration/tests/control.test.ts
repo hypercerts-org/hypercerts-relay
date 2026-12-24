@@ -382,6 +382,12 @@ test("job and coverage projections preserve bounded diagnostics and leave legacy
       stage: "listRepos",
       failedAt: "0001-01-01T00:00:00Z",
     },
+    acquisition: {
+      state: "stopped_incomplete",
+      progressScope: "job_inventory",
+      counts: { initialInventory: 2, scanned: 1, matching: 0, noMatch: 1, unresolved: 1, attributableRecords: null },
+      diagnostics: { attempts: 1, lastProgressAt: "0001-01-01T00:00:00Z", retryAt: "0001-01-01T00:00:00Z" },
+    },
   };
   const jobListQueries: URLSearchParams[] = [];
   const server = createServer((req, res) => {
@@ -473,6 +479,11 @@ test("job and coverage projections preserve bounded diagnostics and leave legacy
 
   const jobs = await services.jobs();
   assert.equal(jobs.jobs[0].lastProgressAt, presentAt);
+  const acquired = jobs.jobs[1].acquisition!;
+  assert.equal(acquired.diagnostics.lastProgressAt, null);
+  assert.equal(acquired.diagnostics.retryAt, undefined);
+  assert.equal(acquired.counts.matching, 0);
+  assert.equal(acquired.counts.attributableRecords, null);
   assert.equal(jobs.jobs[0].errorCode, "source_unavailable");
   assert.deepEqual(jobs.jobs[0].lastFailure, {
     category: "http",

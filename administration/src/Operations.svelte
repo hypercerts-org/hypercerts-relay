@@ -1,11 +1,15 @@
 <script lang="ts">
-  import { tick } from "svelte";
   import State from "./State.svelte";
   import BackfillSummary from "./BackfillSummary.svelte";
   import CollectionSummary from "./CollectionSummary.svelte";
+  import JobDetails from "./JobDetails.svelte";
+  import {
+    hasJobDetails,
+    jobStatusReason,
+    maxRepositoryDetailRows,
+  } from "./jobDetails";
   import {
     inventoryFailure,
-    inventoryFailureReason,
     latestRunAt,
     recordedTime,
     timeLabel,
@@ -98,17 +102,7 @@
   }
   $: if (jobs) invalidateRepositorySnapshots();
   function toggleEvidence(jobId: string) {
-    const closing = openEvidenceJob === jobId;
-    openEvidenceJob = closing ? "" : jobId;
-    if (closing) {
-      void tick().then(() =>
-        document
-          .querySelector<HTMLButtonElement>(
-            `button[aria-controls="acq-details-${jobId}"]`,
-          )
-          ?.focus(),
-      );
-    }
+    openEvidenceJob = openEvidenceJob === jobId ? "" : jobId;
   }
   function jobAction(id: string, action: "retry" | "cancel") {
     invalidateRepositorySnapshots();
@@ -210,33 +204,6 @@
       .filter(Boolean)
       .join(" · ");
   }
-  function diagnosticReason(job: Job) {
-    return job.diagnostics.reason?.replaceAll("_", " ") ?? "";
-  }
-  function jobStatusReason(job: Job) {
-    const reason = diagnosticReason(job);
-    if (["failed", "incomplete"].includes(job.state) && job.lastFailure) {
-      return inventoryFailureReason(job.lastFailure);
-    }
-    if (["pending", "running"].includes(job.state)) {
-      if (job.diagnostics.pdsCooldownUntil) {
-        return `Paused — PDS cooldown until ${timeLabel(job.diagnostics.pdsCooldownUntil)}.`;
-      }
-      if (job.diagnostics.retryAt && job.diagnostics.execution === "waiting") {
-        return `Waiting for repository retry until ${timeLabel(job.diagnostics.retryAt)}.`;
-      }
-      if (reason) return `Reason: ${reason}`;
-      if (job.state === "running") {
-        return job.totalReposKnown
-          ? "Processing repositories."
-          : "Listing repositories from the PDS.";
-      }
-      return "Queued.";
-    }
-    if (job.state === "complete") return "All repositories processed.";
-    if (job.state === "canceled") return "Canceled.";
-    return reason ? `Reason: ${reason}` : "";
-  }
 </script>
 
 {#if screen === "jobs"}
@@ -337,7 +304,9 @@
       <tbody
         >{#each jobs as job}{@const currentJob =
             repositoryJobs[job.id] ?? job}{@const latestRun =
-            latestRunAt(currentJob)}<tr class="job-row">
+            latestRunAt(currentJob)}{@const unresolved =
+            currentJob.diagnostics.unresolvedRepos ?? 0}{@const tooManyToList =
+            unresolved > maxRepositoryDetailRows}<tr class="job-row">
             <td>
               <div class="job-cell">
                 <span class="pds">{currentJob.pds}</span>
@@ -362,12 +331,9 @@
             </td>
             <td>
               <BackfillSummary
-                variant="summary"
-                showState={false}
-                showDisclosure={false}
+                variant="job"
                 acquisition={currentJob.acquisition}
                 context={currentJob}
-                label={currentJob.pds}
               />
             </td>
             <td>
@@ -376,30 +342,32 @@
                 {#if jobStatusReason(currentJob)}<p class="reason-line">
                     {jobStatusReason(currentJob)}
                   </p>{/if}
-                <button
-                  type="button"
-                  class="disclosure"
-                  aria-expanded={openEvidenceJob === currentJob.id}
-                  aria-controls={`acq-details-${currentJob.id}`}
-                  aria-label={`${openEvidenceJob === currentJob.id ? "Hide details" : "Details"} for ${currentJob.pds}`}
-                  onclick={() => toggleEvidence(currentJob.id)}
-                >
-                  <span class="disclosure-label"
-                    >{openEvidenceJob === currentJob.id
-                      ? "Hide details"
-                      : "Details"}</span
-                  ><span class="sr-only"> for {currentJob.pds}</span>
-                  <svg class="chevron" viewBox="0 0 12 12" aria-hidden="true">
-                    <path
-                      d="M2.5 4.5 6 8l3.5-3.5"
-                      fill="none"
-                      stroke="currentColor"
-                      stroke-width="1.5"
-                      stroke-linecap="round"
-                      stroke-linejoin="round"
-                    />
-                  </svg>
-                </button>
+                {#if hasJobDetails(currentJob)}
+                  <button
+                    type="button"
+                    class="disclosure"
+                    aria-expanded={openEvidenceJob === currentJob.id}
+                    aria-controls={`acq-details-${currentJob.id}`}
+                    aria-label={`${openEvidenceJob === currentJob.id ? "Hide details" : "Details"} for ${currentJob.pds}`}
+                    onclick={() => toggleEvidence(currentJob.id)}
+                  >
+                    <span class="disclosure-label"
+                      >{openEvidenceJob === currentJob.id
+                        ? "Hide details"
+                        : "Details"}</span
+                    ><span class="sr-only"> for {currentJob.pds}</span>
+                    <svg class="chevron" viewBox="0 0 12 12" aria-hidden="true">
+                      <path
+                        d="M2.5 4.5 6 8l3.5-3.5"
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-width="1.5"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                      />
+                    </svg>
+                  </button>
+                {/if}
               </div>
             </td>
             <td>
@@ -407,7 +375,11 @@
                 <button
                   disabled={!currentJob.totalReposKnown ||
                     currentJob.diagnostics.unresolvedRepos === undefined ||
-                    currentJob.diagnostics.unresolvedRepos === 0}
+                    currentJob.diagnostics.unresolvedRepos === 0 ||
+                    tooManyToList}
+                  title={tooManyToList
+                    ? `Over the ${maxRepositoryDetailRows.toLocaleString()}-repo list limit`
+                    : undefined}
                   aria-expanded={openRepositoryJob === currentJob.id}
                   onclick={() => void toggleRepositories(currentJob)}
                   >{!currentJob.totalReposKnown ||
@@ -415,7 +387,9 @@
                     ? "Repository list unavailable"
                     : openRepositoryJob === currentJob.id
                       ? "Hide repository details"
-                      : `View unresolved repositories (${currentJob.diagnostics.unresolvedRepos})`}</button
+                      : tooManyToList
+                        ? "View unresolved repositories"
+                        : `View unresolved repositories (${currentJob.diagnostics.unresolvedRepos})`}</button
                 >
                 {#if ["pending", "running"].includes(currentJob.state)}<button
                     disabled={busy}
@@ -431,16 +405,9 @@
           </tr>
           {#if openEvidenceJob === currentJob.id}<tr class="evidence-row"
               ><td colspan="5">
-                <BackfillSummary
-                  variant="details"
-                  acquisition={currentJob.acquisition}
-                  context={currentJob}
-                  history="Unknown"
-                  live="Unknown"
-                  expanded={true}
-                  controls={`acq-details-${currentJob.id}`}
-                  ontoggle={() => toggleEvidence(currentJob.id)}
-                  label={currentJob.pds}
+                <JobDetails
+                  job={currentJob}
+                  id={`acq-details-${currentJob.id}`}
                 />
               </td></tr
             >{/if}{#if openRepositoryJob === currentJob.id}<tr
@@ -641,7 +608,6 @@
           <BackfillSummary
             variant="summary"
             showState={false}
-            showDisclosure={false}
             acquisition={group.item.acquisition}
             context={group.item.matchingJob ? group.item : null}
             policyRevision={group.item.policy.revision}
@@ -684,8 +650,6 @@
             </summary>
             <BackfillSummary
               variant="details"
-              showDisclosure={false}
-              showHead={false}
               acquisition={group.item.acquisition}
               context={group.item.matchingJob ? group.item : null}
               history={group.item.history?.state ?? "Unknown"}

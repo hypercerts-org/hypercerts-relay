@@ -104,10 +104,10 @@ test("administrator operates sources, collections, jobs, rates and revokes the s
   await expect(
     page
       .getByRole("region", {
-        name: "Backfill summary details for https://quiet.example",
+        name: "Job details for https://quiet.example",
       })
       .first()
-      .getByText("source_unavailable", { exact: true }),
+      .getByText("source unavailable", { exact: true }),
   ).toBeVisible({ timeout: 12000 });
   await page.getByRole("link", { name: "PDS sources", exact: true }).click();
   await expect(
@@ -442,27 +442,15 @@ test("coverage read pages preserve global aggregate, diagnostics, and exact PDS 
   await page
     .getByRole("button", { name: "Details for https://failed.example" })
     .click();
-  const jobEvidence = page.locator("#acq-details-job-429");
-  await expect(jobEvidence.getByText("Failure category")).toBeVisible();
-  await expect(
-    jobEvidence.getByText("throttled", { exact: true }),
-  ).toBeVisible();
-  await expect(jobEvidence.getByText("Waiting; timing unknown.")).toHaveCount(0);
-  await expect(jobEvidence.getByText("Explicit retry required")).toBeVisible();
-  await expect(
-    jobEvidence.getByRole("heading", { name: "History and live freshness" }),
-  ).toBeVisible();
-  await expect(jobEvidence.getByText("History", { exact: true })).toBeVisible();
-  await expect(
-    jobEvidence.getByText("Live freshness", { exact: true }),
-  ).toBeVisible();
+  const jobDetails = page.locator("#acq-details-job-429");
+  await expect(jobDetails.getByText("Created")).toBeVisible();
+  await expect(jobDetails.getByText("History", { exact: true })).toHaveCount(0);
   expect(readPaths).toContain(
     "/api/v1/coverage?after=&pds=https%3A%2F%2Ffailed.example",
   );
   expect(readPaths).toContain(
     "/api/v1/jobs?after=&pds=https%3A%2F%2Ffailed.example",
   );
-  await expect(jobEvidence.getByText("Created")).toBeVisible();
   // A status link reloads the jobs screen at the first page, keeping the PDS
   // filter, and Jetstream receives the status filter.
   await page
@@ -688,12 +676,10 @@ test("jobs show latest run keys, compact collection disclosures, and details on 
     .getByRole("button", { name: "Details for https://progress.example" })
     .click();
   const details = page.getByRole("region", {
-    name: "Backfill summary details for https://progress.example",
+    name: "Job details for https://progress.example",
   });
-  await expect(details.getByText("Repositories scanned")).toBeVisible();
-  await expect(
-    details.getByRole("heading", { name: "History and live freshness" }),
-  ).toBeVisible();
+  await expect(details.getByText("Matched repos")).toBeVisible();
+  await expect(details.getByText("Retry limit")).toBeVisible();
   await expect(rows.nth(2)).toContainText(
     "Could not list repositories — The PDS returned HTTP 500.",
   );
