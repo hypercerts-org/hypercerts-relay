@@ -81,6 +81,7 @@ transient payloads so an archive-only assertion is not overstated.
 | `internal/ingest/backfill` bootstrap and retry | Jetstream segments and source progress | Exact policy before append or readable-log write | Direct-PDS CAR is process memory only; no CAR temp file is permitted |
 | `internal/ingest/live` | Jetstream live segments, archive cursor and progress | Exact policy before append | Upstream frame is transient process memory only |
 | `internal/ingest` snapshot reconciliation | Selected record replacements/deletes and protocol markers | Exact policy and per-collection reconciliation | Snapshot input is process memory only |
+| `internal/ingest/repair` durable per-DID repair | Selected record replacements/deletes, protocol markers, inbox rows, and non-payload job metadata under `<DataDir>/repair/` (checksummed stage/inbox blobs plus Pebble metadata) | Exact policy before staging/inbox capture and publish; unselected operations (including deletes) never copied into jobs or blobs | Direct-PDS CAR and upstream resync input are transient process memory only; temp files are cleaned on startup and blob parent directories are fsynced before referencing metadata commits |
 | Jetstream policy/job/control stores | Policy, job, cursor and bounded non-payload rejection metadata | They never materialize record payloads | No record payload is permitted |
 
 `T04`, `T07`, and `T15-selection` exercise this inventory through

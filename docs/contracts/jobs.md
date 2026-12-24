@@ -73,6 +73,14 @@ without that date remains unknown. Repository retry rows are not part of the
 current job-summary HTTP routes.
 
 
+Jetstream's durable per-DID repair pipeline gates live events for a DID while
+a failed-repo retry or direct-PDS job reconciles it; gated live events are
+drained in order before the gate reopens. A direct-PDS job keeps its durable
+cancel/policy commit check, and an external repair interrupted by restart drains
+captured live events then records `incomplete` rather than completion. Operators
+retry incomplete/failure repair outcomes through the repository recovery job
+path (`POST /hypercerts/v1/jobs` for the admitted PDS and DID set).
+
 Coverage acquisition reports `retry_waiting` only for a pending job whose
 matching execution snapshot is waiting. Ready queued and running work report
 `running`; terminal outcomes take precedence over retained retry rows. Optional
