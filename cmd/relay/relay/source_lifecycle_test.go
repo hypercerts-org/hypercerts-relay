@@ -181,7 +181,7 @@ func TestSourceDisableDuplicateAddAndReenableResumeDurableCursor(t *testing.T) {
 	require.False(t, r.Slurper.CheckIfSubscribed(fixture.host))
 	require.Eventually(t, func() bool {
 		host, err := r.GetHostByID(ctx, validated.HostID)
-		return err == nil && host.LastSeq == 7
+		return err == nil && host.LastSeq == 7 && host.Status == models.HostStatusOffline
 	}, 5*time.Second, time.Millisecond)
 
 	duplicate, err := r.AddSource(ctx, "http://"+fixture.host)
@@ -195,6 +195,30 @@ func TestSourceDisableDuplicateAddAndReenableResumeDurableCursor(t *testing.T) {
 	require.Equal(t, models.SourceValidationPassed, enabled.Validation.Status)
 	resumed := fixture.next(t)
 	require.Equal(t, "7", resumed.cursor)
+	host, err = r.GetHostByID(ctx, validated.HostID)
+	require.NoError(t, err)
+	require.Equal(t, models.HostStatusOffline, host.Status)
+	require.NoError(t, r.Slurper.persistCursors(ctx))
+	host, err = r.GetHostByID(ctx, validated.HostID)
+	require.NoError(t, err)
+	require.Equal(t, models.HostStatusOffline, host.Status, "reconnect without cursor progress must stay offline")
+
+	resumed.emit(t, &stream.XRPCStreamEvent{RepoIdentity: &comatproto.SyncSubscribeRepos_Identity{
+		Seq: 8, Did: "did:plc:abcdefghijklmnopqrstuvwx", Time: "2026-09-07T12:00:00Z",
+	}})
+	select {
+	case sequence := <-processed:
+		require.Equal(t, int64(8), sequence)
+	case <-time.After(5 * time.Second):
+		t.Fatal("source event after re-enable was not processed")
+	}
+	require.Eventually(t, func() bool {
+		if err := r.Slurper.persistCursors(ctx); err != nil {
+			return false
+		}
+		host, err := r.GetHostByID(ctx, validated.HostID)
+		return err == nil && host.LastSeq == 8 && host.Status == models.HostStatusActive
+	}, 5*time.Second, time.Millisecond)
 }
 
 func TestSourceRestartOnlyReconnectsEnabledPassedPolicies(t *testing.T) {
@@ -347,6 +371,15 @@ func TestSourceRemovalRetainsRawReplay(t *testing.T) {
 	removed, err := r.SetSourceState(ctx, validated.HostID, validated.Revision, models.SourceStateRemoved)
 	require.NoError(t, err)
 	require.Equal(t, models.SourceStateRemoved, removed.DesiredState)
+	select {
+	case <-connection.closed:
+	default:
+		t.Fatal("removed source connection was not stopped")
+	}
+	host, err := r.GetHostByID(ctx, validated.HostID)
+	require.NoError(t, err)
+	require.Equal(t, models.HostStatusOffline, host.Status)
+	require.Equal(t, int64(1), host.LastSeq, "deferred final cursor flush is preserved")
 
 	since := int64(0)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
@@ -396,4 +429,136 @@ func TestPublicSubscribeCanCreateNewButCannotReviveDisabledSources(t *testing.T)
 	require.Error(t, r.SubscribeToHost(ctx, disabledFixture.host, true, false))
 	require.Equal(t, models.SourceStateDisabled, disabled.DesiredState)
 	requireNoSourceConnection(t, disabledFixture)
+}
+
+func TestSourceReconnectFromOfflineHostRequiresCursorProgress(t *testing.T) {
+	ctx := context.Background()
+	fixture := newSourceFixture(t)
+	r, db, processed := newSourceLifecycleRelay(t)
+	host := &models.Host{Hostname: fixture.host, NoSSL: true, Status: models.HostStatusOffline, LastSeq: 10, AccountLimit: 100}
+	require.NoError(t, db.Create(host))
+
+	added, err := r.AddSource(ctx, "http://"+fixture.host)
+	require.NoError(t, err)
+	got, err := r.GetHostByID(ctx, added.HostID)
+	require.NoError(t, err)
+	require.Equal(t, models.HostStatusOffline, got.Status)
+
+	validated, err := r.ValidateSource(ctx, added.HostID, added.Revision)
+	require.NoError(t, err)
+	connection := fixture.next(t)
+	require.Equal(t, "10", connection.cursor)
+	// Handshake and a flush at the saved cursor do not clear offline.
+	require.NoError(t, r.Slurper.persistCursors(ctx))
+	got, err = r.GetHostByID(ctx, validated.HostID)
+	require.NoError(t, err)
+	require.Equal(t, models.HostStatusOffline, got.Status)
+	require.Equal(t, int64(10), got.LastSeq)
+
+	connection.emit(t, &stream.XRPCStreamEvent{RepoIdentity: &comatproto.SyncSubscribeRepos_Identity{
+		Seq: 11, Did: "did:plc:abcdefghijklmnopqrstuvwx", Time: "2026-09-07T12:00:00Z",
+	}})
+	select {
+	case sequence := <-processed:
+		require.Equal(t, int64(11), sequence)
+	case <-time.After(5 * time.Second):
+		t.Fatal("source event was not processed")
+	}
+	require.Eventually(t, func() bool {
+		if err := r.Slurper.persistCursors(ctx); err != nil {
+			return false
+		}
+		got, err := r.GetHostByID(ctx, validated.HostID)
+		return err == nil && got.LastSeq == 11 && got.Status == models.HostStatusActive
+	}, 5*time.Second, time.Millisecond)
+}
+
+func TestSourceStateTransitionsLeaveHostOfflineUnlessBanned(t *testing.T) {
+	ctx := context.Background()
+	cases := []struct {
+		name         string
+		initialState models.SourceState
+		initialHost  models.HostStatus
+		target       models.SourceState
+		wantStatus   models.HostStatus
+		wantRevision uint64
+	}{
+		{"active disabled", models.SourceStateEnabled, models.HostStatusActive, models.SourceStateDisabled, models.HostStatusOffline, 2},
+		{"idle disabled", models.SourceStateEnabled, models.HostStatusIdle, models.SourceStateDisabled, models.HostStatusOffline, 2},
+		{"active removed", models.SourceStateEnabled, models.HostStatusActive, models.SourceStateRemoved, models.HostStatusOffline, 2},
+		{"idle removed", models.SourceStateEnabled, models.HostStatusIdle, models.SourceStateRemoved, models.HostStatusOffline, 2},
+		{"banned disabled", models.SourceStateEnabled, models.HostStatusBanned, models.SourceStateDisabled, models.HostStatusBanned, 2},
+		{"banned removed", models.SourceStateEnabled, models.HostStatusBanned, models.SourceStateRemoved, models.HostStatusBanned, 2},
+		{"idempotent disabled normalize", models.SourceStateDisabled, models.HostStatusActive, models.SourceStateDisabled, models.HostStatusOffline, 1},
+		{"idempotent removed normalize", models.SourceStateRemoved, models.HostStatusIdle, models.SourceStateRemoved, models.HostStatusOffline, 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r, db := newSourceRelay(t)
+			host := &models.Host{Hostname: "transition.example.com", Status: tc.initialHost, LastSeq: 42}
+			require.NoError(t, db.Create(host))
+			require.NoError(t, db.Create(&models.Source{
+				HostID:           host.ID,
+				State:            tc.initialState,
+				Revision:         1,
+				ValidationStatus: models.SourceValidationPassed,
+				RecoveryRequired: true,
+			}))
+
+			view, err := r.SetSourceState(ctx, host.ID, 1, tc.target)
+			require.NoError(t, err)
+			require.Equal(t, tc.target, view.DesiredState)
+			require.Equal(t, tc.wantRevision, view.Revision)
+
+			var storedHost models.Host
+			require.NoError(t, db.Where("id = ?", host.ID).First(&storedHost).Error)
+			require.Equal(t, tc.wantStatus, storedHost.Status)
+			require.Equal(t, int64(42), storedHost.LastSeq)
+		})
+	}
+}
+
+func TestNewRelayReconcilesDisabledAndRemovedHostStatus(t *testing.T) {
+	ctx := context.Background()
+	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "relay.db")), &gorm.Config{})
+	require.NoError(t, err)
+	require.NoError(t, db.AutoMigrate(&models.Host{}, &models.Source{}))
+
+	cases := []struct {
+		hostname string
+		status   models.HostStatus
+		state    models.SourceState
+		want     models.HostStatus
+	}{
+		{"disabled-active.example.com", models.HostStatusActive, models.SourceStateDisabled, models.HostStatusOffline},
+		{"removed-idle.example.com", models.HostStatusIdle, models.SourceStateRemoved, models.HostStatusOffline},
+		{"disabled-banned.example.com", models.HostStatusBanned, models.SourceStateDisabled, models.HostStatusBanned},
+		{"enabled-active.example.com", models.HostStatusActive, models.SourceStateEnabled, models.HostStatusActive},
+	}
+	for _, tc := range cases {
+		host := &models.Host{Hostname: tc.hostname, Status: tc.status, LastSeq: 42}
+		require.NoError(t, db.Create(host).Error)
+		require.NoError(t, db.Create(&models.Source{
+			HostID:           host.ID,
+			State:            tc.state,
+			Revision:         1,
+			ValidationStatus: models.SourceValidationPassed,
+			RecoveryRequired: true,
+		}).Error)
+	}
+
+	events := eventmgr.NewEventManager(&testEventPersistence{})
+	r, err := NewRelay(db, events, identity.NewMockDirectory(), nil)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, r.Slurper.Shutdown())
+		require.NoError(t, events.Shutdown(ctx))
+	})
+
+	for _, tc := range cases {
+		var storedHost models.Host
+		require.NoError(t, db.Where("hostname = ?", tc.hostname).First(&storedHost).Error)
+		require.Equal(t, tc.want, storedHost.Status)
+		require.Equal(t, int64(42), storedHost.LastSeq)
+	}
 }
