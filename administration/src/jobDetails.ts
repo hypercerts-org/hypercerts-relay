@@ -27,11 +27,18 @@ function isWaitingForRetry(job: Job) {
   );
 }
 
+// lastFailure outlives a retry, so a listing failure explains the current stop
+// only while the job still has no repository list.
+function listingFailure(job: Job) {
+  return isStoppedShort(job) && !job.totalReposKnown
+    ? job.lastFailure
+    : undefined;
+}
+
 // The line under the state badge: only what the badge and progress do not say.
 export function jobStatusReason(job: Job) {
-  if (isStoppedShort(job) && job.lastFailure) {
-    return inventoryFailureReason(job.lastFailure);
-  }
+  const failure = listingFailure(job);
+  if (failure) return inventoryFailureReason(failure);
   if (!isActive(job)) return "";
   if (job.diagnostics.pdsCooldownUntil) {
     return `PDS cooldown until ${timeLabel(job.diagnostics.pdsCooldownUntil)}`;
@@ -48,9 +55,9 @@ function timeDetail(label: string, value?: string | null): JobDetail[] {
 
 function retryDetails(job: Job): JobDetail[] {
   const { retryAt, retryingRepos, maxRepositoryAttempts } = job.diagnostics;
-  // A cooldown or retry wait is already on the status line.
+  // The status line shows retryAt only when no cooldown takes its place.
   const inStatusLine =
-    !!job.diagnostics.pdsCooldownUntil || isWaitingForRetry(job);
+    !job.diagnostics.pdsCooldownUntil && isWaitingForRetry(job);
   const details =
     isActive(job) && !inStatusLine ? timeDetail("Next retry", retryAt) : [];
   if (retryingRepos && maxRepositoryAttempts !== undefined) {
@@ -64,8 +71,8 @@ function retryDetails(job: Job): JobDetail[] {
 
 function failureDetails(job: Job): JobDetail[] {
   const details: JobDetail[] = [];
-  // A recorded listing failure is already explained on the status line.
-  if (isStoppedShort(job) && !job.lastFailure && job.errorCode) {
+  // A current listing failure is already explained on the status line.
+  if (isStoppedShort(job) && !listingFailure(job) && job.errorCode) {
     details.push({ label: "Error", value: job.errorCode.replaceAll("_", " ") });
   }
   const repository = job.acquisition?.diagnostics.affectedRepository;

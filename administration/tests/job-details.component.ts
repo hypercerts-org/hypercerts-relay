@@ -94,6 +94,27 @@ test("a running job's next retry is a detail, a waiting job's is not repeated", 
   ).toEqual(["Retry limit"]);
 });
 
+test("a PDS cooldown on the status line does not hide the next retry", () => {
+  const value = job({
+    state: "pending",
+    diagnostics: {
+      execution: "waiting",
+      retryAt: "2026-09-09T00:00:01Z",
+      pdsCooldownUntil: "2026-09-09T00:00:02Z",
+      maxRepositoryAttempts: 3,
+    },
+  });
+  renderJob(value);
+  expect(screen.getByText(/^PDS cooldown until /)).toBeTruthy();
+  expect(jobRunDetails(value)).toEqual([
+    {
+      label: "Next retry",
+      value: new Date("2026-09-09T00:00:01Z").toLocaleString(),
+      datetime: "2026-09-09T00:00:01Z",
+    },
+  ]);
+});
+
 test("a stopped job without a listing failure names its error", () => {
   expect(
     jobRunDetails(
@@ -101,6 +122,29 @@ test("a stopped job without a listing failure names its error", () => {
     ),
   ).toEqual([{ label: "Error", value: "source unavailable" }]);
 });
+
+test.each([
+  { totalReposKnown: false, shown: true },
+  { totalReposKnown: true, shown: false },
+])(
+  "an old listing failure does not hide the current error: $totalReposKnown",
+  ({ totalReposKnown, shown }) => {
+    const value = job({
+      state: "incomplete",
+      totalReposKnown,
+      errorCode: "source_unavailable",
+      lastFailure: {
+        category: "http",
+        httpStatus: 429,
+        stage: "listRepos",
+        failedAt: "2026-09-09T00:00:00Z",
+      },
+    });
+    renderJob(value);
+    expect(!!screen.queryByText(/Could not list repositories/)).toBe(shown);
+    expect(jobRunDetails(value).some((d) => d.label === "Error")).toBe(!shown);
+  },
+);
 
 test("repository listing is offered only within the server limit", () => {
   const unresolved = (count: number) =>

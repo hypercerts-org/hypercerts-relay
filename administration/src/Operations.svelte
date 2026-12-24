@@ -1,5 +1,4 @@
 <script lang="ts">
-  import { tick } from "svelte";
   import State from "./State.svelte";
   import BackfillSummary from "./BackfillSummary.svelte";
   import CollectionSummary from "./CollectionSummary.svelte";
@@ -103,17 +102,7 @@
   }
   $: if (jobs) invalidateRepositorySnapshots();
   function toggleEvidence(jobId: string) {
-    const closing = openEvidenceJob === jobId;
-    openEvidenceJob = closing ? "" : jobId;
-    if (closing) {
-      void tick().then(() =>
-        document
-          .querySelector<HTMLButtonElement>(
-            `button[aria-controls="acq-details-${jobId}"]`,
-          )
-          ?.focus(),
-      );
-    }
+    openEvidenceJob = openEvidenceJob === jobId ? "" : jobId;
   }
   function jobAction(id: string, action: "retry" | "cancel") {
     invalidateRepositorySnapshots();

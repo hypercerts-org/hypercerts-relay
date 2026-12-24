@@ -52,6 +52,11 @@ function repositoryJob(
   };
 }
 
+function cooldownLine(second: number) {
+  const until = new Date(`2026-09-09T00:00:0${second}.000Z`);
+  return `PDS cooldown until ${until.toLocaleString()}`;
+}
+
 function renderJobs(
   jobs: Job[],
   filters: { pdsFilter?: string; stateFilter?: JobStateFilter | "" } = {},
@@ -824,6 +829,7 @@ test.each([
   (category, httpStatus, message) => {
     renderJobs([
       repositoryJob("listing-failed", "https://pds.example", {
+        totalReposKnown: false,
         lastFailure: {
           category,
           httpStatus,
@@ -1249,14 +1255,16 @@ test("expired repository snapshot resets accumulated rows and offers a first-pag
 });
 
 test("reopening repository details keeps the newest first-page response and cursor", async () => {
-  const job = repositoryJob("race-job", "https://race.example");
+  const job = repositoryJob("race-job", "https://race.example", {
+    state: "pending",
+  });
   const obsoleteJob = {
     ...job,
-    lastFailure: { category: "http", httpStatus: 500, stage: "listRepos", failedAt: "2026-09-09T00:00:00.000Z" },
+    diagnostics: { ...job.diagnostics, pdsCooldownUntil: "2026-09-09T00:00:01.000Z" },
   };
   const newestJob = {
     ...job,
-    lastFailure: { category: "http", httpStatus: 502, stage: "listRepos", failedAt: "2026-09-09T00:00:00.000Z" },
+    diagnostics: { ...job.diagnostics, pdsCooldownUntil: "2026-09-09T00:00:02.000Z" },
   };
   const obsoleteRequest = deferred<Response>();
   const reopenedRequest = deferred<Response>();
@@ -1332,7 +1340,7 @@ test("reopening repository details keeps the newest first-page response and curs
 
     expect(screen.getByText("did:plc:bbbbbbbbbbbbbbbbbbbbbbbb")).toBeTruthy();
     expect(screen.queryByText("did:plc:aaaaaaaaaaaaaaaaaaaaaaaa")).toBeNull();
-    expect(screen.getByText(/HTTP 502/)).toBeTruthy();
+    expect(screen.getByText(cooldownLine(2))).toBeTruthy();
     await fireEvent.click(
       screen.getByRole("button", { name: "Load more repositories" }),
     );
@@ -1404,7 +1412,8 @@ test("obsolete repository failure cannot replace the reopened request loading st
 
 test("hiding repository details ignores a late job snapshot", async () => {
   const job = repositoryJob("hidden-race-job", "https://hidden-race.example", {
-    lastFailure: { category: "http", httpStatus: 500, stage: "listRepos", failedAt: "2026-09-09T00:00:00.000Z" },
+    state: "pending",
+      diagnostics: { pdsCooldownUntil: "2026-09-09T00:00:01.000Z" },
   });
   const request = deferred<Response>();
   const fetcher = vi.fn().mockImplementation(() => request.promise);
@@ -1425,8 +1434,8 @@ test("hiding repository details ignores a late job snapshot", async () => {
           diagnostics: {
             ...job.diagnostics,
             unresolvedRepos: 1,
+            pdsCooldownUntil: "2026-09-09T00:00:04.000Z",
           },
-          lastFailure: { category: "http", httpStatus: 504, stage: "listRepos", failedAt: "2026-09-09T00:00:00.000Z" },
         },
         repositories: [],
       }),
@@ -1435,13 +1444,13 @@ test("hiding repository details ignores a late job snapshot", async () => {
 
     const row = screen.getByText("hidden-race-job").closest("tr");
     expect(row).toBeTruthy();
-    expect(within(row!).getByText(/HTTP 500/)).toBeTruthy();
+    expect(within(row!).getByText(cooldownLine(1))).toBeTruthy();
     expect(
       within(row!).getByRole("button", {
         name: "View unresolved repositories (2)",
       }),
     ).toBeTruthy();
-    expect(within(row!).queryByText(/HTTP 504/)).toBeNull();
+    expect(within(row!).queryByText(cooldownLine(4))).toBeNull();
     expect(
       screen.queryByRole("heading", { name: "Unresolved repositories" }),
     ).toBeNull();
@@ -1457,7 +1466,8 @@ test("switching jobs revokes the previous repository request", async () => {
     "first-switch-job",
     "https://first-switch.example",
     {
-      lastFailure: { category: "http", httpStatus: 500, stage: "listRepos", failedAt: "2026-09-09T00:00:00.000Z" },
+      state: "pending",
+      diagnostics: { pdsCooldownUntil: "2026-09-09T00:00:01.000Z" },
     },
   );
   const secondJob = {
@@ -1494,8 +1504,8 @@ test("switching jobs revokes the previous repository request", async () => {
           diagnostics: {
             ...firstJob.diagnostics,
             unresolvedRepos: 1,
+            pdsCooldownUntil: "2026-09-09T00:00:04.000Z",
           },
-          lastFailure: { category: "http", httpStatus: 504, stage: "listRepos", failedAt: "2026-09-09T00:00:00.000Z" },
         },
         repositories: [],
       }),
@@ -1503,7 +1513,7 @@ test("switching jobs revokes the previous repository request", async () => {
     await new Promise<void>((resolve) => setTimeout(resolve, 0));
 
     expect(
-      within(firstRow!).getByText(/HTTP 500/),
+      within(firstRow!).getByText(cooldownLine(1)),
     ).toBeTruthy();
     expect(screen.getByRole("status").textContent).toContain(
       "Loading repository details",

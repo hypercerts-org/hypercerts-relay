@@ -174,10 +174,14 @@ queued, running, waiting, stopped or complete. Ready work keeps a job queued;
 retry delays do not make a stopped job active. Each job row is compact: the
 target combines purpose with a collections disclosure (one NSID per line,
 single collection inline, empty policy as `No collections`), the Backfill summary
-shows job-wide progress and counters, and the status cell shows the state and one
-short reason line (which may include the listing failure, PDS cooldown, retry
-wait, or diagnostic reason). Details contains the full retry and cooldown
-timestamps, last progress, last failure and error code. Repository details load on request,
+shows job-wide progress, repositories retrying and repositories not done, and the
+status cell shows the state and at most one line: the listing failure, PDS
+cooldown or next retry. A listing failure is shown only while the job has no
+repository list, because Jetstream keeps the last one after a later listing
+succeeds. Details lists the recorded next retry, retry limit, error, affected
+repository, job runs, last progress, created time and matched, no-match and
+record counts. It does not show last failure times or full diagnostics.
+Repository details load on request,
 keep the same snapshot across pages, and show safe failure information and
 recorded failure times, never raw response bodies. Repository details show “Not
 recorded” for a failure without a recorded time. No time is inferred from job
@@ -204,7 +208,7 @@ The administration UI presents the authoritative aggregate for all enabled sourc
 
 The Backfill jobs page shows less than coverage does. Each row has progress, repositories retrying and, once a job has stopped, repositories not done. **Details** lists only recorded values: next retry, retry limit, error, affected repository, job runs, last progress, created time, and the matched, no-match and record counts. It does not show the unresolved acquisition count. The unresolved repository list is disabled above 50,000 repositories, Jetstream's listing limit.
 
-Collection coverage shows one summary per PDS with the collection list in a disclosure when there are multiple collections (a single collection is inline and an empty policy reads `No collections`) and the full counters and diagnostics behind a Details disclosure, not a repeated per-collection table. PDS sources keeps one Backfill summary, collection directory, account limit and configured sources table; table columns use `Connection check`, `Account limit`, `Repositories in inventory` and `Repositories scanned`. Job, coverage and source details keep full counters and diagnostics behind a Details disclosure.
+Collection coverage shows one summary per PDS with the collection list in a disclosure when there are multiple collections (a single collection is inline and an empty policy reads `No collections`) and the full counters and diagnostics behind a Details disclosure, not a repeated per-collection table. PDS sources keeps one Backfill summary, collection directory, account limit and configured sources table; table columns use `Connection check`, `Account limit`, `Repositories in inventory` and `Repositories scanned`. Coverage and source details keep full counters and diagnostics behind a Details disclosure; job Details are compact, as described above.
 
 ### Machine API for PDS discovery
 
