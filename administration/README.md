@@ -178,7 +178,8 @@ shows job-wide progress, repositories retrying and repositories not done, and th
 status cell shows the state and at most one line: the listing failure, PDS
 cooldown or next retry. A listing failure is shown only while the job has no
 repository list, because Jetstream keeps the last one after a later listing
-succeeds. Details lists the recorded next retry, retry limit, error, affected
+succeeds. Details lists the recorded next retry, retry limit, error (or, for a
+job Jetstream canceled itself, the reason), affected
 repository, job runs, last progress, created time and matched, no-match and
 record counts. It does not show last failure times or full diagnostics.
 Repository details load on request,

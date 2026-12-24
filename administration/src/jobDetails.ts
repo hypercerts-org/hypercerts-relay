@@ -71,9 +71,19 @@ function retryDetails(job: Job): JobDetail[] {
 
 function failureDetails(job: Job): JobDetail[] {
   const details: JobDetail[] = [];
+  // Jetstream clears errorCode on an operator cancel, so on a canceled job it
+  // says why Jetstream canceled it, whatever lastFailure still holds.
+  const canceled = job.state === "canceled";
   // A current listing failure is already explained on the status line.
-  if (isStoppedShort(job) && !listingFailure(job) && job.errorCode) {
-    details.push({ label: "Error", value: job.errorCode.replaceAll("_", " ") });
+  if (
+    (canceled || isStoppedShort(job)) &&
+    !listingFailure(job) &&
+    job.errorCode
+  ) {
+    details.push({
+      label: canceled ? "Reason" : "Error",
+      value: job.errorCode.replaceAll("_", " "),
+    });
   }
   const repository = job.acquisition?.diagnostics.affectedRepository;
   if (repository) {

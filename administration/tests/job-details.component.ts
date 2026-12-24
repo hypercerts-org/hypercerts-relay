@@ -146,6 +146,31 @@ test.each([
   },
 );
 
+test("a canceled job says why Jetstream canceled it, not an old listing failure", () => {
+  const value = job({
+    state: "canceled",
+    totalReposKnown: false,
+    errorCode: "policy_changed",
+    lastFailure: {
+      category: "http",
+      httpStatus: 429,
+      stage: "listRepos",
+      failedAt: "2026-09-09T00:00:00Z",
+    },
+  });
+  renderJob(value);
+  expect(screen.queryByText(/Could not list repositories/)).toBeNull();
+  expect(jobRunDetails(value)).toEqual([
+    { label: "Reason", value: "policy changed" },
+  ]);
+  expect(screen.getByRole("button", { name: /Details for/ })).toBeTruthy();
+});
+
+test("an operator-canceled job with nothing recorded offers no details", () => {
+  renderJob(job({ state: "canceled" }));
+  expect(screen.queryByRole("button", { name: /Details for/ })).toBeNull();
+});
+
 test("repository listing is offered only within the server limit", () => {
   const unresolved = (count: number) =>
     job({
