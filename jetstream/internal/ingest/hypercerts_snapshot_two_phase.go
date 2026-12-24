@@ -23,36 +23,36 @@ import (
 // and prepare again from a fresh cut.
 var ErrSnapshotStale = errors.New("ingest: snapshot archive cut stale")
 
-type snapshotCommitCheckKey struct{}
+type snapshotCommitGuardKey struct{}
 
-// WithCommitCheck attaches a validation callback that CommitSnapshot invokes
-// under the policy admission token immediately before writing rows or running
-// After. Callers such as the jobs manager use it to reject a commit whose job or
-// source was canceled after preparation. Checks chain if several are attached.
-type CommitCheck func(context.Context) error
+// CommitGuard wraps the durable part of CommitSnapshot: the row writes and
+// After. It must either reject without calling commit, or call commit once and
+// keep whatever it validated unchangeable until commit returns.
+type CommitGuard func(ctx context.Context, commit func() error) error
 
-func WithCommitCheck(ctx context.Context, check CommitCheck) context.Context {
-	if check == nil {
+// WithCommitGuard attaches a guard that CommitSnapshot runs under the policy
+// admission token. The jobs manager uses it so a job cannot be canceled between
+// validation and the durable write. Guards nest if several are attached; the
+// first attached is outermost.
+func WithCommitGuard(ctx context.Context, guard CommitGuard) context.Context {
+	if guard == nil {
 		return ctx
 	}
-	previous, _ := ctx.Value(snapshotCommitCheckKey{}).(CommitCheck)
-	if previous == nil {
-		return context.WithValue(ctx, snapshotCommitCheckKey{}, check)
+	outer, _ := ctx.Value(snapshotCommitGuardKey{}).(CommitGuard)
+	if outer == nil {
+		return context.WithValue(ctx, snapshotCommitGuardKey{}, guard)
 	}
-	return context.WithValue(ctx, snapshotCommitCheckKey{}, func(ctx context.Context) error {
-		if err := previous(ctx); err != nil {
-			return err
-		}
-		return check(ctx)
-	})
+	return context.WithValue(ctx, snapshotCommitGuardKey{}, CommitGuard(func(ctx context.Context, commit func() error) error {
+		return outer(ctx, func() error { return guard(ctx, commit) })
+	}))
 }
 
-func runCommitCheck(ctx context.Context) error {
-	check, _ := ctx.Value(snapshotCommitCheckKey{}).(CommitCheck)
-	if check == nil {
-		return nil
+func runGuardedCommit(ctx context.Context, commit func() error) error {
+	guard, _ := ctx.Value(snapshotCommitGuardKey{}).(CommitGuard)
+	if guard == nil {
+		return commit()
 	}
-	return check(ctx)
+	return guard(ctx, commit)
 }
 
 // HasCustomReconcileSnapshot reports whether the writer was configured with an
@@ -491,18 +491,17 @@ func (w *Writer) CommitSnapshot(ctx context.Context, plan *SnapshotPlan, opts Sn
 	defer plan.Close()
 	run := func() error {
 		commit := func(current selection.Policy) error {
-			if err := runCommitCheck(ctx); err != nil {
-				return err
-			}
-			if !plan.noop {
-				if err := w.commitSnapshotLocked(ctx, plan); err != nil {
-					return err
+			return runGuardedCommit(ctx, func() error {
+				if !plan.noop {
+					if err := w.commitSnapshotLocked(ctx, plan); err != nil {
+						return err
+					}
 				}
-			}
-			if opts.After != nil {
-				return opts.After(ctx, current)
-			}
-			return nil
+				if opts.After != nil {
+					return opts.After(ctx, current)
+				}
+				return nil
+			})
 		}
 		if opts.Gate != nil {
 			return opts.Gate.Commit(ctx, opts.Lease, commit)

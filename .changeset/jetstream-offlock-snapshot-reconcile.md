@@ -7,3 +7,4 @@ Jetstream snapshot and `#sync` reconciliation prepares archive scans off writer 
 - Slow scans no longer block live appends, `DrainDurability`, policy adoption, or compaction; active/unsealed segments are captured by frame-aligned byte range and scanned off-lock.
 - Concurrent same-DID live rows newer than a prepared snapshot still win. Policy changes requeue the prepared work under the new policy revision; rewrite changes invalidate the rewrite epoch/prepared cut and retry a fresh cut.
 - Direct-PDS job and failed-retry reconciliation plus `jobs.Manager.ApplyContext` no longer hold the global admission token or manager lock across preparation.
+- Canceling a job, removing or re-revisioning its source, or changing policy waits for an in-flight snapshot commit to finish; once the request returns, that job writes nothing more.
