@@ -5,6 +5,7 @@ import {
   type CreatedArchiveKey,
   type Command,
   type Job,
+  type Acquisition,
   type JobDiagnostics,
   type JobLastFailure,
   type JobStateFilter,
@@ -364,6 +365,9 @@ function normalizeJob(job: Job): Job {
   return {
     ...normalizeJobDiagnostics(job),
     createdAt: recordedTimestamp(job.createdAt),
+    ...(job.acquisition
+      ? { acquisition: normalizeAcquisition(job.acquisition) }
+      : {}),
   };
 }
 
@@ -376,17 +380,21 @@ function normalizeCoverageDiagnostics<T extends CoverageSource & {
   if (createdAt) normalized.createdAt = createdAt;
   else delete normalized.createdAt;
   if (!value.acquisition) return normalized;
-  const diagnostics = value.acquisition.diagnostics;
   return {
     ...normalized,
-    acquisition: {
-      ...value.acquisition,
-      diagnostics: {
-        ...diagnostics,
-        lastProgressAt: recordedTimestamp(diagnostics.lastProgressAt) ?? null,
-        retryAt: recordedTimestamp(diagnostics.retryAt),
-        pdsCooldownUntil: recordedTimestamp(diagnostics.pdsCooldownUntil),
-      },
+    acquisition: normalizeAcquisition(value.acquisition),
+  };
+}
+
+function normalizeAcquisition(acquisition: Acquisition): Acquisition {
+  const { diagnostics } = acquisition;
+  return {
+    ...acquisition,
+    diagnostics: {
+      ...diagnostics,
+      lastProgressAt: recordedTimestamp(diagnostics.lastProgressAt) ?? null,
+      retryAt: recordedTimestamp(diagnostics.retryAt),
+      pdsCooldownUntil: recordedTimestamp(diagnostics.pdsCooldownUntil),
     },
   };
 }

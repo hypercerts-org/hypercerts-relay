@@ -903,8 +903,9 @@ All paths below start with `/hypercerts/v1`:
 Each job reports `id`, `pds`, `policy.revision`, `policy.collections`, `reason`,
 `state`, `attempts`, `completedRepos` (count), `totalRepos` with
 `totalReposKnown`, page `cursor`, optional `lastProgressAt`, bounded `errorCode`,
-optional `lastFailure`, creation/start/finish times, `coverage`, and
-`diagnostics`. Job states are
+optional `lastFailure`, creation/start/finish times, `coverage`,
+`diagnostics`, and `acquisition` (the same object coverage reports; `null` counts
+mean not recorded). Job states are
 `pending`, `running`, `failed`, `canceled`, `incomplete`, and `complete`. A
 completed job identifies the exact PDS origin and policy revision whose
 **current state** it covers. An unreachable PDS returns `incomplete`, never

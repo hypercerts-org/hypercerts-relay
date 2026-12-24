@@ -2021,3 +2021,75 @@ func requireRepositoryState(t *testing.T, manager *jobs.Manager, jobID, did stri
 	require.NoError(t, err)
 	require.Equal(t, state, retry.State, did)
 }
+
+func TestJobResponsesCarryAcquisitionCounts(t *testing.T) {
+	const first, second = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa", "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb"
+	const rev = "3l3qo2vutsw2b"
+	for _, test := range []struct {
+		name     string
+		complete func(*jobs.Manager, string) error
+		counts   string
+	}{
+		{
+			// A measured zero stays zero.
+			name: "recorded",
+			complete: func(m *jobs.Manager, id string) error {
+				return m.CheckpointRepositoryAcquisition(id, first, rev, rev, "", 0)
+			},
+			counts: `{"initialInventory":2,"scanned":1,"matching":0,"noMatch":1,"unresolved":1,"attributableRecords":0}`,
+		},
+		{
+			// Completion without attribution leaves the counts unknown.
+			name: "not recorded",
+			complete: func(m *jobs.Manager, id string) error {
+				return m.CheckpointRepository(id, first, rev, rev, "")
+			},
+			counts: `{"initialInventory":2,"scanned":null,"matching":null,"noMatch":null,"unresolved":null,"attributableRecords":null}`,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			h, manager := setup(t)
+			job, err := manager.AddSource("https://counts.example")
+			require.NoError(t, err)
+			ctx, cancel := context.WithCancel(t.Context())
+			done := make(chan error, 1)
+			go func() {
+				done <- manager.Run(ctx, func(_ context.Context, j jobs.Job) error {
+					if err := manager.CheckpointInventory(j.ID, "", map[string]string{first: rev, second: rev}, true); err != nil {
+						return err
+					}
+					if _, err := manager.BeginRepositoryAttempt(j.ID, first); err != nil {
+						return err
+					}
+					if err := test.complete(manager, j.ID); err != nil {
+						return err
+					}
+					return &jobs.InputError{Code: "source_unavailable", Unavailable: true}
+				})
+			}()
+			require.Eventually(t, func() bool { return mustGetControlJob(t, manager, job.ID).State == jobs.Incomplete }, time.Second, time.Millisecond)
+			cancel()
+			require.ErrorIs(t, <-done, context.Canceled)
+
+			type acquired struct {
+				Acquisition struct {
+					Counts json.RawMessage `json:"counts"`
+				} `json:"acquisition"`
+			}
+			var list struct {
+				Jobs []acquired `json:"jobs"`
+			}
+			require.NoError(t, json.Unmarshal(request(h, "GET", "/jobs", "", testToken).Body.Bytes(), &list))
+			require.Len(t, list.Jobs, 1)
+			var one acquired
+			require.NoError(t, json.Unmarshal(request(h, "GET", "/jobs/"+job.ID, "", testToken).Body.Bytes(), &one))
+			var details struct {
+				Job acquired `json:"job"`
+			}
+			require.NoError(t, json.Unmarshal(request(h, "GET", "/jobs/"+job.ID+"/repositories", "", testToken).Body.Bytes(), &details))
+			for _, got := range []acquired{list.Jobs[0], one, details.Job} {
+				require.JSONEq(t, test.counts, string(got.Acquisition.Counts))
+			}
+		})
+	}
+}
