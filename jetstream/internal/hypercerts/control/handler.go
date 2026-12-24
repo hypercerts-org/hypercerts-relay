@@ -263,7 +263,7 @@ func (h *Handler) listRepositoryDetails(w http.ResponseWriter, r *http.Request) 
 		failure(w, err)
 		return
 	}
-	detailJob := view(snapshot.Snapshot.Job, snapshot.Snapshot.CompletedRepos, snapshot.Snapshot.Diagnostics)
+	detailJob := view(snapshot.Snapshot)
 	reply(w, http.StatusOK, struct {
 		Job          jobView                 `json:"job"`
 		Repositories []jobs.RepositoryDetail `json:"repositories"`
@@ -285,7 +285,7 @@ func (h *Handler) jobView(j jobs.Job) (jobView, error) {
 	if err != nil {
 		return jobView{}, err
 	}
-	return view(snapshots[0].Job, snapshots[0].CompletedRepos, snapshots[0].Diagnostics), nil
+	return view(snapshots[0]), nil
 }
 
 func (h *Handler) jobViewByID(id string) (jobView, error) {
@@ -293,7 +293,7 @@ func (h *Handler) jobViewByID(id string) (jobView, error) {
 	if err != nil {
 		return jobView{}, err
 	}
-	return view(snapshots[0].Job, snapshots[0].CompletedRepos, snapshots[0].Diagnostics), nil
+	return view(snapshots[0]), nil
 }
 func (h *Handler) listCoverage(w http.ResponseWriter, r *http.Request) {
 	options, ok := parseCoverageOptions(r)
@@ -575,7 +575,7 @@ func (h *Handler) listJobs(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]jobView, 0, len(selected))
 	for _, snapshot := range selected {
-		out = append(out, view(snapshot.Job, snapshot.CompletedRepos, snapshot.Diagnostics))
+		out = append(out, view(snapshot))
 	}
 	reply(w, 200, struct {
 		Jobs       []jobView `json:"jobs"`
@@ -625,10 +625,14 @@ type jobView struct {
 	// CompletedRepos, rather than embedding the DID list in every response.
 	RecoveryDIDCount int                 `json:"recoveryDidCount,omitempty"`
 	Diagnostics      jobs.JobDiagnostics `json:"diagnostics"`
+	// Acquisition is the same projection /coverage reports; null counts mean
+	// not recorded, never zero.
+	Acquisition statusmodel.Acquisition `json:"acquisition"`
 }
 
-func view(j jobs.Job, completedRepos int, diagnostics jobs.JobDiagnostics) jobView {
-	return jobView{ID: j.ID, PDS: j.PDS, SourceRevision: j.SourceRevision, PolicyRevision: j.Policy.Revision, Policy: j.Policy, Reason: j.Reason, State: j.State, Attempts: j.Attempts, CompletedRepos: completedRepos, TotalRepos: j.TotalRepos, TotalReposKnown: j.TotalReposKnown, Cursor: j.Cursor, ErrorCode: j.ErrorCode, LastFailure: j.LastFailure, CreatedAt: j.CreatedAt, StartedAt: j.StartedAt, FinishedAt: j.FinishedAt, LastProgressAt: j.LastProgressAt, Coverage: j.Coverage, RecoveryDIDCount: len(j.RecoveryDIDs), Diagnostics: diagnostics}
+func view(snapshot jobs.JobDiagnosticSnapshot) jobView {
+	j, completedRepos, diagnostics := snapshot.Job, snapshot.CompletedRepos, snapshot.Diagnostics
+	return jobView{ID: j.ID, PDS: j.PDS, SourceRevision: j.SourceRevision, PolicyRevision: j.Policy.Revision, Policy: j.Policy, Reason: j.Reason, State: j.State, Attempts: j.Attempts, CompletedRepos: completedRepos, TotalRepos: j.TotalRepos, TotalReposKnown: j.TotalReposKnown, Cursor: j.Cursor, ErrorCode: j.ErrorCode, LastFailure: j.LastFailure, CreatedAt: j.CreatedAt, StartedAt: j.StartedAt, FinishedAt: j.FinishedAt, LastProgressAt: j.LastProgressAt, Coverage: j.Coverage, RecoveryDIDCount: len(j.RecoveryDIDs), Diagnostics: diagnostics, Acquisition: statusmodel.JobAcquisition(j, snapshot)}
 }
 
 type coverageView struct {

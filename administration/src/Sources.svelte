@@ -402,7 +402,6 @@
           <BackfillSummary
             variant="summary"
             showState={true}
-            showDisclosure={false}
             acquisition={jetstreamStats.acquisition}
             context={jetstreamStats.matchingJob ? jetstreamStats : null}
             policyRevision={jetstreamStats.policy.revision}
@@ -433,8 +432,6 @@
           </summary>
           <BackfillSummary
             variant="details"
-            showDisclosure={false}
-            showHead={false}
             acquisition={jetstreamStats.acquisition}
             context={jetstreamStats.matchingJob ? jetstreamStats : null}
             history={coverage?.history?.state ?? "Unknown"}

@@ -146,8 +146,6 @@ test("coverage job runs use acquisition attempts only with a matching job", () =
   render(BackfillSummary, {
     props: {
       variant: "details",
-      showDisclosure: false,
-      showHead: false,
       acquisition,
       context,
     },
@@ -159,8 +157,6 @@ test("coverage job runs use acquisition attempts only with a matching job", () =
   render(BackfillSummary, {
     props: {
       variant: "details",
-      showDisclosure: false,
-      showHead: false,
       acquisition,
       context: null,
     },
@@ -269,40 +265,30 @@ test("jobs show authoritative acquisition independently from execution controls"
     submit,
     action: async () => {},
   });
-  expect(screen.getByText(/Backfill summary/)).toBeTruthy();
-  expect(screen.getByText((5978).toLocaleString())).toBeTruthy();
-  expect(screen.getByText((8561).toLocaleString())).toBeTruthy();
-  expect(screen.queryByText(/Failure category/)).toBeNull();
-  const row = screen.getByText("job-evidence").closest("tr");
-  expect(row).toBeTruthy();
-  expect(within(row!).getByText("failed")).toBeTruthy();
+  const row = screen.getByText("job-evidence").closest("tr")!;
+  expect(within(row).getByText("failed")).toBeTruthy();
+  expect(
+    within(row).getByText(`${(8561).toLocaleString()} not done`),
+  ).toBeTruthy();
+  expect(within(row).queryByText((5978).toLocaleString())).toBeNull();
   expect(screen.getByRole("button", { name: "Retry job" })).toBeTruthy();
-  await fireEvent.click(
-    screen.getByRole("button", { name: "Details for https://failed.example" }),
-  );
-  expect(screen.getByText((5980).toLocaleString())).toBeTruthy();
-  expect(fieldValue("Execution")).toBe("stopped");
-  expect(fieldValue("Failure category")).toBe("source unavailable");
-  expect(fieldValue("Job runs")).toMatch(/^3(?!\d)/);
-  expect(screen.getAllByText("Job runs")).toHaveLength(1);
-  expect(screen.queryByText("Attempts", { exact: true })).toBeNull();
-  expect(screen.getByText(/did:plc:example/)).toBeTruthy();
-  expect(screen.getByText("Explicit retry required")).toBeTruthy();
-  expect(fieldValue("History")).toBe("Unknown");
-  expect(fieldValue("Live freshness")).toBe("Unknown");
-  const hideDetails = within(
-    screen.getByRole("region", {
-      name: "Backfill summary details for https://failed.example",
-    }),
-  ).getByRole("button", {
-    name: "Hide details for https://failed.example",
+  const toggle = screen.getByRole("button", {
+    name: "Details for https://failed.example",
   });
-  hideDetails.focus();
-  await fireEvent.click(hideDetails);
-  await Promise.resolve();
-  expect(document.activeElement).toBe(
-    screen.getByRole("button", { name: "Details for https://failed.example" }),
+  await fireEvent.click(toggle);
+  const details = within(
+    screen.getByRole("region", {
+      name: "Job details for https://failed.example",
+    }),
   );
+  expect(details.getByText("No-match repos").nextElementSibling?.textContent)
+    .toContain((5978).toLocaleString());
+  expect(details.getByText("Job runs")).toBeTruthy();
+  expect(details.getByText("did:plc:example")).toBeTruthy();
+  // The acquisition unresolved count includes unscanned work.
+  expect(details.queryByText((8561).toLocaleString())).toBeNull();
+  await fireEvent.click(toggle);
+  expect(screen.queryByRole("region", { name: /Job details/ })).toBeNull();
 });
 test("failed summary shows progress for processed repositories", () => {
   const { container } = render(BackfillSummary, {

@@ -81,6 +81,12 @@ acquisition diagnostics `retryAt`, `pdsCooldownUntil`, and `waitReason`
 `retryAction: automatic_retry`. Missing deadlines remain absent. Execution state
 and its existing diagnostics on job list/detail responses are unchanged.
 
+`GET /jobs`, `GET /jobs/{id}` and the `job` in
+`GET /jobs/{id}/repositories` (and the job returned by job writes) carry the same
+`acquisition` object as coverage, derived from that job. A `null` count is not
+recorded and is distinct from a measured zero. `unresolved` includes work not yet
+scanned, so it is not a failure count.
+
 Coverage captures source revisions, policy, job history and durable retry evidence
 at one manager-serialized boundary, then derives acquisition and aggregate before
 pagination. Classified listing failures take precedence over generic compatibility

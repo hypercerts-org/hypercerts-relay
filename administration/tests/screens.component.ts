@@ -566,8 +566,10 @@ test("jobs explain recovery types and use operator-facing progress labels", asyn
   expect(screen.getAllByText("Quota recovery")).toHaveLength(2);
   expect(screen.getByText("Backfill summary")).toBeTruthy();
   expect(screen.getByText("Status")).toBeTruthy();
-  expect(screen.getByText("3 of 10 repositories processed")).toBeTruthy();
-  expect(screen.queryByText("Progress scope: job inventory")).toBeNull();
+  expect(screen.getByText("3 of 10 repositories done")).toBeTruthy();
+  expect(screen.getByText("1 retrying")).toBeTruthy();
+  // Unfinished work is normal while the job runs.
+  expect(screen.queryByText(/not done/)).toBeNull();
   expect(screen.queryByText(/Revision/)).toBeNull();
   const latestRun = screen
     .getByText("abc")
@@ -582,25 +584,14 @@ test("jobs explain recovery types and use operator-facing progress labels", asyn
   await fireEvent.click(
     screen.getByRole("button", { name: "Details for https://pds.example" }),
   );
-  expect(screen.getByText("Progress scope: job inventory")).toBeTruthy();
-  expect(screen.getAllByText("Job runs")).toHaveLength(1);
-  expect(
-    screen.getByText("Job runs").nextElementSibling?.textContent?.trim(),
-  ).toMatch(/^1(?!\d)/);
-  expect(screen.queryByText("Attempts", { exact: true })).toBeNull();
-  expect(
-    within(screen.getByText("Repositories scanned").closest("div")!).getByText(
-      "3",
-    ),
-  ).toBeTruthy();
-  expect(
-    screen.getByText("Could not list repositories: the PDS returned HTTP 503."),
-  ).toBeTruthy();
-  expect(
-    screen.getByText(
-      `Failed at ${new Date("2026-09-09T00:01:00.000Z").toLocaleString()} · stage listRepos`,
-    ),
-  ).toBeTruthy();
+  const details = within(
+    screen.getByRole("region", { name: "Job details for https://pds.example" }),
+  );
+  expect(details.getByText("Retry limit").nextElementSibling?.textContent)
+    .toContain("3 per repo");
+  expect(details.getByText("Matched repos")).toBeTruthy();
+  // A single run is not worth a field.
+  expect(details.queryByText("Job runs")).toBeNull();
 });
 
 test("jobs render in exactly the order Jetstream returns", () => {
@@ -1002,12 +993,8 @@ test("job execution diagnostics stay distinct from durable state and lazy detail
     expect(runningRow).toBeTruthy();
     expect(stoppedRow).toBeTruthy();
     expect(
-      within(pendingRow!).getByText(/Waiting for repository retry/),
+      within(pendingRow!).getByText(/^Next retry /),
     ).toBeTruthy();
-    expect(
-      within(runningRow!).getByText("Processing repositories."),
-    ).toBeTruthy();
-    expect(within(stoppedRow!).getByText("Canceled.")).toBeTruthy();
     const completeRow = screen.getByText("complete-job").closest("tr");
     expect(
       within(completeRow!).queryByRole("button", { name: "Retry job" }),
@@ -1031,10 +1018,10 @@ test("job execution diagnostics stay distinct from durable state and lazy detail
       expect(within(completeRow!).queryByText(noise)).toBeNull();
     }
     expect(
-      within(completeRow!).getByText("3 of 3 repositories processed"),
+      within(completeRow!).getByText("3 of 3 repositories done"),
     ).toBeTruthy();
     expect(
-      within(stoppedRow!).getByText("1 repositories unresolved"),
+      within(stoppedRow!).getByText("1 not done"),
     ).toBeTruthy();
     expect(
       within(stoppedRow!).queryByText(/Up to 3 attempts per repository/),
@@ -1045,18 +1032,18 @@ test("job execution diagnostics stay distinct from durable state and lazy detail
     expect(
       screen.getByRole("button", { name: "Repository list unavailable" }),
     ).toBeTruthy();
-    expect(screen.queryByText("12 repositories processed")).toBeNull();
+    expect(screen.queryByText("12 repositories done")).toBeNull();
     expect(
       within(pendingRow!).queryByText(/Up to 3 attempts per repository/),
     ).toBeNull();
     await fireEvent.click(
       screen.getByRole("button", { name: "Details for https://stopped.example" }),
     );
-    expect(screen.getByText(/Up to 3 attempts per repository/)).toBeTruthy();
-    expect(screen.getByText("Job runs")).toBeTruthy();
-    expect(document.body.textContent).toContain(
-      "Diagnostics describe current execution, not historical completeness",
-    );
+    expect(
+      screen.getByRole("region", {
+        name: "Job details for https://stopped.example",
+      }),
+    ).toBeTruthy();
     await fireEvent.click(
       screen.getByRole("button", { name: "View unresolved repositories (2)" }),
     );
@@ -1129,80 +1116,56 @@ test("job execution diagnostics stay distinct from durable state and lazy detail
         name: "Details for https://waiting.example",
       }),
     );
-    const refreshedDetails = screen.getByRole("region", {
-      name: "Backfill summary details for https://waiting.example",
-    });
     expect(
-      within(refreshedDetails).getByText("Execution").nextElementSibling
-        ?.textContent,
-    ).toBe("running");
-    expect(within(refreshedDetails).queryByText("stopped")).toBeNull();
+      screen.getByRole("region", {
+        name: "Job details for https://waiting.example",
+      }),
+    ).toBeTruthy();
   } finally {
     cleanup();
     vi.unstubAllGlobals();
   }
 });
 
-test("job status reason marks processing only once inventory is known", () => {
+test("job status line carries only what the badge and progress do not", () => {
+  const retryAt = "2026-09-09T00:00:01.000Z";
   renderJobs([
     repositoryJob("listing-job", "https://listing.example", {
       state: "running",
-      completedRepos: 0,
       totalRepos: 0,
       totalReposKnown: false,
       diagnostics: { execution: "running" },
     }),
-    repositoryJob("processing-job", "https://processing.example", {
-      state: "running",
-      completedRepos: 2,
-      totalRepos: 4,
-      diagnostics: {
-        execution: "running",
-        retryAt: "2026-09-09T00:00:01.000Z",
-      },
-    }),
     repositoryJob("queued-job", "https://queued.example", {
       state: "pending",
-      diagnostics: {
-        execution: "queued",
-        retryAt: "2026-09-09T00:00:01.000Z",
-      },
+      diagnostics: { execution: "queued", reason: "inventory" },
     }),
     repositoryJob("waiting-job", "https://waiting.example", {
       state: "pending",
       diagnostics: {
         execution: "waiting",
         reason: "repository_retry",
-        retryAt: "2026-09-09T00:00:01.000Z",
+        retryAt,
       },
     }),
     repositoryJob("cooldown-job", "https://cooldown.example", {
       state: "running",
-      diagnostics: {
-        execution: "running",
-        pdsCooldownUntil: "2026-09-09T00:00:01.000Z",
-      },
+      diagnostics: { execution: "running", pdsCooldownUntil: retryAt },
     }),
   ]);
   const row = (id: string) => screen.getByText(id).closest("tr")!;
-  expect(
-    within(row("listing-job")).getByText(
-      "Listing repositories from the PDS.",
-    ),
-  ).toBeTruthy();
-  expect(
-    within(row("processing-job")).getByText("Processing repositories."),
-  ).toBeTruthy();
-  expect(
-    within(row("processing-job")).queryByText(/Waiting for repository retry/),
-  ).toBeNull();
-  expect(within(row("queued-job")).getByText("Queued.")).toBeTruthy();
-  expect(
-    within(row("waiting-job")).getByText(/Waiting for repository retry/),
-  ).toBeTruthy();
-  expect(
-    within(row("cooldown-job")).getByText(/Paused — PDS cooldown/),
-  ).toBeTruthy();
+  const statusLine = (id: string) =>
+    row(id).querySelector(".reason-line")?.textContent?.trim();
+  expect(within(row("listing-job")).getByText("Listing repositories"))
+    .toBeTruthy();
+  expect(statusLine("listing-job")).toBeUndefined();
+  expect(statusLine("queued-job")).toBeUndefined();
+  expect(statusLine("waiting-job")).toBe(
+    `Next retry ${new Date(retryAt).toLocaleString()}`,
+  );
+  expect(statusLine("cooldown-job")).toBe(
+    `PDS cooldown until ${new Date(retryAt).toLocaleString()}`,
+  );
 });
 
 test("expired repository snapshot resets accumulated rows and offers a first-page restart", async () => {
@@ -1289,11 +1252,11 @@ test("reopening repository details keeps the newest first-page response and curs
   const job = repositoryJob("race-job", "https://race.example");
   const obsoleteJob = {
     ...job,
-    diagnostics: { ...job.diagnostics, reason: "obsolete_snapshot" },
+    lastFailure: { category: "http", httpStatus: 500, stage: "listRepos", failedAt: "2026-09-09T00:00:00.000Z" },
   };
   const newestJob = {
     ...job,
-    diagnostics: { ...job.diagnostics, reason: "latest_snapshot" },
+    lastFailure: { category: "http", httpStatus: 502, stage: "listRepos", failedAt: "2026-09-09T00:00:00.000Z" },
   };
   const obsoleteRequest = deferred<Response>();
   const reopenedRequest = deferred<Response>();
@@ -1369,7 +1332,7 @@ test("reopening repository details keeps the newest first-page response and curs
 
     expect(screen.getByText("did:plc:bbbbbbbbbbbbbbbbbbbbbbbb")).toBeTruthy();
     expect(screen.queryByText("did:plc:aaaaaaaaaaaaaaaaaaaaaaaa")).toBeNull();
-    expect(screen.getByText("Reason: latest snapshot")).toBeTruthy();
+    expect(screen.getByText(/HTTP 502/)).toBeTruthy();
     await fireEvent.click(
       screen.getByRole("button", { name: "Load more repositories" }),
     );
@@ -1441,7 +1404,7 @@ test("obsolete repository failure cannot replace the reopened request loading st
 
 test("hiding repository details ignores a late job snapshot", async () => {
   const job = repositoryJob("hidden-race-job", "https://hidden-race.example", {
-    diagnostics: { reason: "initial_diagnostics" },
+    lastFailure: { category: "http", httpStatus: 500, stage: "listRepos", failedAt: "2026-09-09T00:00:00.000Z" },
   });
   const request = deferred<Response>();
   const fetcher = vi.fn().mockImplementation(() => request.promise);
@@ -1461,9 +1424,9 @@ test("hiding repository details ignores a late job snapshot", async () => {
           ...job,
           diagnostics: {
             ...job.diagnostics,
-            reason: "late_diagnostics",
             unresolvedRepos: 1,
           },
+          lastFailure: { category: "http", httpStatus: 504, stage: "listRepos", failedAt: "2026-09-09T00:00:00.000Z" },
         },
         repositories: [],
       }),
@@ -1472,13 +1435,13 @@ test("hiding repository details ignores a late job snapshot", async () => {
 
     const row = screen.getByText("hidden-race-job").closest("tr");
     expect(row).toBeTruthy();
-    expect(within(row!).getByText("Reason: initial diagnostics")).toBeTruthy();
+    expect(within(row!).getByText(/HTTP 500/)).toBeTruthy();
     expect(
       within(row!).getByRole("button", {
         name: "View unresolved repositories (2)",
       }),
     ).toBeTruthy();
-    expect(within(row!).queryByText("Reason: late diagnostics")).toBeNull();
+    expect(within(row!).queryByText(/HTTP 504/)).toBeNull();
     expect(
       screen.queryByRole("heading", { name: "Unresolved repositories" }),
     ).toBeNull();
@@ -1494,7 +1457,7 @@ test("switching jobs revokes the previous repository request", async () => {
     "first-switch-job",
     "https://first-switch.example",
     {
-      diagnostics: { reason: "initial_diagnostics" },
+      lastFailure: { category: "http", httpStatus: 500, stage: "listRepos", failedAt: "2026-09-09T00:00:00.000Z" },
     },
   );
   const secondJob = {
@@ -1530,9 +1493,9 @@ test("switching jobs revokes the previous repository request", async () => {
           ...firstJob,
           diagnostics: {
             ...firstJob.diagnostics,
-            reason: "late_diagnostics",
             unresolvedRepos: 1,
           },
+          lastFailure: { category: "http", httpStatus: 504, stage: "listRepos", failedAt: "2026-09-09T00:00:00.000Z" },
         },
         repositories: [],
       }),
@@ -1540,7 +1503,7 @@ test("switching jobs revokes the previous repository request", async () => {
     await new Promise<void>((resolve) => setTimeout(resolve, 0));
 
     expect(
-      within(firstRow!).getByText("Reason: initial diagnostics"),
+      within(firstRow!).getByText(/HTTP 500/),
     ).toBeTruthy();
     expect(screen.getByRole("status").textContent).toContain(
       "Loading repository details",

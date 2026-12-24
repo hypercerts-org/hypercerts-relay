@@ -499,7 +499,7 @@ td.acq-cell {
   margin-top: 0.75rem;
 }
 .evidence-row > td {
-  padding: 0.15rem 0.75rem 1.35rem;
+  padding: 0 0.75rem 0.75rem;
   background: var(--color-surface-cream);
   border-bottom: 1px solid var(--color-ui-separator);
   max-width: none;

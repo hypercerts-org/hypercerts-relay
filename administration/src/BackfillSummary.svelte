@@ -37,12 +37,8 @@
   export let context: JobContext | null | undefined = null;
   export let history: string | null | undefined = undefined;
   export let live: string | null | undefined = undefined;
-  export let variant: "summary" | "details" = "details";
-  export let expanded = false;
-  export let controls: string | undefined = undefined;
-  export let ontoggle: (() => void) | undefined = undefined;
-  export let showDisclosure = true;
-  export let showHead = true;
+  // "job" is the Backfill jobs table cell: progress and repository facts only.
+  export let variant: "summary" | "job" | "details" = "details";
   export let showState = true;
   export let policyRevision: number | undefined = undefined;
   export let label = "";
@@ -76,6 +72,14 @@
     if (!normalized) return "Unknown";
     return `${normalized[0].toUpperCase()}${normalized.slice(1)}`;
   }
+  function jobProgressLabel(ctx: JobContext) {
+    if (ctx.totalReposKnown && ctx.totalRepos != null) {
+      return `${value(ctx.completedRepos)} of ${value(ctx.totalRepos)} repositories done`;
+    }
+    return ctx.state === "running"
+      ? "Listing repositories"
+      : "Repository total unknown";
+  }
   function progressLabel(ctx: JobContext) {
     if (!ctx.totalReposKnown || ctx.totalRepos == null) {
       return ctx.state === "running"
@@ -100,6 +104,11 @@
       ? ""
       : "Backfill summary not recorded yet.";
   $: unresolvedRepos = context?.diagnostics?.unresolvedRepos;
+  // Unfinished repositories are normal while a job is pending or running.
+  $: showNotDone =
+    isKnown(unresolvedRepos) &&
+    unresolvedRepos > 0 &&
+    !["pending", "running"].includes(context?.state ?? "");
   $: showUnresolvedWarning = isKnown(unresolvedRepos) && unresolvedRepos > 0;
   $: retryingRepos = context?.diagnostics?.retryingRepos;
   $: showRetrying = isKnown(retryingRepos) && retryingRepos > 0;
@@ -180,36 +189,48 @@
 
 </script>
 
-{#if variant === "summary"}
+{#if variant === "job" && context}
   <div class="acq">
-    {#if showState || (showDisclosure && controls && ontoggle)}
+    <div class="progress-wrap">
       <div class="summary-line">
-        {#if showState}<State value={state} />{/if}
-        {#if showDisclosure && controls && ontoggle}
-          <button
-            type="button"
-            class="disclosure"
-            aria-expanded={expanded}
-            aria-controls={controls}
-            aria-label={`${expanded ? "Hide details" : "Details"}${label ? ` for ${label}` : ""}`}
-            onclick={ontoggle}
-          >
-            <span class="disclosure-label"
-              >{expanded ? "Hide details" : "Details"}</span
-            >{#if label}<span class="sr-only"> for {label}</span>{/if}
-            <svg class="chevron" viewBox="0 0 12 12" aria-hidden="true">
-              <path
-                d="M2.5 4.5 6 8l3.5-3.5"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="1.5"
-                stroke-linecap="round"
-                stroke-linejoin="round"
-              />
-            </svg>
-          </button>
-        {/if}
+        <span class="scope-tag">Job-wide progress</span>
       </div>
+      {#if showProgressBar}
+        <div
+          class="progress-track"
+          role="progressbar"
+          aria-label="Repositories done"
+          aria-valuemin="0"
+          aria-valuemax={context.totalRepos ?? 0}
+          aria-valuenow={context.completedRepos ?? 0}
+        >
+          <span class="progress-fill" style={`width: ${progressPercent}%`}
+          ></span>
+        </div>
+      {/if}
+      <p class="progress-text">{jobProgressLabel(context)}</p>
+    </div>
+    {#if showNotDone || showRetrying}
+      <ul class="facts">
+        {#if showNotDone}
+          <li
+            class:warn-fact={["failed", "incomplete"].includes(
+              context.state ?? "",
+            )}
+          >
+            {value(unresolvedRepos)} not done
+          </li>
+        {/if}
+        {#if showRetrying}
+          <li>{value(retryingRepos)} retrying</li>
+        {/if}
+      </ul>
+    {/if}
+  </div>
+{:else if variant === "summary"}
+  <div class="acq">
+    {#if showState}
+      <div class="summary-line"><State value={state} /></div>
     {/if}
     {#if stateCopy}
       <p class="summary-missing"><strong>{stateCopy}</strong> Counters are not zero.</p>
@@ -286,43 +307,8 @@
 {:else}
   <section
     class="evidence-panel"
-    id={controls}
     aria-label={`Backfill summary details${label ? ` for ${label}` : ""}`}
   >
-    {#if showHead}
-      <div class="evidence-head">
-        <div>
-          <p class="eyebrow">Backfill summary details</p>
-          <h3>{label || "Current backfill"}</h3>
-        </div>
-        <div class="evidence-head-actions">
-          <State value={state} />
-          {#if showDisclosure && controls && ontoggle}
-            <button
-              type="button"
-              class="disclosure"
-              aria-expanded={expanded}
-              aria-controls={controls}
-              aria-label={`Hide details${label ? ` for ${label}` : ""}`}
-              onclick={ontoggle}
-            >
-              <span class="disclosure-label">Hide details</span
-              >{#if label}<span class="sr-only"> for {label}</span>{/if}
-              <svg class="chevron" viewBox="0 0 12 12" aria-hidden="true">
-                <path
-                  d="M2.5 4.5 6 8l3.5-3.5"
-                  fill="none"
-                  stroke="currentColor"
-                  stroke-width="1.5"
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                />
-              </svg>
-            </button>
-          {/if}
-        </div>
-      </div>
-    {/if}
     <div class="detail-grid" class:no-job-context={!context}>
       <div class="detail-block">
         <div class="block-heading">
