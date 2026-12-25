@@ -183,52 +183,71 @@ func maxRev(a, b string) string {
 }
 
 func (n *NeedStore) load() error {
+	loaded, err := n.loadNeeds()
+	if err != nil {
+		return err
+	}
+	lastFetches, err := n.loadLastFetches()
+	if err != nil {
+		return err
+	}
+	n.mu.Lock()
+	n.needs = loaded
+	n.lastFetches = lastFetches
+	n.mu.Unlock()
+	return nil
+}
+
+func (n *NeedStore) loadNeeds() (map[string]*Need, error) {
 	loaded := map[string]*Need{}
 	iter, err := n.s.NewIter(&pebble.IterOptions{
 		LowerBound: []byte(needKeyPrefix),
 		UpperBound: store.PrefixUpperBound([]byte(needKeyPrefix)),
 	})
 	if err != nil {
-		return fmt.Errorf("repair: open need scan: %w", err)
+		return nil, fmt.Errorf("repair: open need scan: %w", err)
 	}
 	for iter.First(); iter.Valid(); iter.Next() {
 		val, err := iter.ValueAndErr()
 		if err != nil {
 			_ = iter.Close()
-			return fmt.Errorf("repair: read need: %w", err)
+			return nil, fmt.Errorf("repair: read need: %w", err)
 		}
 		need, err := decodeNeed(val)
 		if err != nil {
 			_ = iter.Close()
-			return err
+			return nil, err
 		}
 		need.gen = n.nextGen()
 		loaded[need.DID] = need
 	}
 	if err := iter.Error(); err != nil {
 		_ = iter.Close()
-		return fmt.Errorf("repair: iterate needs: %w", err)
+		return nil, fmt.Errorf("repair: iterate needs: %w", err)
 	}
 	_ = iter.Close()
+	return loaded, nil
+}
 
+func (n *NeedStore) loadLastFetches() (map[string]time.Time, error) {
 	lastFetches := map[string]time.Time{}
 	fetchIter, err := n.s.NewIter(&pebble.IterOptions{
 		LowerBound: []byte(lastFetchKeyPrefix),
 		UpperBound: store.PrefixUpperBound([]byte(lastFetchKeyPrefix)),
 	})
 	if err != nil {
-		return fmt.Errorf("repair: open last fetch scan: %w", err)
+		return nil, fmt.Errorf("repair: open last fetch scan: %w", err)
 	}
 	for fetchIter.First(); fetchIter.Valid(); fetchIter.Next() {
 		val, err := fetchIter.ValueAndErr()
 		if err != nil {
 			_ = fetchIter.Close()
-			return fmt.Errorf("repair: read last fetch attempt: %w", err)
+			return nil, fmt.Errorf("repair: read last fetch attempt: %w", err)
 		}
 		did, at, err := decodeLastFetch(val)
 		if err != nil {
 			_ = fetchIter.Close()
-			return err
+			return nil, err
 		}
 		if old, ok := lastFetches[did]; !ok || at.After(old) {
 			lastFetches[did] = at
@@ -236,15 +255,10 @@ func (n *NeedStore) load() error {
 	}
 	if err := fetchIter.Error(); err != nil {
 		_ = fetchIter.Close()
-		return fmt.Errorf("repair: iterate last fetch attempts: %w", err)
+		return nil, fmt.Errorf("repair: iterate last fetch attempts: %w", err)
 	}
 	_ = fetchIter.Close()
-
-	n.mu.Lock()
-	n.needs = loaded
-	n.lastFetches = lastFetches
-	n.mu.Unlock()
-	return nil
+	return lastFetches, nil
 }
 
 // RequireRepair durably books or merges an exact-rev repair need for did

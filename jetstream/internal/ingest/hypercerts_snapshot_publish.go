@@ -67,20 +67,24 @@ type publishAccepted struct {
 }
 
 func (w *Writer) preparePublishCandidates(ctx context.Context, items []publishItem) ([]publishAccepted, error) {
+	accepted, err := w.acceptPublishItems(ctx, items)
+	if err != nil {
+		return nil, err
+	}
+	if w.cfg.Attribution == nil || len(accepted) == 0 {
+		return accepted, nil
+	}
+	if err := w.preparePublishAttributions(accepted); err != nil {
+		return nil, err
+	}
+	return accepted, nil
+}
+
+func (w *Writer) acceptPublishItems(ctx context.Context, items []publishItem) ([]publishAccepted, error) {
 	var accepted []publishAccepted
 	for i := range items {
 		item := &items[i]
-		if err := segment.ValidateEvent(item.event); err != nil {
-			return nil, err
-		}
-		if item.metadata != nil {
-			if err := w.validateAppendMetadata(item.metadata); err != nil {
-				return nil, err
-			}
-		} else if w.cfg.Attribution != nil {
-			return nil, fmt.Errorf("ingest: attributed writer requires batch metadata")
-		}
-		candidate, ok, err := w.batchCandidate(ctx, &item.event, w.nextSeq+uint64(len(accepted)), item.metadata)
+		candidate, ok, err := w.acceptPublishItem(ctx, item, w.nextSeq+uint64(len(accepted)))
 		if err != nil {
 			return nil, err
 		}
@@ -92,16 +96,32 @@ func (w *Writer) preparePublishCandidates(ctx context.Context, items []publishIt
 			metadata:          item.metadata,
 		})
 	}
-	if w.cfg.Attribution == nil || len(accepted) == 0 {
-		return accepted, nil
+	return accepted, nil
+}
+
+func (w *Writer) acceptPublishItem(ctx context.Context, item *publishItem, nextSeq uint64) (segment.Event, bool, error) {
+	if err := segment.ValidateEvent(item.event); err != nil {
+		return segment.Event{}, false, err
 	}
-	// Group by metadata pointer and prepare attribution once per group.
+	if item.metadata != nil {
+		if err := w.validateAppendMetadata(item.metadata); err != nil {
+			return segment.Event{}, false, err
+		}
+	} else if w.cfg.Attribution != nil {
+		return segment.Event{}, false, fmt.Errorf("ingest: attributed writer requires batch metadata")
+	}
+	return w.batchCandidate(ctx, &item.event, nextSeq, item.metadata)
+}
+
+// preparePublishAttributions groups candidates by metadata pointer and
+// prepares attribution once per group.
+func (w *Writer) preparePublishAttributions(accepted []publishAccepted) error {
 	groups := map[*AttributionMetadata][]int{}
 	var order []*AttributionMetadata
 	for i := range accepted {
 		meta := accepted[i].metadata
 		if meta == nil {
-			return nil, fmt.Errorf("ingest: attributed writer requires batch metadata")
+			return fmt.Errorf("ingest: attributed writer requires batch metadata")
 		}
 		if _, ok := groups[meta]; !ok {
 			order = append(order, meta)
@@ -109,30 +129,44 @@ func (w *Writer) preparePublishCandidates(ctx context.Context, items []publishIt
 		groups[meta] = append(groups[meta], i)
 	}
 	for _, meta := range order {
-		indices := groups[meta]
-		if meta.Source != nil {
-			for _, idx := range indices {
-				prepared, err := w.cfg.Attribution.PrepareSegment(accepted[idx].event, meta.StreamID, meta.Policy, meta.Provenance, meta.Boundary, meta.Source)
-				if err != nil {
-					return nil, errors.Join(w.wrapSegmentPersistenceError("preparing batch attribution", fmt.Errorf("ingest: prepare attribution: %w", err)), w.discardPublishAttributions(accepted))
-				}
-				accepted[idx].prepared = prepared
-			}
-			continue
-		}
-		events := make([]segment.Event, len(indices))
-		for j, idx := range indices {
-			events[j] = accepted[idx].event
-		}
-		prepared, err := w.cfg.Attribution.PrepareSegments(events, meta.StreamID, meta.Policy, meta.Provenance, meta.Boundary)
-		if err != nil {
-			return nil, errors.Join(w.wrapSegmentPersistenceError("preparing batch attribution", fmt.Errorf("ingest: prepare attribution: %w", err)), w.discardPublishAttributions(accepted))
-		}
-		for j, idx := range indices {
-			accepted[idx].prepared = prepared[j]
+		if err := w.preparePublishAttributionGroup(accepted, meta, groups[meta]); err != nil {
+			return err
 		}
 	}
-	return accepted, nil
+	return nil
+}
+
+func (w *Writer) preparePublishAttributionGroup(accepted []publishAccepted, meta *AttributionMetadata, indices []int) error {
+	if meta.Source != nil {
+		return w.preparePublishSingleSegments(accepted, meta, indices)
+	}
+	return w.preparePublishSegmentBatch(accepted, meta, indices)
+}
+
+func (w *Writer) preparePublishSingleSegments(accepted []publishAccepted, meta *AttributionMetadata, indices []int) error {
+	for _, idx := range indices {
+		prepared, err := w.cfg.Attribution.PrepareSegment(accepted[idx].event, meta.StreamID, meta.Policy, meta.Provenance, meta.Boundary, meta.Source)
+		if err != nil {
+			return errors.Join(w.wrapSegmentPersistenceError("preparing batch attribution", fmt.Errorf("ingest: prepare attribution: %w", err)), w.discardPublishAttributions(accepted))
+		}
+		accepted[idx].prepared = prepared
+	}
+	return nil
+}
+
+func (w *Writer) preparePublishSegmentBatch(accepted []publishAccepted, meta *AttributionMetadata, indices []int) error {
+	events := make([]segment.Event, len(indices))
+	for j, idx := range indices {
+		events[j] = accepted[idx].event
+	}
+	prepared, err := w.cfg.Attribution.PrepareSegments(events, meta.StreamID, meta.Policy, meta.Provenance, meta.Boundary)
+	if err != nil {
+		return errors.Join(w.wrapSegmentPersistenceError("preparing batch attribution", fmt.Errorf("ingest: prepare attribution: %w", err)), w.discardPublishAttributions(accepted))
+	}
+	for j, idx := range indices {
+		accepted[idx].prepared = prepared[j]
+	}
+	return nil
 }
 
 func (w *Writer) discardPublishAttributions(accepted []publishAccepted) error {
@@ -449,6 +483,94 @@ func eventArchiveSig(row segment.Event) archiveEventSig {
 	}
 }
 
+type archiveEventMatcher struct {
+	did   string
+	want  map[archiveEventSig]int
+	found map[archiveEventSig]map[uint64]struct{}
+}
+
+func newArchiveEventMatcher(did string, targets []segment.Event) *archiveEventMatcher {
+	want := make(map[archiveEventSig]int, len(targets))
+	for i := range targets {
+		want[eventArchiveSig(targets[i])]++
+	}
+	return &archiveEventMatcher{
+		did:   did,
+		want:  want,
+		found: make(map[archiveEventSig]map[uint64]struct{}, len(targets)),
+	}
+}
+
+func (m *archiveEventMatcher) observe(rows []segment.Event) {
+	for i := range rows {
+		row := rows[i]
+		if row.DID != m.did {
+			continue
+		}
+		sig := eventArchiveSig(row)
+		if m.want[sig] == 0 {
+			continue
+		}
+		set := m.found[sig]
+		if set == nil {
+			set = map[uint64]struct{}{}
+			m.found[sig] = set
+		}
+		seq := row.Seq
+		if seq == 0 {
+			// Defensive unique key for a malformed row without seq.
+			seq = ^uint64(0) - uint64(len(set))
+		}
+		set[seq] = struct{}{}
+	}
+}
+
+func (m *archiveEventMatcher) containsAll() bool {
+	for sig, need := range m.want {
+		if len(m.found[sig]) < need {
+			return false
+		}
+	}
+	return true
+}
+
+// scanSnapshotArchive walks one archive cut under the rewrite-epoch guard and
+// reports the same stale/scan/pending errors in the same order for the
+// archive readers in this file.
+func (w *Writer) scanSnapshotArchive(ctx context.Context, snapshot Snapshot, observe func([]segment.Event) error) error {
+	var epoch uint64
+	guard := w.cfg.SnapshotRewriteGuard
+	if guard != nil {
+		epoch = guard.RewriteEpoch()
+	}
+	cut, watchID, err := w.captureSnapshotCut(snapshot)
+	if err != nil {
+		return err
+	}
+	if watchID != 0 {
+		defer w.releaseSnapshotWatch(watchID)
+	}
+	if guard != nil && guard.RewriteEpoch() != epoch {
+		return ErrSnapshotStale
+	}
+	scanErr := w.scanSnapshotArchiveCut(ctx, snapshot, cut, observe)
+	if guard != nil && guard.RewriteEpoch() != epoch {
+		return ErrSnapshotStale
+	}
+	if scanErr != nil {
+		return scanErr
+	}
+	for _, entry := range cut.pending {
+		if entry == nil {
+			continue
+		}
+		if err := observe([]segment.Event{*entry.Event()}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // ArchiveContainsEvents reports whether every target event is already present
 // in the archive cut (with distinct archive sequence numbers per duplicate
 // target). Repair inbox drain uses this after a crash to avoid duplicating
@@ -457,71 +579,44 @@ func (w *Writer) ArchiveContainsEvents(ctx context.Context, did string, targets 
 	if len(targets) == 0 {
 		return true, nil
 	}
-	want := make(map[archiveEventSig]int, len(targets))
-	for i := range targets {
-		want[eventArchiveSig(targets[i])]++
-	}
-	found := make(map[archiveEventSig]map[uint64]struct{}, len(targets))
+	matcher := newArchiveEventMatcher(did, targets)
 	observe := func(rows []segment.Event) error {
-		for i := range rows {
-			row := rows[i]
-			if row.DID != did {
-				continue
-			}
-			sig := eventArchiveSig(row)
-			if want[sig] == 0 {
-				continue
-			}
-			set := found[sig]
-			if set == nil {
-				set = map[uint64]struct{}{}
-				found[sig] = set
-			}
-			seq := row.Seq
-			if seq == 0 {
-				// Defensive unique key for a malformed row without seq.
-				seq = ^uint64(0) - uint64(len(set))
-			}
-			set[seq] = struct{}{}
-		}
+		matcher.observe(rows)
 		return nil
 	}
-	var epoch uint64
-	guard := w.cfg.SnapshotRewriteGuard
-	if guard != nil {
-		epoch = guard.RewriteEpoch()
-	}
-	cut, watchID, err := w.captureSnapshotCut(Snapshot{DID: did})
-	if err != nil {
+	if err := w.scanSnapshotArchive(ctx, Snapshot{DID: did}, observe); err != nil {
 		return false, err
 	}
-	if watchID != 0 {
-		defer w.releaseSnapshotWatch(watchID)
+	return matcher.containsAll(), nil
+}
+
+func archiveLatestRecordMatches(row segment.Event, did string, collections []string) bool {
+	return row.DID == did && row.Kind.IsCommit() && slices.Contains(collections, row.Collection)
+}
+
+func isNewerArchivedRecord(row, old segment.Event, ok bool) bool {
+	if !ok {
+		return true
 	}
-	if guard != nil && guard.RewriteEpoch() != epoch {
-		return false, ErrSnapshotStale
+	if row.Rev != old.Rev {
+		return row.Rev > old.Rev
 	}
-	scanErr := w.scanSnapshotArchiveCut(ctx, Snapshot{DID: did}, cut, observe)
-	if guard != nil && guard.RewriteEpoch() != epoch {
-		return false, ErrSnapshotStale
-	}
-	if scanErr != nil {
-		return false, scanErr
-	}
-	for _, entry := range cut.pending {
-		if entry == nil {
+	return row.Seq > old.Seq
+}
+
+func observeArchiveLatestRecordRevs(rows []segment.Event, did string, collections []string, latest map[string]segment.Event) {
+	for i := range rows {
+		row := rows[i]
+		if !archiveLatestRecordMatches(row, did, collections) {
 			continue
 		}
-		if err := observe([]segment.Event{*entry.Event()}); err != nil {
-			return false, err
+		key := row.Collection + "/" + row.Rkey
+		old, ok := latest[key]
+		if isNewerArchivedRecord(row, old, ok) {
+			row.Payload = nil
+			latest[key] = row
 		}
 	}
-	for sig, need := range want {
-		if len(found[sig]) < need {
-			return false, nil
-		}
-	}
-	return true, nil
 }
 
 // ArchiveLatestRecordRevs scans one archive cut and returns the newest
@@ -534,49 +629,11 @@ func (w *Writer) ArchiveLatestRecordRevs(ctx context.Context, did string, collec
 		return latest, nil
 	}
 	observe := func(rows []segment.Event) error {
-		for i := range rows {
-			row := rows[i]
-			if row.DID != did || !row.Kind.IsCommit() || !slices.Contains(collections, row.Collection) {
-				continue
-			}
-			key := row.Collection + "/" + row.Rkey
-			old, ok := latest[key]
-			if !ok || row.Rev > old.Rev || (row.Rev == old.Rev && row.Seq > old.Seq) {
-				row.Payload = nil
-				latest[key] = row
-			}
-		}
+		observeArchiveLatestRecordRevs(rows, did, collections, latest)
 		return nil
 	}
-	var epoch uint64
-	guard := w.cfg.SnapshotRewriteGuard
-	if guard != nil {
-		epoch = guard.RewriteEpoch()
-	}
-	cut, watchID, err := w.captureSnapshotCut(Snapshot{DID: did, Collections: collections})
-	if err != nil {
+	if err := w.scanSnapshotArchive(ctx, Snapshot{DID: did, Collections: collections}, observe); err != nil {
 		return nil, err
-	}
-	if watchID != 0 {
-		defer w.releaseSnapshotWatch(watchID)
-	}
-	if guard != nil && guard.RewriteEpoch() != epoch {
-		return nil, ErrSnapshotStale
-	}
-	scanErr := w.scanSnapshotArchiveCut(ctx, Snapshot{DID: did, Collections: collections}, cut, observe)
-	if guard != nil && guard.RewriteEpoch() != epoch {
-		return nil, ErrSnapshotStale
-	}
-	if scanErr != nil {
-		return nil, scanErr
-	}
-	for _, entry := range cut.pending {
-		if entry == nil {
-			continue
-		}
-		if err := observe([]segment.Event{*entry.Event()}); err != nil {
-			return nil, err
-		}
 	}
 	return latest, nil
 }
@@ -606,11 +663,25 @@ func (w *Writer) AppendBatchFinalized(ctx context.Context, events []segment.Even
 	if w.closed {
 		return ErrClosed
 	}
-	if w.active.Pending()+len(events) > w.cfg.MaxEventsPerBlock && w.active.Pending() > 0 {
-		if err := w.flushAndRotateLocked(ctx); err != nil {
-			return err
-		}
+	if err := w.flushBeforeFinalizedAppendLocked(ctx, len(events)); err != nil {
+		return err
 	}
+	if err := w.appendFinalizedLocked(ctx, events, metadata, finalize); err != nil {
+		return err
+	}
+	committed = true
+	return nil
+}
+
+func (w *Writer) flushBeforeFinalizedAppendLocked(ctx context.Context, eventCount int) error {
+	pending := w.active.Pending()
+	if pending+eventCount > w.cfg.MaxEventsPerBlock && pending > 0 {
+		return w.flushAndRotateLocked(ctx)
+	}
+	return nil
+}
+
+func (w *Writer) appendFinalizedLocked(ctx context.Context, events []segment.Event, metadata *AttributionMetadata, finalize func(*pebble.Batch) error) error {
 	extra := func(b *pebble.Batch) error {
 		if finalize == nil {
 			return nil
@@ -618,62 +689,55 @@ func (w *Writer) AppendBatchFinalized(ctx context.Context, events []segment.Even
 		return finalize(b)
 	}
 	if len(events) == 0 {
-		previous := w.durableBatchExtra
-		w.durableBatchExtra = extra
-		err := w.flushAndRotateLocked(ctx)
-		w.durableBatchExtra = previous
-		if err != nil {
-			return err
-		}
-		committed = true
-		return nil
+		return w.flushAndRotateWithExtraLocked(ctx, extra)
 	}
 	items := make([]publishItem, len(events))
 	for i := range events {
-		meta := metadata
-		items[i] = publishItem{event: events[i], metadata: meta}
+		items[i] = publishItem{event: events[i], metadata: metadata}
 	}
 	accepted, err := w.preparePublishCandidates(ctx, items)
 	if err != nil {
 		return err
 	}
+	return w.appendFinalizedAcceptedLocked(ctx, accepted, items, extra)
+}
+
+func (w *Writer) appendFinalizedAcceptedLocked(ctx context.Context, accepted []publishAccepted, items []publishItem, extra func(*pebble.Batch) error) error {
 	finalFlushed := false
 	for i := range accepted {
-		acc := &accepted[i]
-		full, appendErr := w.active.Append(acc.event)
-		if appendErr != nil {
-			appendErr = w.wrapSegmentPersistenceError("appending batch event", fmt.Errorf("ingest: append: %w", appendErr))
-			return errors.Join(appendErr, w.discardPublishAttributions(accepted[i:]))
-		}
-		if publishErr := w.publishBatchCandidate(&acc.acceptedCandidate, &items[acc.originalIndex].event, acc.metadata); publishErr != nil {
-			return errors.Join(publishErr, w.discardPublishAttributions(accepted[i+1:]))
-		}
-		if full {
-			if i == len(accepted)-1 {
-				previous := w.durableBatchExtra
-				w.durableBatchExtra = extra
-				err := w.flushAndRotateLocked(ctx)
-				w.durableBatchExtra = previous
-				if err != nil {
-					return err
-				}
-				finalFlushed = true
-			} else {
-				if err := w.flushAndRotateLocked(ctx); err != nil {
-					return err
-				}
-			}
-		}
-	}
-	if !finalFlushed {
-		previous := w.durableBatchExtra
-		w.durableBatchExtra = extra
-		err := w.flushAndRotateLocked(ctx)
-		w.durableBatchExtra = previous
+		full, err := w.appendFinalizedCandidateLocked(accepted, items, i)
 		if err != nil {
 			return err
 		}
+		if !full {
+			continue
+		}
+		if i == len(accepted)-1 {
+			if err := w.flushAndRotateWithExtraLocked(ctx, extra); err != nil {
+				return err
+			}
+			finalFlushed = true
+			continue
+		}
+		if err := w.flushAndRotateLocked(ctx); err != nil {
+			return err
+		}
 	}
-	committed = true
-	return nil
+	if finalFlushed {
+		return nil
+	}
+	return w.flushAndRotateWithExtraLocked(ctx, extra)
+}
+
+func (w *Writer) appendFinalizedCandidateLocked(accepted []publishAccepted, items []publishItem, i int) (bool, error) {
+	acc := &accepted[i]
+	full, appendErr := w.active.Append(acc.event)
+	if appendErr != nil {
+		appendErr = w.wrapSegmentPersistenceError("appending batch event", fmt.Errorf("ingest: append: %w", appendErr))
+		return false, errors.Join(appendErr, w.discardPublishAttributions(accepted[i:]))
+	}
+	if publishErr := w.publishBatchCandidate(&acc.acceptedCandidate, &items[acc.originalIndex].event, acc.metadata); publishErr != nil {
+		return false, errors.Join(publishErr, w.discardPublishAttributions(accepted[i+1:]))
+	}
+	return full, nil
 }

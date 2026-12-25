@@ -268,19 +268,25 @@ func (f *blockingStoreFault) unblock() {
 	}
 }
 
-func TestRuntimeLiveRepairStorm500HangingFetchThenDrain(t *testing.T) {
-	const didCount = 500
-	key, err := crypto.GenerateP256()
-	require.NoError(t, err)
-	dataDir := t.TempDir()
-	stale := cbor.ComputeCID(cbor.CodecDagCBOR, []byte("storm-stale-state"))
+type runtimeStormFixture struct {
+	didCount    int
+	healthyDID  atmos.DID
+	emptyRoot   cbor.CID
+	brokenDIDs  []string
+	brokenRoots map[string]cbor.CID
+	frames      [][]byte
+	cars        map[string][]byte
+}
+
+func newRuntimeStormFixture(t *testing.T, key crypto.PrivateKey, didCount int) runtimeStormFixture {
+	t.Helper()
 	healthyDID := atmos.DID("did:plc:stormhealthy")
 	healthyRepo := newVRRepo(t, healthyDID, key)
 	emptyRoot := healthyRepo.root
 	healthy1, _, _ := healthyRepo.commit(vrRev1, vrRec{"app.bsky.feed.post", "healthy1"})
 	healthy2, _, _ := healthyRepo.commit(vrRev2, vrRec{"app.bsky.feed.post", "healthy2"})
-	healthy1.Seq = didCount + 1
-	healthy2.Seq = didCount + 2
+	healthy1.Seq = int64(didCount + 1)
+	healthy2.Seq = int64(didCount + 2)
 
 	cars := map[string][]byte{}
 	frames := make([][]byte, 0, didCount+2)
@@ -297,37 +303,14 @@ func TestRuntimeLiveRepairStorm500HangingFetchThenDrain(t *testing.T) {
 		frames = append(frames, vrCommitFrame(t, commit))
 	}
 	frames = append(frames, vrCommitFrame(t, healthy1), vrCommitFrame(t, healthy2))
-	srv := newRuntimeRepairServer(t, key.PublicKey(), cars, true)
-
-	prepareRuntimeRepairDataDir(t, dataDir, func(st *store.Store) {
-		ss := syncstate.New(st)
-		for _, did := range brokenDIDs {
-			require.NoError(t, ss.SaveChain(t.Context(), atmos.DID(did), atmossync.ChainState{Rev: vrRevOld, Data: stale}))
-			ss.PromoteChain(atmos.DID(did), vrRevOld)
-		}
-		require.NoError(t, ss.SaveChain(t.Context(), healthyDID, atmossync.ChainState{Rev: vrRevOld, Data: emptyRoot}))
-		ss.PromoteChain(healthyDID, vrRevOld)
-		require.NoError(t, ss.Flush())
-	})
-
-	opts := runtimeRepairOptions(t, dataDir, srv, frames...)
-	// Serial verification keeps the 500 booked failures ahead of the healthy
-	// commits so the persisted cursor reflects healthy progress deterministically.
-	opts.LiveVerifyParallelism = 1
-	writerCh := make(chan *ingest.Writer, 1)
-	opts.OnSteadyStateWriter = func(w *ingest.Writer) { writerCh <- w }
-	healthyCh := make(chan *segment.Event, 2)
-	opts.OnSteadyStateEvent = func(ev *segment.Event) {
-		if ev.DID == string(healthyDID) && ev.Kind.IsMaterialization() {
-			healthyCh <- ev
-		}
+	return runtimeStormFixture{
+		didCount: didCount, healthyDID: healthyDID, emptyRoot: emptyRoot,
+		brokenDIDs: brokenDIDs, brokenRoots: brokenRoots, frames: frames, cars: cars,
 	}
-	dialAt := time.Now()
-	rt, cancel, done := startRuntime(t, opts)
-	waitRuntimeSteady(t, rt)
-	writer := <-writerCh
-	dialAt = time.Now()
+}
 
+func waitRuntimeHealthyEvents(t *testing.T, healthyCh <-chan *segment.Event, done <-chan error, healthyDID atmos.DID) {
+	t.Helper()
 	for i := 0; i < 2; i++ {
 		select {
 		case ev := <-healthyCh:
@@ -338,14 +321,20 @@ func TestRuntimeLiveRepairStorm500HangingFetchThenDrain(t *testing.T) {
 			t.Fatal("healthy commit not archived behind 500 broken repos")
 		}
 	}
-	healthyAt := time.Now()
-	require.Eventually(t, func() bool { return rt.repair.NeedCount() == didCount }, 15*time.Second, 5*time.Millisecond,
-		"all 500 broken repos must be noted; got %d", rt.repair.NeedCount())
-	bookedAt := time.Now()
-	require.Eventually(t, func() bool { return srv.hits.Load() > 0 }, 5*time.Second, 5*time.Millisecond,
-		"repair fetch workers should be attempting hanging getRepo downloads")
-	hangingHits := srv.hits.Load()
+}
 
+func assertStormNotes(t *testing.T, rt *Runtime, brokenDIDs []string) {
+	t.Helper()
+	for _, did := range brokenDIDs {
+		need, ok := rt.repair.Need(did)
+		require.True(t, ok, "missing note for %s", did)
+		require.Equal(t, vrRev1, need.RequiredRev)
+	}
+	require.Equal(t, len(brokenDIDs), rt.repair.NeedCount())
+}
+
+func waitStormCursor(t *testing.T, writer *ingest.Writer, rt *Runtime, didCount int) {
+	t.Helper()
 	require.Eventually(t, func() bool {
 		if flushErr := writer.Flush(t.Context()); flushErr != nil {
 			return false
@@ -353,28 +342,17 @@ func TestRuntimeLiveRepairStorm500HangingFetchThenDrain(t *testing.T) {
 		cursor, loadErr := live.LoadUpstreamCursor(rt.metaStore, live.CursorKey)
 		return loadErr == nil && cursor >= int64(didCount+2)
 	}, 10*time.Second, 10*time.Millisecond, "persisted cursor must advance past healthy commits while repairs are pending")
-	for _, did := range brokenDIDs {
-		need, ok := rt.repair.Need(did)
-		require.True(t, ok, "missing note for %s", did)
-		require.Equal(t, vrRev1, need.RequiredRev)
-	}
-	require.Equal(t, didCount, rt.repair.NeedCount())
-	require.Zero(t, srv.hits.Load()-hangingHits, "hanging getRepo must not complete before release")
+}
 
-	releaseAt := time.Now()
-	srv.releaseNow()
-	require.Eventually(t, func() bool { return rt.repair.NeedCount() == 0 }, 90*time.Second, 10*time.Millisecond,
-		"all 500 repair notes must drain after getRepo is released; remaining %d", rt.repair.NeedCount())
-	drainedAt := time.Now()
-	require.NoError(t, writer.Flush(t.Context()))
-
+func assertStormArchive(t *testing.T, rt *Runtime, writer *ingest.Writer, fixture runtimeStormFixture) {
+	t.Helper()
 	entries, _, ok, _ := writer.ReadLog().ReadFrom(1, 2000)
 	require.True(t, ok)
 	archived := map[string]bool{}
 	markers := map[string]int{}
 	for _, entry := range entries {
 		ev := entry.Event()
-		if ev.DID == string(healthyDID) && ev.Kind.IsMaterialization() {
+		if ev.DID == string(fixture.healthyDID) && ev.Kind.IsMaterialization() {
 			archived["healthy:"+ev.Rkey] = true
 		}
 		if ev.Kind == segment.KindSync {
@@ -387,7 +365,7 @@ func TestRuntimeLiveRepairStorm500HangingFetchThenDrain(t *testing.T) {
 	require.True(t, archived["healthy:healthy1"])
 	require.True(t, archived["healthy:healthy2"])
 	durableState := syncstate.New(rt.metaStore)
-	for i, did := range brokenDIDs {
+	for i, did := range fixture.brokenDIDs {
 		rkey := fmt.Sprintf("rec%d", i)
 		require.True(t, archived[did+":"+rkey], "missing repaired record %s for %s", rkey, did)
 		require.Equal(t, 1, markers[did], "expected one scoped sync marker for %s", did)
@@ -395,8 +373,68 @@ func TestRuntimeLiveRepairStorm500HangingFetchThenDrain(t *testing.T) {
 		require.NoError(t, loadErr)
 		require.NotNil(t, state)
 		require.Equal(t, vrRev1, state.Rev)
-		require.True(t, brokenRoots[did].Equal(state.Data), "chain data root mismatch for %s", did)
+		require.True(t, fixture.brokenRoots[did].Equal(state.Data), "chain data root mismatch for %s", did)
 	}
+}
+
+func TestRuntimeLiveRepairStorm500HangingFetchThenDrain(t *testing.T) {
+	const didCount = 500
+	key, err := crypto.GenerateP256()
+	require.NoError(t, err)
+	dataDir := t.TempDir()
+	stale := cbor.ComputeCID(cbor.CodecDagCBOR, []byte("storm-stale-state"))
+	fixture := newRuntimeStormFixture(t, key, didCount)
+	srv := newRuntimeRepairServer(t, key.PublicKey(), fixture.cars, true)
+
+	prepareRuntimeRepairDataDir(t, dataDir, func(st *store.Store) {
+		ss := syncstate.New(st)
+		for _, did := range fixture.brokenDIDs {
+			require.NoError(t, ss.SaveChain(t.Context(), atmos.DID(did), atmossync.ChainState{Rev: vrRevOld, Data: stale}))
+			ss.PromoteChain(atmos.DID(did), vrRevOld)
+		}
+		require.NoError(t, ss.SaveChain(t.Context(), fixture.healthyDID, atmossync.ChainState{Rev: vrRevOld, Data: fixture.emptyRoot}))
+		ss.PromoteChain(fixture.healthyDID, vrRevOld)
+		require.NoError(t, ss.Flush())
+	})
+
+	opts := runtimeRepairOptions(t, dataDir, srv, fixture.frames...)
+	// Serial verification keeps the 500 booked failures ahead of the healthy
+	// commits so the persisted cursor reflects healthy progress deterministically.
+	opts.LiveVerifyParallelism = 1
+	writerCh := make(chan *ingest.Writer, 1)
+	opts.OnSteadyStateWriter = func(w *ingest.Writer) { writerCh <- w }
+	healthyCh := make(chan *segment.Event, 2)
+	opts.OnSteadyStateEvent = func(ev *segment.Event) {
+		if ev.DID == string(fixture.healthyDID) && ev.Kind.IsMaterialization() {
+			healthyCh <- ev
+		}
+	}
+	dialAt := time.Now()
+	rt, cancel, done := startRuntime(t, opts)
+	waitRuntimeSteady(t, rt)
+	writer := <-writerCh
+	dialAt = time.Now()
+
+	waitRuntimeHealthyEvents(t, healthyCh, done, fixture.healthyDID)
+	healthyAt := time.Now()
+	require.Eventually(t, func() bool { return rt.repair.NeedCount() == didCount }, 15*time.Second, 5*time.Millisecond,
+		"all 500 broken repos must be noted; got %d", rt.repair.NeedCount())
+	bookedAt := time.Now()
+	require.Eventually(t, func() bool { return srv.hits.Load() > 0 }, 5*time.Second, 5*time.Millisecond,
+		"repair fetch workers should be attempting hanging getRepo downloads")
+	hangingHits := srv.hits.Load()
+
+	waitStormCursor(t, writer, rt, didCount)
+	assertStormNotes(t, rt, fixture.brokenDIDs)
+	require.Zero(t, srv.hits.Load()-hangingHits, "hanging getRepo must not complete before release")
+
+	releaseAt := time.Now()
+	srv.releaseNow()
+	require.Eventually(t, func() bool { return rt.repair.NeedCount() == 0 }, 90*time.Second, 10*time.Millisecond,
+		"all 500 repair notes must drain after getRepo is released; remaining %d", rt.repair.NeedCount())
+	drainedAt := time.Now()
+	require.NoError(t, writer.Flush(t.Context()))
+	assertStormArchive(t, rt, writer, fixture)
 
 	stopRuntime(t, rt, cancel, done)
 	t.Logf("storm500: notes booked in %s, healthy archived after %s, drain took %s",

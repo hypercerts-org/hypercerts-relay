@@ -35,16 +35,23 @@ func noteTestRows(did, rev, rkey string, payloadSize int) []segment.Event {
 	}}
 }
 
-func stageNoteRepair(t *testing.T, coord *Coordinator, did, rev, reason string, token uint64, chainDataCID string, rows []segment.Event) (bool, error) {
+type noteRepairStage struct {
+	did, rev, reason string
+	token            uint64
+	chainDataCID     string
+	rows             []segment.Event
+}
+
+func stageNoteRepair(t *testing.T, coord *Coordinator, spec noteRepairStage) (bool, error) {
 	t.Helper()
-	marker, err := syncMarkerPayloadForTest(did, rev)
+	marker, err := syncMarkerPayloadForTest(spec.did, spec.rev)
 	require.NoError(t, err)
 	return coord.InterceptRepairNeed(context.Background(), ResyncRequest{
-		DID: did, Rev: rev, EnvelopePayload: marker,
-		Source: "repair_need", Reason: reason, ChainDataCID: chainDataCID,
-		UnblockChain: true, NoteToken: token, WitnessedAt: 123456,
+		DID: spec.did, Rev: spec.rev, EnvelopePayload: marker,
+		Source: "repair_need", Reason: spec.reason, ChainDataCID: spec.chainDataCID,
+		UnblockChain: true, NoteToken: spec.token, WitnessedAt: 123456,
 		Iterate: func(collections []string, emit func(segment.Event) error) error {
-			for _, row := range rows {
+			for _, row := range spec.rows {
 				if err := emit(row); err != nil {
 					return err
 				}
@@ -101,8 +108,11 @@ func TestNoteDrivenJobCompleteClearsNoteAndArchives(t *testing.T) {
 	need, ok := e.coord.Need(did)
 	require.True(t, ok)
 	root := cbor.ComputeCID(cbor.CodecDagCBOR, []byte("need-complete-root"))
-	handled, err := stageNoteRepair(t, e.coord, did, rev, "chain_break", need.Token, root.String(),
-		noteTestRows(did, rev, "fresh", 0))
+	handled, err := stageNoteRepair(t, e.coord, noteRepairStage{
+		did: did, rev: rev, reason: "chain_break",
+		token: need.Token, chainDataCID: root.String(),
+		rows: noteTestRows(did, rev, "fresh", 0),
+	})
 	require.NoError(t, err)
 	require.True(t, handled)
 	require.Equal(t, need.Token, e.coord.jobs[did].NoteToken)
@@ -163,8 +173,11 @@ func TestNoteDrivenNoopPublishClearsNote(t *testing.T) {
 	require.NoError(t, e.coord.RequireRepair(did, "chain_break", rev1))
 	need, _ := e.coord.Need(did)
 	root := cbor.ComputeCID(cbor.CodecDagCBOR, []byte("need-noop-root"))
-	handled, err := stageNoteRepair(t, e.coord, did, rev1, "chain_break", need.Token, root.String(),
-		noteTestRows(did, rev1, "fresh", 0))
+	handled, err := stageNoteRepair(t, e.coord, noteRepairStage{
+		did: did, rev: rev1, reason: "chain_break",
+		token: need.Token, chainDataCID: root.String(),
+		rows: noteTestRows(did, rev1, "fresh", 0),
+	})
 	require.NoError(t, err)
 	require.True(t, handled)
 	e.startWorker(t)
@@ -182,8 +195,11 @@ func TestNoteDrivenTokenChangeKeepsNote(t *testing.T) {
 	require.NoError(t, e.coord.RequireRepair(did, "chain_break", rev))
 	need, _ := e.coord.Need(did)
 	root := cbor.ComputeCID(cbor.CodecDagCBOR, []byte("need-token-root"))
-	handled, err := stageNoteRepair(t, e.coord, did, rev, "chain_break", need.Token, root.String(),
-		noteTestRows(did, rev, "fresh", 0))
+	handled, err := stageNoteRepair(t, e.coord, noteRepairStage{
+		did: did, rev: rev, reason: "chain_break",
+		token: need.Token, chainDataCID: root.String(),
+		rows: noteTestRows(did, rev, "fresh", 0),
+	})
 	require.NoError(t, err)
 	require.True(t, handled)
 
@@ -213,8 +229,11 @@ func TestNoteDrivenIncompleteJobKeepsNote(t *testing.T) {
 	require.NoError(t, e.coord.RequireRepair(did, "chain_break", rev))
 	need, _ := e.coord.Need(did)
 	root := cbor.ComputeCID(cbor.CodecDagCBOR, []byte("need-incomplete-root"))
-	handled, err := stageNoteRepair(t, e.coord, did, rev, "chain_break", need.Token, root.String(),
-		noteTestRows(did, rev, "huge", 256))
+	handled, err := stageNoteRepair(t, e.coord, noteRepairStage{
+		did: did, rev: rev, reason: "chain_break",
+		token: need.Token, chainDataCID: root.String(),
+		rows: noteTestRows(did, rev, "huge", 256),
+	})
 	require.NoError(t, err)
 	require.True(t, handled)
 	require.Equal(t, PhaseIncomplete, e.coord.jobs[did].Phase)
@@ -235,8 +254,11 @@ func TestNoteDrivenBlockedDIDPublishLiftsBlock(t *testing.T) {
 	require.NoError(t, e.coord.RequireRepair(did, "chain_break", rev))
 	need, _ := e.coord.Need(did)
 	root := cbor.ComputeCID(cbor.CodecDagCBOR, []byte("need-unblock-root"))
-	handled, err := stageNoteRepair(t, e.coord, did, rev, "chain_break", need.Token, root.String(),
-		noteTestRows(did, rev, "fresh", 0))
+	handled, err := stageNoteRepair(t, e.coord, noteRepairStage{
+		did: did, rev: rev, reason: "chain_break",
+		token: need.Token, chainDataCID: root.String(),
+		rows: noteTestRows(did, rev, "fresh", 0),
+	})
 	require.NoError(t, err)
 	require.True(t, handled)
 	e.startWorker(t)
@@ -279,8 +301,11 @@ func TestNoteDrivenCrashRecoveryStagingPublishAndCleared(t *testing.T) {
 		require.NoError(t, e.coord.RequireRepair(did, "chain_break", rev))
 		need, _ := e.coord.Need(did)
 		root := cbor.ComputeCID(cbor.CodecDagCBOR, []byte("need-crash-stage-root"))
-		handled, err := stageNoteRepair(t, e.coord, did, rev, "chain_break", need.Token, root.String(),
-			noteTestRows(did, rev, "fresh", 0))
+		handled, err := stageNoteRepair(t, e.coord, noteRepairStage{
+			did: did, rev: rev, reason: "chain_break",
+			token: need.Token, chainDataCID: root.String(),
+			rows: noteTestRows(did, rev, "fresh", 0),
+		})
 		require.NoError(t, err)
 		require.True(t, handled)
 		require.Equal(t, PhaseStaged, e.coord.jobs[did].Phase)
@@ -310,8 +335,11 @@ func TestNoteDrivenCrashRecoveryStagingPublishAndCleared(t *testing.T) {
 		require.NoError(t, e.coord.RequireRepair(did, "chain_break", rev))
 		need, _ := e.coord.Need(did)
 		root := cbor.ComputeCID(cbor.CodecDagCBOR, []byte("need-crash-publish-root"))
-		handled, err := stageNoteRepair(t, e.coord, did, rev, "chain_break", need.Token, root.String(),
-			noteTestRows(did, rev, "fresh", 0))
+		handled, err := stageNoteRepair(t, e.coord, noteRepairStage{
+			did: did, rev: rev, reason: "chain_break",
+			token: need.Token, chainDataCID: root.String(),
+			rows: noteTestRows(did, rev, "fresh", 0),
+		})
 		require.NoError(t, err)
 		require.True(t, handled)
 		fault.armed.Store(true)
@@ -348,8 +376,11 @@ func TestNoteDrivenCrashRecoveryStagingPublishAndCleared(t *testing.T) {
 		require.NoError(t, e.coord.RequireRepair(did, "chain_break", rev))
 		need, _ := e.coord.Need(did)
 		root := cbor.ComputeCID(cbor.CodecDagCBOR, []byte("need-crash-cleared-root"))
-		handled, err := stageNoteRepair(t, e.coord, did, rev, "chain_break", need.Token, root.String(),
-			noteTestRows(did, rev, "fresh", 0))
+		handled, err := stageNoteRepair(t, e.coord, noteRepairStage{
+			did: did, rev: rev, reason: "chain_break",
+			token: need.Token, chainDataCID: root.String(),
+			rows: noteTestRows(did, rev, "fresh", 0),
+		})
 		require.NoError(t, err)
 		require.True(t, handled)
 		stop := startRepairWorker(t, e.coord)
@@ -373,7 +404,11 @@ func TestFetchWaitingOnBudgetDoesNotBlockLiveOrPublish(t *testing.T) {
 			c.Workers = 1
 		}})
 		const did1, did2 = "did:plc:needbudget1", "did:plc:needbudget2"
-		handled, err := stageNoteRepair(t, e.coord, did1, "3mmoojp7vgo2g", "chain_break", 0, "", noteTestRows(did1, "3mmoojp7vgo2g", "one", 0))
+		handled, err := stageNoteRepair(t, e.coord, noteRepairStage{
+			did: did1, rev: "3mmoojp7vgo2g", reason: "chain_break",
+			token: 0, chainDataCID: "",
+			rows: noteTestRows(did1, "3mmoojp7vgo2g", "one", 0),
+		})
 		require.NoError(t, err)
 		require.True(t, handled)
 		require.Equal(t, PhaseStaged, e.coord.jobs[did1].Phase)
@@ -384,7 +419,11 @@ func TestFetchWaitingOnBudgetDoesNotBlockLiveOrPublish(t *testing.T) {
 		}
 		waiting := make(chan result, 1)
 		go func() {
-			h, stageErr := stageNoteRepair(t, e.coord, did2, "3mmoojp7vgo2g", "chain_break", 0, "", noteTestRows(did2, "3mmoojp7vgo2g", "two", 0))
+			h, stageErr := stageNoteRepair(t, e.coord, noteRepairStage{
+				did: did2, rev: "3mmoojp7vgo2g", reason: "chain_break",
+				token: 0, chainDataCID: "",
+				rows: noteTestRows(did2, "3mmoojp7vgo2g", "two", 0),
+			})
 			waiting <- result{handled: h, err: stageErr}
 		}()
 		select {
@@ -433,14 +472,22 @@ func TestFetchWaitingOnBudgetDoesNotBlockLiveOrPublish(t *testing.T) {
 			c.Workers = 1
 		}})
 		const did1, did2 = "did:plc:needstage1", "did:plc:needstage2"
-		handled, err := stageNoteRepair(t, e.coord, did1, "3mmoojp7vgo2g", "chain_break", 0, "", rows1)
+		handled, err := stageNoteRepair(t, e.coord, noteRepairStage{
+			did: did1, rev: "3mmoojp7vgo2g", reason: "chain_break",
+			token: 0, chainDataCID: "",
+			rows: rows1,
+		})
 		require.NoError(t, err)
 		require.True(t, handled)
 		require.Equal(t, budget, e.coord.stageTotal)
 
 		doneStage := make(chan error, 1)
 		go func() {
-			_, stageErr := stageNoteRepair(t, e.coord, did2, "3mmoojp7vgo2g", "chain_break", 0, "", noteTestRows(did2, "3mmoojp7vgo2g", "two", 128))
+			_, stageErr := stageNoteRepair(t, e.coord, noteRepairStage{
+				did: did2, rev: "3mmoojp7vgo2g", reason: "chain_break",
+				token: 0, chainDataCID: "",
+				rows: noteTestRows(did2, "3mmoojp7vgo2g", "two", 128),
+			})
 			doneStage <- stageErr
 		}()
 		select {

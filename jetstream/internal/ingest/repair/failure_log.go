@@ -42,32 +42,35 @@ func (l *terminalFailureLog) log(did, code, msg string) {
 		return
 	}
 	key := did + "\x00" + code
-	now := l.now()
-	l.mu.Lock()
-	if last, ok := l.entries[key]; ok {
-		if now.Sub(last) < l.window {
-			l.mu.Unlock()
-			return
-		}
-		l.entries[key] = now
-		l.mu.Unlock()
-	} else {
-		if len(l.entries) >= l.maxKeys {
-			for k, t := range l.entries {
-				if now.Sub(t) >= l.window {
-					delete(l.entries, k)
-				}
-			}
-		}
-		if len(l.entries) >= l.maxKeys {
-			l.mu.Unlock()
-			return
-		}
-		l.entries[key] = now
-		l.mu.Unlock()
+	if !l.allowKey(key, l.now()) {
+		return
 	}
 	if len(msg) > 512 {
 		msg = msg[:512]
 	}
 	l.logger.Warn("repair job ended incomplete", "did", did, "code", code, "err", msg)
+}
+
+func (l *terminalFailureLog) allowKey(key string, now time.Time) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if last, ok := l.entries[key]; ok {
+		if now.Sub(last) < l.window {
+			return false
+		}
+		l.entries[key] = now
+		return true
+	}
+	if len(l.entries) >= l.maxKeys {
+		for k, t := range l.entries {
+			if now.Sub(t) >= l.window {
+				delete(l.entries, k)
+			}
+		}
+	}
+	if len(l.entries) >= l.maxKeys {
+		return false
+	}
+	l.entries[key] = now
+	return true
 }

@@ -1020,9 +1020,9 @@ func (r *Runtime) WaitSteadyState(ctx context.Context) error {
 }
 
 // hypercerts: newRepairFetchScheduler builds the steady-state repair fetch pool. Fetching
-// passes nil Collections so ProjectResyncRows only performs replacement-set
-// validation during fetch; staging re-projects retained ops under the current
-// policy collections.
+// passes nil Collections so the fetcher resolves the coordinator's active
+// collection policy at fetch time; staging re-projects retained ops under the
+// policy current at staging.
 func (r *Runtime) newRepairFetchScheduler() (*repair.FetchScheduler, error) {
 	if r.repair == nil || r.directory == nil || r.repairSyncClient == nil {
 		return nil, errors.New("runtime: repair fetch scheduler requires repair, identity directory, and sync client")

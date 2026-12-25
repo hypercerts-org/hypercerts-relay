@@ -206,6 +206,250 @@ func acStreamClientOverConn(t *testing.T, conn streaming.Conn, verifier *atmossy
 	return client
 }
 
+type acStreamItem struct {
+	batch []streaming.Event
+	err   error
+}
+
+func acStartStreamItems(ctx context.Context, client *streaming.Client, capacity int) <-chan acStreamItem {
+	items := make(chan acStreamItem, capacity)
+	go func() {
+		defer close(items)
+		for batch, iterErr := range client.Events(ctx) {
+			select {
+			case items <- acStreamItem{batch: batch, err: iterErr}:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	return items
+}
+
+func acDrainIdentitySeqs(t *testing.T, items <-chan acStreamItem, wantCount int, timeout time.Duration, endedMsg, timeoutMsg string) map[int64]bool {
+	t.Helper()
+	delivered := make(map[int64]bool, wantCount)
+	deadline := time.After(timeout)
+	for len(delivered) < wantCount {
+		select {
+		case item, ok := <-items:
+			require.True(t, ok, endedMsg)
+			if item.err != nil {
+				continue
+			}
+			for _, evt := range item.batch {
+				if evt.Identity != nil {
+					delivered[evt.Identity.Seq] = true
+				}
+			}
+		case <-deadline:
+			t.Fatalf(timeoutMsg, delivered)
+		}
+	}
+	return delivered
+}
+
+func acEventOperations(t *testing.T, evt streaming.Event) []streaming.Operation {
+	t.Helper()
+	var ops []streaming.Operation
+	for op, opErr := range evt.Operations() {
+		require.NoError(t, opErr)
+		ops = append(ops, op)
+	}
+	return ops
+}
+
+func acCollectCommitOps(t *testing.T, items <-chan acStreamItem, wantCommits int, timeout time.Duration) map[int64][]streaming.Operation {
+	t.Helper()
+	gotCommits := make(map[int64][]streaming.Operation)
+	deadline := time.After(timeout)
+	for len(gotCommits) < wantCommits {
+		select {
+		case item, ok := <-items:
+			require.True(t, ok, "stream ended before commits after the failed #sync were delivered")
+			if item.err != nil {
+				continue
+			}
+			for _, evt := range item.batch {
+				if evt.Commit == nil {
+					continue
+				}
+				gotCommits[evt.Commit.Seq] = acEventOperations(t, evt)
+			}
+		case <-deadline:
+			t.Fatalf("commits for the DID after the failed #sync were not delivered: %v", gotCommits)
+		}
+	}
+	return gotCommits
+}
+
+func acWaitForIdentitySeqOnItems(t *testing.T, items <-chan acStreamItem, sent int64, deadline <-chan time.Time, client *streaming.Client) {
+	t.Helper()
+	for {
+		select {
+		case item, ok := <-items:
+			require.True(t, ok, "stream ended before the post-release event")
+			if item.err != nil {
+				continue
+			}
+			for _, evt := range item.batch {
+				if evt.Identity != nil && evt.Identity.Seq == sent {
+					return
+				}
+			}
+		case <-deadline:
+			t.Fatalf("post-release event %d was not delivered (cursor=%d)", sent, client.Cursor())
+		}
+	}
+}
+
+func acAdvanceCursorPastBlockedSeq(t *testing.T, conn *memConn, items <-chan acStreamItem, client *streaming.Client, brokenSeq, afterSeq int64) {
+	t.Helper()
+	nextSeq := afterSeq
+	deadline := time.After(3 * time.Second)
+	for client.Cursor() < brokenSeq {
+		sent := nextSeq
+		nextSeq++
+		conn.frames <- encodeIdentityFrame(t, fmt.Sprintf("did:plc:atmosafter%d", sent), sent)
+		acWaitForIdentitySeqOnItems(t, items, sent, deadline, client)
+		if nextSeq > afterSeq+64 {
+			t.Fatalf("cursor did not pass blocked seq %d after %d post-release events", brokenSeq, nextSeq-afterSeq)
+		}
+	}
+}
+
+type acBrokenStorm struct {
+	state  *syncstate.PebbleStateStore
+	docs   map[atmos.DID]*identity.DIDDocument
+	frames [][]byte
+}
+
+func acBuildBrokenStorm(t *testing.T, key crypto.PrivateKey, count int) acBrokenStorm {
+	t.Helper()
+	state := syncstate.New(newTestStore(t))
+	stale := cbor.ComputeCID(cbor.CodecDagCBOR, []byte("stale-state"))
+	docs := make(map[atmos.DID]*identity.DIDDocument, count)
+	frames := make([][]byte, 0, count+1)
+	for i := range count {
+		did := atmos.DID(fmt.Sprintf("did:plc:atmosstorm%03d", i))
+		docs[did] = buildDIDDoc(did, key.PublicKey())
+		require.NoError(t, state.SaveChain(t.Context(), did, atmossync.ChainState{Rev: acRevOld, Data: stale}))
+		repo := newACRepo(t, did, key)
+		commit, _, _ := repo.commit(acRev1, acRec{"app.bsky.feed.post", fmt.Sprintf("rec%d", i)})
+		commit.Seq = int64(i + 1)
+		frames = append(frames, acCommitFrame(t, commit))
+	}
+	return acBrokenStorm{state: state, docs: docs, frames: frames}
+}
+
+func acHangingGetRepoServer(t *testing.T) (*httptest.Server, *atomic.Int64) {
+	t.Helper()
+	hang := make(chan struct{})
+	var calls atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/xrpc/com.atproto.sync.getRepo" {
+			http.NotFound(w, r)
+			return
+		}
+		calls.Add(1)
+		select {
+		case <-hang:
+		case <-r.Context().Done():
+		}
+	}))
+	t.Cleanup(func() {
+		close(hang)
+		srv.Close()
+	})
+	return srv, &calls
+}
+
+func acWaitForIdentity(ctx context.Context, client *streaming.Client, seq int64) bool {
+	for batch, iterErr := range client.Events(ctx) {
+		if iterErr != nil {
+			continue
+		}
+		for _, evt := range batch {
+			if evt.Identity != nil && evt.Identity.Seq == seq {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func acRunPolicyErrorStorm(t *testing.T, parallelism int) {
+	t.Helper()
+	const brokenCount = 300
+	key, err := crypto.GenerateP256()
+	require.NoError(t, err)
+	storm := acBuildBrokenStorm(t, key, brokenCount)
+	syncSrv, getRepoCalls := acHangingGetRepoServer(t)
+	syncClient := atmossync.NewClient(atmossync.Options{Client: &xrpc.Client{Host: syncSrv.URL}})
+
+	const identitySeq = int64(brokenCount + 1)
+	storm.frames = append(storm.frames, encodeIdentityFrame(t, "did:plc:atmoshealthy", identitySeq))
+	wsURL := acStreamEndpoint(t, storm.frames)
+
+	verifier, err := atmossync.NewVerifier(atmossync.VerifierOptions{
+		Directory:  &identity.Directory{Resolver: &stubResolver{docs: storm.docs}},
+		StateStore: storm.state,
+		Policy:     gt.Some(atmossync.PolicyError),
+		SyncClient: gt.Some(syncClient),
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = verifier.Close() })
+
+	client := acStreamClient(t, wsURL, verifier, syncClient, parallelism)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	start := time.Now()
+	gotIdentity := acWaitForIdentity(ctx, client, identitySeq)
+	elapsed := time.Since(start)
+	require.True(t, gotIdentity, "healthy event was not delivered behind the broken-repo storm")
+	require.Eventually(t, func() bool {
+		return verifier.Stats().ChainBreaks == brokenCount
+	}, 2*time.Second, 5*time.Millisecond, "all broken repos must be processed")
+	t.Logf("parallelism=%d healthy identity delivered after %s; chain_breaks=%d getRepo_calls=%d",
+		parallelism, elapsed.Round(time.Millisecond), verifier.Stats().ChainBreaks, getRepoCalls.Load())
+	require.Less(t, elapsed, 2*time.Second, "healthy event was stalled by the broken-repo storm")
+	require.EqualValues(t, 0, getRepoCalls.Load(), "PolicyError must never call getRepo")
+}
+
+func acAppendDeliveredCommit(t *testing.T, evt streaming.Event, delivered *[]int64, goodOps *[]streaming.Operation) {
+	t.Helper()
+	if evt.Commit == nil {
+		return
+	}
+	*delivered = append(*delivered, evt.Commit.Seq)
+	if evt.Commit.Seq == 2 {
+		*goodOps = append(*goodOps, acEventOperations(t, evt)...)
+	}
+}
+
+func acWaitForFirstCommitDelivery(t *testing.T, items <-chan acStreamItem, timeout time.Duration) ([]int64, []streaming.Operation) {
+	t.Helper()
+	delivered := make([]int64, 0, 2)
+	var goodOps []streaming.Operation
+	deadline := time.After(timeout)
+	for len(delivered) == 0 {
+		select {
+		case item, ok := <-items:
+			require.True(t, ok, "stream ended before the good commit was delivered")
+			if item.err != nil {
+				continue
+			}
+			for _, evt := range item.batch {
+				acAppendDeliveredCommit(t, evt, &delivered, &goodOps)
+			}
+		case <-deadline:
+			t.Fatal("good commit after the chain break was not delivered")
+		}
+	}
+	return delivered, goodOps
+}
+
 // TestAtmosContractPolicyErrorStormKeepsHealthyEventsFlowing pins the reason
 // the coordinator mode uses PolicyError: 300 distinct repos with broken chains
 // and a getRepo endpoint that never answers must not queue behind atmos's
@@ -221,84 +465,7 @@ func TestAtmosContractPolicyErrorStormKeepsHealthyEventsFlowing(t *testing.T) {
 		{name: "production", parallelism: DefaultVerifyParallelism},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			const brokenCount = 300
-			key, err := crypto.GenerateP256()
-			require.NoError(t, err)
-			state := syncstate.New(newTestStore(t))
-			stale := cbor.ComputeCID(cbor.CodecDagCBOR, []byte("stale-state"))
-			docs := make(map[atmos.DID]*identity.DIDDocument, brokenCount)
-
-			frames := make([][]byte, 0, brokenCount+1)
-			for i := range brokenCount {
-				did := atmos.DID(fmt.Sprintf("did:plc:atmosstorm%03d", i))
-				docs[did] = buildDIDDoc(did, key.PublicKey())
-				require.NoError(t, state.SaveChain(t.Context(), did, atmossync.ChainState{Rev: acRevOld, Data: stale}))
-				repo := newACRepo(t, did, key)
-				commit, _, _ := repo.commit(acRev1, acRec{"app.bsky.feed.post", fmt.Sprintf("rec%d", i)})
-				commit.Seq = int64(i + 1)
-				frames = append(frames, acCommitFrame(t, commit))
-			}
-
-			hang := make(chan struct{})
-			var getRepoCalls atomic.Int64
-			syncSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path == "/xrpc/com.atproto.sync.getRepo" {
-					getRepoCalls.Add(1)
-					select {
-					case <-hang:
-					case <-r.Context().Done():
-					}
-					return
-				}
-				http.NotFound(w, r)
-			}))
-			t.Cleanup(func() {
-				close(hang)
-				syncSrv.Close()
-			})
-			syncClient := atmossync.NewClient(atmossync.Options{Client: &xrpc.Client{Host: syncSrv.URL}})
-
-			const identitySeq = int64(brokenCount + 1)
-			frames = append(frames, encodeIdentityFrame(t, "did:plc:atmoshealthy", identitySeq))
-			wsURL := acStreamEndpoint(t, frames)
-
-			verifier, err := atmossync.NewVerifier(atmossync.VerifierOptions{
-				Directory:  &identity.Directory{Resolver: &stubResolver{docs: docs}},
-				StateStore: state,
-				Policy:     gt.Some(atmossync.PolicyError),
-				SyncClient: gt.Some(syncClient),
-			})
-			require.NoError(t, err)
-			t.Cleanup(func() { _ = verifier.Close() })
-
-			client := acStreamClient(t, wsURL, verifier, syncClient, tc.parallelism)
-			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-			defer cancel()
-
-			start := time.Now()
-			gotIdentity := false
-			for batch, iterErr := range client.Events(ctx) {
-				if iterErr != nil {
-					continue
-				}
-				for _, evt := range batch {
-					if evt.Identity != nil && evt.Identity.Seq == identitySeq {
-						gotIdentity = true
-					}
-				}
-				if gotIdentity {
-					break
-				}
-			}
-			elapsed := time.Since(start)
-			require.True(t, gotIdentity, "healthy event was not delivered behind the broken-repo storm")
-			require.Eventually(t, func() bool {
-				return verifier.Stats().ChainBreaks == brokenCount
-			}, 2*time.Second, 5*time.Millisecond, "all broken repos must be processed")
-			t.Logf("parallelism=%d healthy identity delivered after %s; chain_breaks=%d getRepo_calls=%d",
-				tc.parallelism, elapsed.Round(time.Millisecond), verifier.Stats().ChainBreaks, getRepoCalls.Load())
-			require.Less(t, elapsed, 2*time.Second, "healthy event was stalled by the broken-repo storm")
-			require.EqualValues(t, 0, getRepoCalls.Load(), "PolicyError must never call getRepo")
+			acRunPolicyErrorStorm(t, tc.parallelism)
 		})
 	}
 }
@@ -358,21 +525,7 @@ func TestAtmosContractOnVerificationFailureBlocksCursor(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 
-	type streamItem struct {
-		batch []streaming.Event
-		err   error
-	}
-	items := make(chan streamItem, 32)
-	go func() {
-		defer close(items)
-		for batch, iterErr := range client.Events(ctx) {
-			select {
-			case items <- streamItem{batch: batch, err: iterErr}:
-			case <-ctx.Done():
-				return
-			}
-		}
-	}()
+	items := acStartStreamItems(ctx, client, 32)
 
 	select {
 	case <-entered:
@@ -382,24 +535,9 @@ func TestAtmosContractOnVerificationFailureBlocksCursor(t *testing.T) {
 
 	// Healthy events for other DIDs must overtake the blocked event while its
 	// verify worker is parked in the hook.
-	delivered := make(map[int64]bool, healthyCount)
-	deliveryDeadline := time.After(3 * time.Second)
-	for len(delivered) < healthyCount {
-		select {
-		case item, ok := <-items:
-			require.True(t, ok, "stream ended before healthy events overtook the blocked hook")
-			if item.err != nil {
-				continue
-			}
-			for _, evt := range item.batch {
-				if evt.Identity != nil {
-					delivered[evt.Identity.Seq] = true
-				}
-			}
-		case <-deliveryDeadline:
-			t.Fatalf("healthy events did not overtake blocked hook; delivered=%v", delivered)
-		}
-	}
+	acDrainIdentitySeqs(t, items, healthyCount, 3*time.Second,
+		"stream ended before healthy events overtook the blocked hook",
+		"healthy events did not overtake blocked hook; delivered=%v")
 	require.Less(t, client.Cursor(), int64(broken.Seq),
 		"cursor passed the blocked event seq even though later DIDs overtook it")
 
@@ -417,33 +555,7 @@ func TestAtmosContractOnVerificationFailureBlocksCursor(t *testing.T) {
 	// post-release event can flush before the blocked event's result is
 	// collected. Keep sending healthy events with rising seqs and draining
 	// their deliveries until the cursor clears the previously blocked seq.
-	nextSeq := afterSeq
-	deadline := time.After(3 * time.Second)
-	for client.Cursor() < int64(broken.Seq) {
-		sent := nextSeq
-		nextSeq++
-		conn.frames <- encodeIdentityFrame(t, fmt.Sprintf("did:plc:atmosafter%d", sent), sent)
-		gotSent := false
-		for !gotSent {
-			select {
-			case item, ok := <-items:
-				require.True(t, ok, "stream ended before the post-release event")
-				if item.err != nil {
-					continue
-				}
-				for _, evt := range item.batch {
-					if evt.Identity != nil && evt.Identity.Seq == sent {
-						gotSent = true
-					}
-				}
-			case <-deadline:
-				t.Fatalf("post-release event %d was not delivered (cursor=%d)", sent, client.Cursor())
-			}
-		}
-		if nextSeq > afterSeq+64 {
-			t.Fatalf("cursor did not pass blocked seq %d after %d post-release events", broken.Seq, nextSeq-afterSeq)
-		}
-	}
+	acAdvanceCursorPastBlockedSeq(t, conn, items, client, int64(broken.Seq), afterSeq)
 	require.Eventually(t, func() bool {
 		return client.Cursor() >= int64(broken.Seq)
 	}, 2*time.Second, 5*time.Millisecond, "cursor did not advance past the event after the hook returned")
@@ -521,21 +633,7 @@ func TestAtmosContractSyncInterceptSkipsQueueAndBlocksCursor(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 
-	type streamItem struct {
-		batch []streaming.Event
-		err   error
-	}
-	items := make(chan streamItem, 32)
-	go func() {
-		defer close(items)
-		for batch, iterErr := range client.Events(ctx) {
-			select {
-			case items <- streamItem{batch: batch, err: iterErr}:
-			case <-ctx.Done():
-				return
-			}
-		}
-	}()
+	items := acStartStreamItems(ctx, client, 32)
 
 	select {
 	case <-entered:
@@ -543,24 +641,9 @@ func TestAtmosContractSyncInterceptSkipsQueueAndBlocksCursor(t *testing.T) {
 		t.Fatal("getRepo interception was never reached for #sync")
 	}
 
-	deliveredIdentities := make(map[int64]bool, healthyCount)
-	deliveryDeadline := time.After(3 * time.Second)
-	for len(deliveredIdentities) < healthyCount {
-		select {
-		case item, ok := <-items:
-			require.True(t, ok, "stream ended before healthy events overtook the blocked #sync")
-			if item.err != nil {
-				continue
-			}
-			for _, evt := range item.batch {
-				if evt.Identity != nil {
-					deliveredIdentities[evt.Identity.Seq] = true
-				}
-			}
-		case <-deliveryDeadline:
-			t.Fatalf("healthy events did not overtake blocked #sync; delivered=%v", deliveredIdentities)
-		}
-	}
+	acDrainIdentitySeqs(t, items, healthyCount, 3*time.Second,
+		"stream ended before healthy events overtook the blocked #sync",
+		"healthy events did not overtake blocked #sync; delivered=%v")
 	require.Less(t, client.Cursor(), int64(1),
 		"cursor passed the blocked #sync seq even though later DIDs were delivered")
 	require.EqualValues(t, 1, interceptCalls.Load(), "interception must run exactly once")
@@ -568,30 +651,7 @@ func TestAtmosContractSyncInterceptSkipsQueueAndBlocksCursor(t *testing.T) {
 
 	close(release)
 
-	gotCommits := make(map[int64][]streaming.Operation)
-	deadline := time.After(3 * time.Second)
-	for len(gotCommits) < 2 {
-		select {
-		case item, ok := <-items:
-			require.True(t, ok, "stream ended before commits after the failed #sync were delivered")
-			if item.err != nil {
-				continue
-			}
-			for _, evt := range item.batch {
-				if evt.Commit == nil {
-					continue
-				}
-				var ops []streaming.Operation
-				for op, opErr := range evt.Operations() {
-					require.NoError(t, opErr)
-					ops = append(ops, op)
-				}
-				gotCommits[evt.Commit.Seq] = ops
-			}
-		case <-deadline:
-			t.Fatalf("commits for the DID after the failed #sync were not delivered: %v", gotCommits)
-		}
-	}
+	gotCommits := acCollectCommitOps(t, items, 2, 3*time.Second)
 	require.Len(t, gotCommits[6], 1)
 	require.Equal(t, "rec1", string(gotCommits[6][0].RKey))
 	require.Len(t, gotCommits[7], 1)
@@ -847,48 +907,8 @@ func TestAtmosContractNextGoodCommitAfterChainBreakDelivered(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 
-	delivered := make([]int64, 0, 2)
-	var goodOps []streaming.Operation
-	type streamItem struct {
-		batch []streaming.Event
-		err   error
-	}
-	items := make(chan streamItem, 16)
-	go func() {
-		defer close(items)
-		for batch, iterErr := range client.Events(ctx) {
-			select {
-			case items <- streamItem{batch: batch, err: iterErr}:
-			case <-ctx.Done():
-				return
-			}
-		}
-	}()
-
-	deadline := time.After(4 * time.Second)
-	for len(delivered) == 0 {
-		select {
-		case item, ok := <-items:
-			require.True(t, ok, "stream ended before the good commit was delivered")
-			if item.err != nil {
-				continue
-			}
-			for _, evt := range item.batch {
-				if evt.Commit == nil {
-					continue
-				}
-				delivered = append(delivered, evt.Commit.Seq)
-				if evt.Commit.Seq == 2 {
-					for op, opErr := range evt.Operations() {
-						require.NoError(t, opErr)
-						goodOps = append(goodOps, op)
-					}
-				}
-			}
-		case <-deadline:
-			t.Fatal("good commit after the chain break was not delivered")
-		}
-	}
+	items := acStartStreamItems(ctx, client, 16)
+	delivered, goodOps := acWaitForFirstCommitDelivery(t, items, 4*time.Second)
 	require.Equal(t, []int64{2}, delivered, "only the post-break good commit may be delivered")
 	require.Len(t, goodOps, 1)
 	require.Equal(t, streaming.ActionCreate, goodOps[0].Action)

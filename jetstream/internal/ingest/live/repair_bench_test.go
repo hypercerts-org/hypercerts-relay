@@ -49,65 +49,63 @@ func buildCommitTB(tb testing.TB, did, rev string, recs ...struct{ Coll, Rkey st
 	}
 }
 
-// BenchmarkResyncProjection measures only selected-row projection vs legacy
-// all-op conversion for one synthetic event. It excludes stage fsync/chunk
-// publication/inbox drain and atmos's per-worker full-repo materialization.
-func BenchmarkResyncProjection(b *testing.B) {
+func benchmarkResyncRecs() []struct{ Coll, Rkey string } {
 	recs := make([]struct{ Coll, Rkey string }, 0, 400)
 	for i := 0; i < 200; i++ {
 		suffix := string(rune('a'+i%26)) + string(rune('0'+i/26))
 		recs = append(recs, struct{ Coll, Rkey string }{"app.bsky.feed.post", "sel" + suffix})
 		recs = append(recs, struct{ Coll, Rkey string }{"app.bsky.feed.like", "unsel" + suffix})
 	}
-	evt := buildCommitTB(b, "did:plc:benchresync", "3mmoojp7vgo2g", recs...)
+	return recs
+}
+
+func benchResyncLegacyConvertAll(b *testing.B, evt streaming.Event) {
+	b.Helper()
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		rows, err := ConvertEvent(evt, testWitnessedAt)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if len(rows) != 400 {
+			b.Fatalf("got %d rows", len(rows))
+		}
+	}
+}
+
+func benchResyncSelectedOnly(b *testing.B, evt streaming.Event, collections []string, marker []byte) {
+	b.Helper()
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		count := 0
+		_, err := repair.ProjectResyncRows(resyncProjectionOps(evt), repair.ResyncProjectionConfig{
+			DID: evt.Sync.DID, Rev: evt.Sync.Rev, Seq: evt.Seq,
+			WitnessedAt: testWitnessedAt, Collections: collections, MarkerPayload: marker,
+		}, func(segment.Event) error {
+			count++
+			return nil
+		})
+		if err != nil {
+			b.Fatal(err)
+		}
+		if count != 200 {
+			b.Fatalf("got %d selected rows", count)
+		}
+	}
+}
+
+// BenchmarkResyncProjection measures only selected-row projection vs legacy
+// all-op conversion for one synthetic event. It excludes stage fsync/chunk
+// publication/inbox drain and atmos's per-worker full-repo materialization.
+func BenchmarkResyncProjection(b *testing.B) {
+	evt := buildCommitTB(b, "did:plc:benchresync", "3mmoojp7vgo2g", benchmarkResyncRecs()...)
 	marker, err := (&comatproto.SyncSubscribeRepos_Sync{DID: evt.Sync.DID, Rev: evt.Sync.Rev, Time: evt.Sync.Time}).MarshalCBOR()
 	require.NoError(b, err)
 	collections := []string{"app.bsky.feed.post"}
 	b.Run("legacy-convert-all-ops", func(b *testing.B) {
-		b.ReportAllocs()
-		for i := 0; i < b.N; i++ {
-			rows, err := ConvertEvent(evt, testWitnessedAt)
-			if err != nil {
-				b.Fatal(err)
-			}
-			if len(rows) != 400 {
-				b.Fatalf("got %d rows", len(rows))
-			}
-		}
+		benchResyncLegacyConvertAll(b, evt)
 	})
 	b.Run("repair-selected-only", func(b *testing.B) {
-		b.ReportAllocs()
-		for i := 0; i < b.N; i++ {
-			count := 0
-			ops := func(yield func(repair.ResyncOp, error) bool) {
-				for op, opErr := range evt.Operations() {
-					if opErr != nil {
-						if !yield(repair.ResyncOp{}, opErr) {
-							return
-						}
-						continue
-					}
-					if !yield(repair.ResyncOp{
-						Action: op.Action, Collection: op.Collection, RKey: op.RKey,
-						Repo: op.Repo, Rev: op.Rev, CID: op.CID, BlockData: op.BlockData(),
-					}, nil) {
-						return
-					}
-				}
-			}
-			_, err := repair.ProjectResyncRows(ops, repair.ResyncProjectionConfig{
-				DID: evt.Sync.DID, Rev: evt.Sync.Rev, Seq: evt.Seq,
-				WitnessedAt: testWitnessedAt, Collections: collections, MarkerPayload: marker,
-			}, func(segment.Event) error {
-				count++
-				return nil
-			})
-			if err != nil {
-				b.Fatal(err)
-			}
-			if count != 200 {
-				b.Fatalf("got %d selected rows", count)
-			}
-		}
+		benchResyncSelectedOnly(b, evt, collections, marker)
 	})
 }

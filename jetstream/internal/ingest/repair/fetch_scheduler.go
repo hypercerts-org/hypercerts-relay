@@ -530,24 +530,69 @@ func (s *FetchScheduler) fetchCooldownUntil(did string, now time.Time) (time.Tim
 	return until, true
 }
 
-func (s *FetchScheduler) runJob(ctx context.Context, job fetchJob, results chan<- fetchResult) {
-	if ctx.Err() != nil {
-		results <- fetchResult{did: job.need.DID}
-		return
+func (s *FetchScheduler) recordFetchAttempt(job fetchJob, results chan<- fetchResult) bool {
+	if s.cfg.UnlimitedResyncs {
+		return true
 	}
-	if !s.cfg.UnlimitedResyncs {
-		if err := s.cfg.Needs.RecordFetchAttempt(job.need.DID, s.cfg.Now()); err != nil {
-			results <- fetchResult{did: job.need.DID, updateErr: err}
-			return
+	if err := s.cfg.Needs.RecordFetchAttempt(job.need.DID, s.cfg.Now()); err != nil {
+		results <- fetchResult{did: job.need.DID, updateErr: err}
+		return false
+	}
+	return true
+}
+
+func isCurrentRepoNotFound(job fetchJob, need *Need, code string) bool {
+	return code == "repo_not_found" && need.Token == job.need.Token
+}
+
+func (s *FetchScheduler) applyFetchFailureSchedule(job fetchJob, need *Need, outcome FetchOutcome, code string, now time.Time) fetchScheduleDecision {
+	need.UpdatedAt = now
+	need.LastError = code
+	if isCurrentRepoNotFound(job, need, code) {
+		need.HardFailures++
+		if need.HardFailures >= FetchHardFailureAbandonLimit {
+			return fetchScheduleAbandon
 		}
+	} else {
+		// A booking changed the note during the fetch, or this is a
+		// non-permanent failure: never carry an old abandon streak
+		// into the new/changed obligation.
+		need.HardFailures = 0
 	}
-	outcome, fetchErr := s.cfg.Fetcher.Fetch(ctx, job.need, job.token)
-	if ctx.Err() != nil {
-		// Shutdown cancellation is not a fetch failure; leave the note as-is
-		// for the restarted process.
-		results <- fetchResult{did: job.need.DID}
-		return
+	need.Attempts++
+	delay := outcome.FixedDelay
+	if delay <= 0 {
+		delay = s.backoffDelay(need.Attempts)
 	}
+	if !s.cfg.UnlimitedResyncs && delay < s.cfg.ResyncInterval {
+		delay = s.cfg.ResyncInterval
+	}
+	need.NextAttemptAt = now.Add(delay)
+	return fetchScheduleApply
+}
+
+func (s *FetchScheduler) applyFetchSuccessSchedule(job fetchJob, need *Need, now time.Time) fetchScheduleDecision {
+	// A fetch can stage/publish inline and fail the job, which schedules
+	// the note (for example stage_oversize -> 6h hard delay) while the
+	// fetch still returns success. Do not overwrite a schedule that a
+	// failure path set for this attempt. A concurrent booking bumps the
+	// token/revs but leaves scheduling to this success path.
+	if need.Token != job.need.Token || need.LastError != job.need.LastError || !need.NextAttemptAt.Equal(job.need.NextAttemptAt) {
+		return fetchScheduleLeave
+	}
+	need.UpdatedAt = now
+	need.Attempts = 0
+	need.HardFailures = 0
+	need.LastError = ""
+	if !s.cfg.UnlimitedResyncs {
+		need.NextAttemptAt = now.Add(s.cfg.ResyncInterval)
+	} else {
+		need.NextAttemptAt = now
+	}
+	return fetchScheduleApply
+}
+
+func (s *FetchScheduler) finishFetchJob(job fetchJob, outcome FetchOutcome, fetchErr error) fetchResult {
 	now := s.cfg.Now()
 	code := outcome.Code
 	if fetchErr != nil && code == "" {
@@ -555,48 +600,9 @@ func (s *FetchScheduler) runJob(ctx context.Context, job fetchJob, results chan<
 	}
 	updated, ok, abandoned, updateErr := s.cfg.Needs.applyFetchSchedule(job.need.DID, func(need *Need) fetchScheduleDecision {
 		if fetchErr != nil {
-			need.UpdatedAt = now
-			need.LastError = code
-			if code == "repo_not_found" && need.Token == job.need.Token {
-				need.HardFailures++
-				if need.HardFailures >= FetchHardFailureAbandonLimit {
-					return fetchScheduleAbandon
-				}
-			} else {
-				// A booking changed the note during the fetch, or this is a
-				// non-permanent failure: never carry an old abandon streak
-				// into the new/changed obligation.
-				need.HardFailures = 0
-			}
-			need.Attempts++
-			delay := outcome.FixedDelay
-			if delay <= 0 {
-				delay = s.backoffDelay(need.Attempts)
-			}
-			if !s.cfg.UnlimitedResyncs && delay < s.cfg.ResyncInterval {
-				delay = s.cfg.ResyncInterval
-			}
-			need.NextAttemptAt = now.Add(delay)
-			return fetchScheduleApply
+			return s.applyFetchFailureSchedule(job, need, outcome, code, now)
 		}
-		// A fetch can stage/publish inline and fail the job, which schedules
-		// the note (for example stage_oversize -> 6h hard delay) while the
-		// fetch still returns success. Do not overwrite a schedule that a
-		// failure path set for this attempt. A concurrent booking bumps the
-		// token/revs but leaves scheduling to this success path.
-		if need.Token != job.need.Token || need.LastError != job.need.LastError || !need.NextAttemptAt.Equal(job.need.NextAttemptAt) {
-			return fetchScheduleLeave
-		}
-		need.UpdatedAt = now
-		need.Attempts = 0
-		need.HardFailures = 0
-		need.LastError = ""
-		if !s.cfg.UnlimitedResyncs {
-			need.NextAttemptAt = now.Add(s.cfg.ResyncInterval)
-		} else {
-			need.NextAttemptAt = now
-		}
-		return fetchScheduleApply
+		return s.applyFetchSuccessSchedule(job, need, now)
 	})
 	if abandoned {
 		s.cfg.Logger.Warn("repair: abandoned durable repair note after repeated permanent fetch failures",
@@ -606,5 +612,23 @@ func (s *FetchScheduler) runJob(ctx context.Context, job fetchJob, results chan<
 	if ok && updated != nil {
 		res.updated = updated
 	}
-	results <- res
+	return res
+}
+
+func (s *FetchScheduler) runJob(ctx context.Context, job fetchJob, results chan<- fetchResult) {
+	if ctx.Err() != nil {
+		results <- fetchResult{did: job.need.DID}
+		return
+	}
+	if !s.recordFetchAttempt(job, results) {
+		return
+	}
+	outcome, fetchErr := s.cfg.Fetcher.Fetch(ctx, job.need, job.token)
+	if ctx.Err() != nil {
+		// Shutdown cancellation is not a fetch failure; leave the note as-is
+		// for the restarted process.
+		results <- fetchResult{did: job.need.DID}
+		return
+	}
+	results <- s.finishFetchJob(job, outcome, fetchErr)
 }

@@ -293,15 +293,7 @@ type Coordinator struct {
 	drainBatches     atomic.Int64
 }
 
-// Open validates cfg, creates repair storage roots, and recovers durable
-// jobs/gates/inboxes before returning.
-func Open(cfg Config) (*Coordinator, error) {
-	if cfg.Store == nil {
-		return nil, errors.New("repair: Store is required")
-	}
-	if cfg.DataDir == "" {
-		return nil, errors.New("repair: DataDir is required")
-	}
+func applyOpenDefaults(cfg *Config) {
 	if cfg.FS == nil {
 		cfg.FS = vfs.Default
 	}
@@ -341,6 +333,18 @@ func Open(cfg Config) (*Coordinator, error) {
 	if cfg.StaleAfter <= 0 {
 		cfg.StaleAfter = 10 * time.Minute
 	}
+}
+
+// Open validates cfg, creates repair storage roots, and recovers durable
+// jobs/gates/inboxes before returning.
+func Open(cfg Config) (*Coordinator, error) {
+	if cfg.Store == nil {
+		return nil, errors.New("repair: Store is required")
+	}
+	if cfg.DataDir == "" {
+		return nil, errors.New("repair: DataDir is required")
+	}
+	applyOpenDefaults(&cfg)
 	needs, err := OpenNeedStore(cfg.Store, cfg.Now)
 	if err != nil {
 		return nil, err
@@ -703,6 +707,40 @@ func (c *Coordinator) cleanupOrphansLocked() {
 	c.pruneBlobDir(c.inboxDir(), "inbox/", keep)
 }
 
+func isTempBlobPath(name, rel string) bool {
+	return strings.Contains(name, ".tmp.") || strings.HasSuffix(rel, ".tmp")
+}
+
+func (c *Coordinator) pruneBlobFile(full, name, rel string, keep map[string]struct{}) {
+	if isTempBlobPath(name, rel) {
+		_ = removePath(c.fs, full)
+		return
+	}
+	if _, ok := keep[rel]; !ok {
+		_ = removePath(c.fs, full)
+	}
+}
+
+func (c *Coordinator) pruneNestedBlobDir(full, name, relPrefix string, keep map[string]struct{}) {
+	sub, err := c.fs.List(full)
+	if err != nil {
+		return
+	}
+	for _, subName := range sub {
+		subFull := c.fs.PathJoin(full, subName)
+		subInfo, err := c.fs.Stat(subFull)
+		if err != nil || subInfo.IsDir() {
+			continue
+		}
+		rel := relPrefix + name + "/" + subName
+		c.pruneBlobFile(subFull, subName, rel, keep)
+	}
+	if remaining, err := c.fs.List(full); err == nil && len(remaining) == 0 && relPrefix == "inbox/" {
+		_ = c.fs.Remove(full)
+		_ = syncParent(c.fs, full)
+	}
+}
+
 func (c *Coordinator) pruneBlobDir(dir, relPrefix string, keep map[string]struct{}) {
 	entries, err := c.fs.List(dir)
 	if err != nil {
@@ -715,39 +753,10 @@ func (c *Coordinator) pruneBlobDir(dir, relPrefix string, keep map[string]struct
 			continue
 		}
 		if info.IsDir() {
-			sub, err := c.fs.List(full)
-			if err != nil {
-				continue
-			}
-			for _, subName := range sub {
-				subFull := c.fs.PathJoin(full, subName)
-				subInfo, err := c.fs.Stat(subFull)
-				if err != nil || subInfo.IsDir() {
-					continue
-				}
-				rel := relPrefix + name + "/" + subName
-				if strings.Contains(subName, ".tmp.") || strings.HasSuffix(rel, ".tmp") {
-					_ = removePath(c.fs, subFull)
-					continue
-				}
-				if _, ok := keep[rel]; !ok {
-					_ = removePath(c.fs, subFull)
-				}
-			}
-			if remaining, err := c.fs.List(full); err == nil && len(remaining) == 0 && relPrefix == "inbox/" {
-				_ = c.fs.Remove(full)
-				_ = syncParent(c.fs, full)
-			}
+			c.pruneNestedBlobDir(full, name, relPrefix, keep)
 			continue
 		}
-		rel := relPrefix + name
-		if strings.Contains(name, ".tmp.") || strings.HasSuffix(rel, ".tmp") {
-			_ = removePath(c.fs, full)
-			continue
-		}
-		if _, ok := keep[rel]; !ok {
-			_ = removePath(c.fs, full)
-		}
+		c.pruneBlobFile(full, name, relPrefix+name, keep)
 	}
 }
 
@@ -935,6 +944,22 @@ func (c *Coordinator) lease(ctx context.Context) (policygate.Lease, selection.Po
 		return policygate.Lease{}, c.cfg.Policy.Current(), nil
 	}
 	return policygate.Lease{}, selection.Policy{}, errors.New("repair: collection policy unavailable")
+}
+
+// capturePolicy returns the coordinator's active collection policy, or ok=false
+// when it was opened without a policy manager or gate (validation-only tests).
+func (c *Coordinator) capturePolicy(ctx context.Context) (selection.Policy, bool, error) {
+	if gate := c.policyGate(); gate != nil && gate.HasPolicy() {
+		lease, err := gate.Lease(ctx)
+		if err != nil {
+			return selection.Policy{}, false, err
+		}
+		return lease.Policy(), true, nil
+	}
+	if c.cfg.Policy != nil {
+		return c.cfg.Policy.Current(), true, nil
+	}
+	return selection.Policy{}, false, nil
 }
 
 func (c *Coordinator) withPolicyCommit(ctx context.Context, lease policygate.Lease, captured selection.Policy, fn func(selection.Policy) error) error {
@@ -1198,6 +1223,157 @@ func (c *Coordinator) releaseNewGate(did string, gen uint64) {
 	c.notifyFetchGateChange()
 }
 
+func (c *Coordinator) waitStageAttemptSlot(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return c.waitStageBudget(ctx)
+}
+
+func (c *Coordinator) stageAttemptLease(ctx context.Context) (policygate.Lease, selection.Policy, error) {
+	lease, policy, err := c.lease(ctx)
+	if err != nil {
+		return policygate.Lease{}, selection.Policy{}, err
+	}
+	if policy.Revision == 0 {
+		return policygate.Lease{}, selection.Policy{}, errors.New("repair: collection policy revision is zero")
+	}
+	return lease, policy, nil
+}
+
+func (c *Coordinator) waitStageBudgetFull(ctx context.Context, did string, gen uint64, seenTotal int64) error {
+	c.mu.Lock()
+	if c.pendingGates[did] != gen {
+		c.mu.Unlock()
+		return errors.New("repair: pending gate reservation lost")
+	}
+	if c.stageTotal != seenTotal {
+		// The budget changed while this attempt was running; retry
+		// immediately against the new remaining capacity.
+		c.mu.Unlock()
+		return nil
+	}
+	// Part of the budget may be free but not enough for this replacement.
+	// Wait for a durable stage change instead of re-projecting and rewriting
+	// the temp blob in a hot loop.
+	ch := c.watchLocked("")
+	c.mu.Unlock()
+	c.cfg.Metrics.inc(c.cfg.Metrics.BackpressureEvents)
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-ch:
+		return nil
+	}
+}
+
+func (c *Coordinator) stageOversizeJob(req ResyncRequest, gen uint64, policy selection.Policy) error {
+	now := c.now()
+	job := &Job{
+		Version: jobSchemaVer, DID: req.DID, Generation: gen,
+		Phase: PhaseIncomplete, Source: req.Source, Reason: req.Reason,
+		Host: req.Host, PDS: req.PDS, PolicyRevision: policy.Revision,
+		Collections: slices.Clone(policy.Collections),
+		SnapshotRev: req.Rev, SnapshotData: req.ChainDataCID,
+		WitnessedAt: req.WitnessedAt, NoteToken: req.NoteToken,
+		FailureCode: "stage_oversize", FailureMessage: "selected replacement exceeds repair stage byte budget",
+		CreatedAt: now, UpdatedAt: now, CompletedAt: now,
+	}
+	c.mu.Lock()
+	c.ensureFailureNoteLocked(job, "stage_oversize")
+	c.logTerminalFailure(job.DID, "stage_oversize", job.FailureMessage)
+	if err := c.putJobLocked(job); err != nil {
+		c.mu.Unlock()
+		return err
+	}
+	c.releasePendingGateLocked(req.DID, gen)
+	c.cfg.Metrics.failed("stage_oversize")
+	c.broadcastLocked(req.DID)
+	c.mu.Unlock()
+	return nil
+}
+
+func (c *Coordinator) buildStagedResyncJob(ctx context.Context, req ResyncRequest, gen uint64, policy selection.Policy, now time.Time, rel string, info blobInfo) *Job {
+	job := &Job{
+		Version: jobSchemaVer, DID: req.DID, Generation: gen,
+		Phase: PhaseStaged, Source: req.Source, Reason: req.Reason,
+		Host: req.Host, PDS: req.PDS, PolicyRevision: policy.Revision,
+		Collections: slices.Clone(policy.Collections),
+		SnapshotRev: req.Rev, SnapshotData: req.ChainDataCID,
+		MarkerPayload: append([]byte(nil), req.EnvelopePayload...),
+		NoteToken:     req.NoteToken,
+		MarkerCursor:  req.MarkerCursor,
+		WitnessedAt:   req.WitnessedAt,
+		StagePath:     rel, StageSHA256: info.SHA256, StageBytes: info.Bytes,
+		RowCount: info.Rows, UnblockChain: req.UnblockChain,
+		CreatedAt: now, UpdatedAt: now,
+	}
+	if job.SnapshotData == "" && c.cfg.SyncStateStore != nil {
+		job.SnapshotData = captureChainData(ctx, c.cfg.SyncStateStore, req.DID, req.Rev)
+	}
+	return job
+}
+
+func (c *Coordinator) commitStagedResyncJob(ctx context.Context, lease policygate.Lease, policy selection.Policy, did string, gen uint64, job *Job) error {
+	return c.withPolicyCommit(ctx, lease, policy, func(selection.Policy) error {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if c.pendingGates[did] != gen {
+			return errors.New("repair: pending gate reservation lost")
+		}
+		if err := c.putJobLocked(job); err != nil {
+			return err
+		}
+		c.releasePendingGateLocked(did, gen)
+		c.broadcastLocked(did)
+		return nil
+	})
+}
+
+func (c *Coordinator) stageNewResyncJobAttempt(ctx context.Context, req ResyncRequest, gen uint64) (bool, error) {
+	if err := c.waitStageAttemptSlot(ctx); err != nil {
+		return false, err
+	}
+	c.stageMu.Lock()
+	lease, policy, err := c.stageAttemptLease(ctx)
+	if err != nil {
+		c.stageMu.Unlock()
+		return false, err
+	}
+	c.mu.Lock()
+	seenTotal := c.stageTotal
+	remaining := c.cfg.MaxStageBytes - seenTotal
+	c.mu.Unlock()
+	rel, info, oversize, budgetFull, err := c.stageResyncBlob(ctx, req.DID, gen, policy.Collections, req.Iterate, remaining)
+	if err != nil {
+		c.stageMu.Unlock()
+		return false, err
+	}
+	if budgetFull {
+		c.stageMu.Unlock()
+		return false, c.waitStageBudgetFull(ctx, req.DID, gen, seenTotal)
+	}
+	if oversize {
+		c.stageMu.Unlock()
+		if err := c.stageOversizeJob(req, gen, policy); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+	job := c.buildStagedResyncJob(ctx, req, gen, policy, c.now(), rel, info)
+	err = c.commitStagedResyncJob(ctx, lease, policy, req.DID, gen, job)
+	c.stageMu.Unlock()
+	if errors.Is(err, policygate.ErrPolicyChanged) {
+		_ = removePath(c.fs, c.absPath(rel))
+		return false, nil
+	}
+	if err != nil {
+		_ = removePath(c.fs, c.absPath(rel))
+		return false, err
+	}
+	return true, nil
+}
+
 func (c *Coordinator) stageNewResyncJob(ctx context.Context, req ResyncRequest, gen uint64) (bool, bool, error) {
 	released := false
 	release := func() {
@@ -1207,135 +1383,15 @@ func (c *Coordinator) stageNewResyncJob(ctx context.Context, req ResyncRequest, 
 		}
 	}
 	for {
-		if err := ctx.Err(); err != nil {
-			release()
-			return false, false, err
-		}
-		if err := c.waitStageBudget(ctx); err != nil {
-			release()
-			return false, false, err
-		}
-		c.stageMu.Lock()
-		lease, policy, err := c.lease(ctx)
+		done, err := c.stageNewResyncJobAttempt(ctx, req, gen)
 		if err != nil {
-			c.stageMu.Unlock()
 			release()
 			return false, false, err
 		}
-		if policy.Revision == 0 {
-			c.stageMu.Unlock()
-			release()
-			return false, false, errors.New("repair: collection policy revision is zero")
-		}
-		c.mu.Lock()
-		seenTotal := c.stageTotal
-		remaining := c.cfg.MaxStageBytes - seenTotal
-		c.mu.Unlock()
-		rel, info, oversize, budgetFull, err := c.stageResyncBlob(ctx, req.DID, gen, policy.Collections, req.Iterate, remaining)
-		if err != nil {
-			c.stageMu.Unlock()
-			release()
-			return false, false, err
-		}
-		if budgetFull {
-			c.stageMu.Unlock()
-			c.mu.Lock()
-			if c.pendingGates[req.DID] != gen {
-				c.mu.Unlock()
-				release()
-				return false, false, errors.New("repair: pending gate reservation lost")
-			}
-			if c.stageTotal != seenTotal {
-				// The budget changed while this attempt was running; retry
-				// immediately against the new remaining capacity.
-				c.mu.Unlock()
-				continue
-			}
-			// Part of the budget may be free but not enough for this
-			// replacement. Wait for a durable stage change instead of
-			// re-projecting and rewriting the temp blob in a hot loop.
-			ch := c.watchLocked("")
-			c.mu.Unlock()
-			c.cfg.Metrics.inc(c.cfg.Metrics.BackpressureEvents)
-			select {
-			case <-ctx.Done():
-				release()
-				return false, false, ctx.Err()
-			case <-ch:
-			}
-			continue
-		}
-		if oversize {
-			c.stageMu.Unlock()
-			now := c.now()
-			job := &Job{
-				Version: jobSchemaVer, DID: req.DID, Generation: gen,
-				Phase: PhaseIncomplete, Source: req.Source, Reason: req.Reason,
-				Host: req.Host, PDS: req.PDS, PolicyRevision: policy.Revision,
-				Collections: slices.Clone(policy.Collections),
-				SnapshotRev: req.Rev, SnapshotData: req.ChainDataCID,
-				WitnessedAt: req.WitnessedAt, NoteToken: req.NoteToken,
-				FailureCode: "stage_oversize", FailureMessage: "selected replacement exceeds repair stage byte budget",
-				CreatedAt: now, UpdatedAt: now, CompletedAt: now,
-			}
-			c.mu.Lock()
-			c.ensureFailureNoteLocked(job, "stage_oversize")
-			c.logTerminalFailure(job.DID, "stage_oversize", job.FailureMessage)
-			if err := c.putJobLocked(job); err != nil {
-				c.mu.Unlock()
-				release()
-				return false, false, err
-			}
-			c.releasePendingGateLocked(req.DID, gen)
+		if done {
 			released = true
-			c.cfg.Metrics.failed("stage_oversize")
-			c.broadcastLocked(req.DID)
-			c.mu.Unlock()
 			return true, false, nil
 		}
-		now := c.now()
-		job := &Job{
-			Version: jobSchemaVer, DID: req.DID, Generation: gen,
-			Phase: PhaseStaged, Source: req.Source, Reason: req.Reason,
-			Host: req.Host, PDS: req.PDS, PolicyRevision: policy.Revision,
-			Collections: slices.Clone(policy.Collections),
-			SnapshotRev: req.Rev, SnapshotData: req.ChainDataCID,
-			MarkerPayload: append([]byte(nil), req.EnvelopePayload...),
-			NoteToken:     req.NoteToken,
-			MarkerCursor:  req.MarkerCursor,
-			WitnessedAt:   req.WitnessedAt,
-			StagePath:     rel, StageSHA256: info.SHA256, StageBytes: info.Bytes,
-			RowCount: info.Rows, UnblockChain: req.UnblockChain,
-			CreatedAt: now, UpdatedAt: now,
-		}
-		if job.SnapshotData == "" && c.cfg.SyncStateStore != nil {
-			job.SnapshotData = captureChainData(ctx, c.cfg.SyncStateStore, req.DID, req.Rev)
-		}
-		err = c.withPolicyCommit(ctx, lease, policy, func(selection.Policy) error {
-			c.mu.Lock()
-			defer c.mu.Unlock()
-			if c.pendingGates[req.DID] != gen {
-				return errors.New("repair: pending gate reservation lost")
-			}
-			if err := c.putJobLocked(job); err != nil {
-				return err
-			}
-			c.releasePendingGateLocked(req.DID, gen)
-			c.broadcastLocked(req.DID)
-			return nil
-		})
-		c.stageMu.Unlock()
-		if errors.Is(err, policygate.ErrPolicyChanged) {
-			_ = removePath(c.fs, c.absPath(rel))
-			continue
-		}
-		if err != nil {
-			_ = removePath(c.fs, c.absPath(rel))
-			release()
-			return false, false, err
-		}
-		released = true
-		return true, false, nil
 	}
 }
 
@@ -1892,6 +1948,51 @@ func (c *Coordinator) Run(ctx context.Context) error {
 	return nil
 }
 
+func stopWorkerTimer(timer *time.Timer) {
+	if !timer.Stop() {
+		select {
+		case <-timer.C:
+		default:
+		}
+	}
+}
+
+func (c *Coordinator) waitForWorkerJob(ctx context.Context) bool {
+	delay := c.nextRetryDelay()
+	if delay <= 0 {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-c.workNotify:
+			return true
+		}
+	}
+	timer := time.NewTimer(delay)
+	select {
+	case <-ctx.Done():
+		stopWorkerTimer(timer)
+		return false
+	case <-c.workNotify:
+		stopWorkerTimer(timer)
+		return true
+	case <-timer.C:
+		return true
+	}
+}
+
+func (c *Coordinator) handleWorkerJobError(ctx context.Context, job *Job, err error) bool {
+	if err == nil {
+		return false
+	}
+	if ctx.Err() != nil {
+		c.unclaim(job.DID)
+		return true
+	}
+	c.cfg.Logger.ErrorContext(ctx, "repair worker job failed", "did", job.DID, "err", err)
+	c.failJob(ctx, job.DID, job.Generation, "worker_error", err.Error())
+	return false
+}
+
 func (c *Coordinator) worker(ctx context.Context) {
 	for {
 		if ctx.Err() != nil {
@@ -1899,32 +2000,8 @@ func (c *Coordinator) worker(ctx context.Context) {
 		}
 		job, ok := c.claimNext()
 		if !ok {
-			if delay := c.nextRetryDelay(); delay > 0 {
-				timer := time.NewTimer(delay)
-				select {
-				case <-ctx.Done():
-					if !timer.Stop() {
-						select {
-						case <-timer.C:
-						default:
-						}
-					}
-					return
-				case <-c.workNotify:
-					if !timer.Stop() {
-						select {
-						case <-timer.C:
-						default:
-						}
-					}
-				case <-timer.C:
-				}
-			} else {
-				select {
-				case <-ctx.Done():
-					return
-				case <-c.workNotify:
-				}
+			if !c.waitForWorkerJob(ctx) {
+				return
 			}
 			continue
 		}
@@ -1935,13 +2012,8 @@ func (c *Coordinator) worker(ctx context.Context) {
 		}
 		err := c.processJob(ctx, job)
 		releaseHost()
-		if err != nil {
-			if ctx.Err() != nil {
-				c.unclaim(job.DID)
-				return
-			}
-			c.cfg.Logger.ErrorContext(ctx, "repair worker job failed", "did", job.DID, "err", err)
-			c.failJob(ctx, job.DID, job.Generation, "worker_error", err.Error())
+		if c.handleWorkerJobError(ctx, job, err) {
+			return
 		}
 		c.unclaim(job.DID)
 	}
@@ -2268,53 +2340,75 @@ func (c *Coordinator) abortPolicyChange(ctx context.Context, did string, gen uin
 	}
 }
 
+func (c *Coordinator) reconcileJobPolicy(ctx context.Context, cur *Job, policy selection.Policy) (bool, error) {
+	if slices.Equal(unordered(policy.Collections), unordered(cur.Collections)) && cur.NextRow == 0 {
+		cur.PolicyRevision = policy.Revision
+		cur.Collections = slices.Clone(policy.Collections)
+		cur.UpdatedAt = c.now()
+		c.mu.Lock()
+		if live := c.jobs[cur.DID]; live != nil && live.Generation == cur.Generation {
+			live.PolicyRevision = cur.PolicyRevision
+			live.Collections = slices.Clone(cur.Collections)
+			live.UpdatedAt = cur.UpdatedAt
+			if err := c.putJobLocked(live); err != nil {
+				c.mu.Unlock()
+				return false, err
+			}
+		}
+		c.mu.Unlock()
+		return false, nil
+	}
+	msg := "collection policy changed while repair was staged"
+	if cur.NextRow > 0 {
+		msg = policyChangedAfterPartialPublish
+	}
+	c.abortPolicyChange(ctx, cur.DID, cur.Generation, msg)
+	return true, nil
+}
+
+func (c *Coordinator) runJobPhase(ctx context.Context, cur *Job, lease policygate.Lease, policy selection.Policy) (bool, error) {
+	switch cur.Phase {
+	case PhaseQueued, PhaseStaged, PhasePublishing:
+		if err := c.publishJob(ctx, cur, lease, policy); err != nil {
+			if errors.Is(err, policygate.ErrPolicyChanged) || errors.Is(err, ingest.ErrSnapshotStale) {
+				return true, nil
+			}
+			return false, err
+		}
+	default:
+		return false, nil
+	}
+	return false, nil
+}
+
+func (c *Coordinator) processJobAttempt(ctx context.Context, job *Job) (bool, error) {
+	cur := c.currentJob(job.DID, job.Generation)
+	if cur == nil || !cur.Phase.active() || cur.Phase == PhaseExternal {
+		return false, nil
+	}
+	if cur.Phase == PhaseDraining {
+		return false, c.drainAndFinish(ctx, cur)
+	}
+	lease, policy, err := c.lease(ctx)
+	if err != nil {
+		return false, err
+	}
+	if policy.Revision != cur.PolicyRevision {
+		retry, err := c.reconcileJobPolicy(ctx, cur, policy)
+		if err != nil || retry {
+			return retry, err
+		}
+	}
+	return c.runJobPhase(ctx, cur, lease, policy)
+}
+
 func (c *Coordinator) processJob(ctx context.Context, job *Job) error {
 	for {
-		cur := c.currentJob(job.DID, job.Generation)
-		if cur == nil || !cur.Phase.active() || cur.Phase == PhaseExternal {
-			return nil
-		}
-		if cur.Phase == PhaseDraining {
-			return c.drainAndFinish(ctx, cur)
-		}
-		lease, policy, err := c.lease(ctx)
+		retry, err := c.processJobAttempt(ctx, job)
 		if err != nil {
 			return err
 		}
-		if policy.Revision != cur.PolicyRevision {
-			if slices.Equal(unordered(policy.Collections), unordered(cur.Collections)) && cur.NextRow == 0 {
-				cur.PolicyRevision = policy.Revision
-				cur.Collections = slices.Clone(policy.Collections)
-				cur.UpdatedAt = c.now()
-				c.mu.Lock()
-				if live := c.jobs[cur.DID]; live != nil && live.Generation == cur.Generation {
-					live.PolicyRevision = cur.PolicyRevision
-					live.Collections = slices.Clone(cur.Collections)
-					live.UpdatedAt = cur.UpdatedAt
-					if err := c.putJobLocked(live); err != nil {
-						c.mu.Unlock()
-						return err
-					}
-				}
-				c.mu.Unlock()
-			} else {
-				msg := "collection policy changed while repair was staged"
-				if cur.NextRow > 0 {
-					msg = policyChangedAfterPartialPublish
-				}
-				c.abortPolicyChange(ctx, cur.DID, cur.Generation, msg)
-				continue
-			}
-		}
-		switch cur.Phase {
-		case PhaseQueued, PhaseStaged, PhasePublishing:
-			if err := c.publishJob(ctx, cur, lease, policy); err != nil {
-				if errors.Is(err, policygate.ErrPolicyChanged) || errors.Is(err, ingest.ErrSnapshotStale) {
-					continue
-				}
-				return err
-			}
-		default:
+		if !retry {
 			return nil
 		}
 	}
@@ -2609,6 +2703,101 @@ func (c *Coordinator) markTerminal(ctx context.Context, did string, gen uint64, 
 	c.markBecameIncompleteLocked(job, code, msg)
 }
 
+func (c *Coordinator) applyDrainTerminalPhase(cur *Job) {
+	if cur.FailureCode == "worker_error" && cur.Published && !cur.TerminalDiscard {
+		// A transient drain error recovered on retry; specific failure codes
+		// (corrupt/oversized/policy/chain) and terminal giveup stay terminal.
+		cur.FailureCode = ""
+		cur.FailureMessage = ""
+	}
+	if cur.FailureCode != "" {
+		cur.Phase = PhaseIncomplete
+		cur.CompletedAt = c.now()
+		cur.UpdatedAt = cur.CompletedAt
+		cur.RetryAt = time.Time{}
+		c.cfg.Metrics.failed(cur.FailureCode)
+		c.ensureFailureNoteLocked(cur, cur.FailureCode)
+		c.logTerminalFailure(cur.DID, cur.FailureCode, cur.FailureMessage)
+		return
+	}
+	cur.Phase = PhaseComplete
+	cur.NextRow = cur.RowCount
+	cur.CompletedAt = c.now()
+	cur.UpdatedAt = cur.CompletedAt
+	cur.RetryAt = time.Time{}
+	c.cfg.Metrics.inc(c.cfg.Metrics.JobsCompleted)
+}
+
+func (c *Coordinator) removeDrainedStageFile(cur *Job) error {
+	if cur.StagePath == "" || cur.FailureCode == "publish_failed" {
+		return nil
+	}
+	if err := removePath(c.fs, c.absPath(cur.StagePath)); err != nil {
+		return err
+	}
+	cur.StagePath = ""
+	cur.StageSHA256 = ""
+	cur.StageBytes = 0
+	return nil
+}
+
+func (c *Coordinator) finalizeDrainedJobLocked(cp, cur *Job) error {
+	c.applyDrainTerminalPhase(cur)
+	if err := c.removeDrainedStageFile(cur); err != nil {
+		c.mu.Unlock()
+		return err
+	}
+	if err := c.putJobLocked(cur); err != nil {
+		c.mu.Unlock()
+		return err
+	}
+	var clearErr error
+	if cur.Phase == PhaseComplete && cur.NoteToken != 0 {
+		clearErr = c.clearNoteForJob(cp.DID, cur.SnapshotRev, cur.NoteToken)
+	}
+	c.pruneTerminalLocked()
+	c.broadcastLocked(cp.DID)
+	c.mu.Unlock()
+	c.notifyFetchGateChange()
+	c.removeEmptyInboxDir(cp.DID)
+	return clearErr
+}
+
+func (c *Coordinator) drainInboxSettled(ctx context.Context, cp *Job) (bool, error) {
+	c.mu.Lock()
+	cur := c.jobs[cp.DID]
+	if cur == nil || cur.Generation != cp.Generation || !cur.Phase.active() {
+		c.mu.Unlock()
+		return true, nil
+	}
+	if c.inboxWriters[cp.DID] > 0 {
+		ch := c.watchLocked(cp.DID)
+		c.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return true, ctx.Err()
+		case <-ch:
+		}
+		return false, nil
+	}
+	rec, err := c.nextInboxRecord(cp.DID)
+	if err != nil {
+		c.mu.Unlock()
+		return true, err
+	}
+	if rec != nil {
+		// A concurrent enqueue landed after drainInbox observed empty; loop
+		// back and drain it instead of waiting for a future wakeup.
+		c.mu.Unlock()
+		return false, nil
+	}
+	// No writers and no inbox records: close the gate and write the terminal
+	// phase in this same c.mu critical section. New enqueues either wait on
+	// c.mu and observe the terminal job (fall back to the normal archive path)
+	// or are already counted in inboxWriters.
+	return true, c.finalizeDrainedJobLocked(cp, cur)
+}
+
 func (c *Coordinator) drainAndFinish(ctx context.Context, job *Job) error {
 	c.mu.Lock()
 	cur := c.jobs[job.DID]
@@ -2624,83 +2813,10 @@ func (c *Coordinator) drainAndFinish(ctx context.Context, job *Job) error {
 		if err := c.drainInbox(ctx, &cp, advanceChain); err != nil {
 			return err
 		}
-		c.mu.Lock()
-		cur = c.jobs[cp.DID]
-		if cur == nil || cur.Generation != cp.Generation || !cur.Phase.active() {
-			c.mu.Unlock()
-			return nil
-		}
-		if c.inboxWriters[cp.DID] > 0 {
-			ch := c.watchLocked(cp.DID)
-			c.mu.Unlock()
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-ch:
-			}
-			continue
-		}
-		rec, err := c.nextInboxRecord(cp.DID)
-		if err != nil {
-			c.mu.Unlock()
+		done, err := c.drainInboxSettled(ctx, &cp)
+		if err != nil || done {
 			return err
 		}
-		if rec != nil {
-			// A concurrent enqueue landed after drainInbox observed empty;
-			// loop back and drain it instead of waiting for a future wakeup.
-			c.mu.Unlock()
-			continue
-		}
-		// No writers and no inbox records: close the gate and write the
-		// terminal phase in this same c.mu critical section. New enqueues
-		// either wait on c.mu and observe the terminal job (fallback to the
-		// normal archive path) or are already counted in inboxWriters.
-		if cur.FailureCode == "worker_error" && cur.Published && !cur.TerminalDiscard {
-			// A transient drain error recovered on retry; specific failure
-			// codes (corrupt/oversized/policy/chain) and terminal giveup stay
-			// terminal.
-			cur.FailureCode = ""
-			cur.FailureMessage = ""
-		}
-		if cur.FailureCode != "" {
-			cur.Phase = PhaseIncomplete
-			cur.CompletedAt = c.now()
-			cur.UpdatedAt = cur.CompletedAt
-			cur.RetryAt = time.Time{}
-			c.cfg.Metrics.failed(cur.FailureCode)
-			c.ensureFailureNoteLocked(cur, cur.FailureCode)
-			c.logTerminalFailure(cur.DID, cur.FailureCode, cur.FailureMessage)
-		} else {
-			cur.Phase = PhaseComplete
-			cur.NextRow = cur.RowCount
-			cur.CompletedAt = c.now()
-			cur.UpdatedAt = cur.CompletedAt
-			cur.RetryAt = time.Time{}
-			c.cfg.Metrics.inc(c.cfg.Metrics.JobsCompleted)
-		}
-		if cur.StagePath != "" && cur.FailureCode != "publish_failed" {
-			if err := removePath(c.fs, c.absPath(cur.StagePath)); err != nil {
-				c.mu.Unlock()
-				return err
-			}
-			cur.StagePath = ""
-			cur.StageSHA256 = ""
-			cur.StageBytes = 0
-		}
-		if err := c.putJobLocked(cur); err != nil {
-			c.mu.Unlock()
-			return err
-		}
-		var clearErr error
-		if cur.Phase == PhaseComplete && cur.NoteToken != 0 {
-			clearErr = c.clearNoteForJob(cp.DID, cur.SnapshotRev, cur.NoteToken)
-		}
-		c.pruneTerminalLocked()
-		c.broadcastLocked(cp.DID)
-		c.mu.Unlock()
-		c.notifyFetchGateChange()
-		c.removeEmptyInboxDir(cp.DID)
-		return clearErr
 	}
 }
 
@@ -2996,10 +3112,23 @@ func (c *Coordinator) readInboxBlob(rec *InboxRecord) ([]segment.Event, blobInfo
 	return readBlob(c.fs, c.absPath(rec.BlobPath), rec.BlobSHA256, limit)
 }
 
-func (c *Coordinator) inboxAccountIdentitySuperseded(ctx context.Context, rec *InboxRecord, rows []segment.Event) (bool, error) {
-	if c.cfg.SyncStateStore == nil {
-		return false, nil
+func inboxEventPayloadSeq(kind string, payload []byte) int64 {
+	switch kind {
+	case "account":
+		var account atmosapi.SyncSubscribeRepos_Account
+		if err := account.UnmarshalCBOR(payload); err == nil {
+			return account.Seq
+		}
+	case "identity":
+		var identity atmosapi.SyncSubscribeRepos_Identity
+		if err := identity.UnmarshalCBOR(payload); err == nil {
+			return identity.Seq
+		}
 	}
+	return 0
+}
+
+func inboxRecordUpstreamSeq(rec *InboxRecord, rows []segment.Event) int64 {
 	seq := rec.UpstreamSeq
 	for i := range rows {
 		if rows[i].UpstreamRelayCursor > seq {
@@ -3007,19 +3136,37 @@ func (c *Coordinator) inboxAccountIdentitySuperseded(ctx context.Context, rec *I
 		}
 	}
 	if seq == 0 && len(rows) == 1 {
-		switch rec.Kind {
-		case "account":
-			var account atmosapi.SyncSubscribeRepos_Account
-			if err := account.UnmarshalCBOR(rows[0].Payload); err == nil && account.Seq > seq {
-				seq = account.Seq
-			}
-		case "identity":
-			var identity atmosapi.SyncSubscribeRepos_Identity
-			if err := identity.UnmarshalCBOR(rows[0].Payload); err == nil && identity.Seq > seq {
-				seq = identity.Seq
-			}
+		if eventSeq := inboxEventPayloadSeq(rec.Kind, rows[0].Payload); eventSeq > seq {
+			return eventSeq
 		}
 	}
+	return seq
+}
+
+func (c *Coordinator) loadAppliedInboxSeq(ctx context.Context, rec *InboxRecord) (int64, error) {
+	did := atmos.DID(rec.DID)
+	if rec.Kind == "identity" {
+		return c.cfg.SyncStateStore.LoadDurableIdentitySeq(ctx, did)
+	}
+	applied, err := c.cfg.SyncStateStore.LoadDurableAccountSeq(ctx, did)
+	if err != nil {
+		return applied, err
+	}
+	state, err := c.cfg.SyncStateStore.LoadDurableHosting(ctx, did)
+	if err != nil {
+		return applied, err
+	}
+	if state != nil && state.Seq > applied {
+		applied = state.Seq
+	}
+	return applied, nil
+}
+
+func (c *Coordinator) inboxAccountIdentitySuperseded(ctx context.Context, rec *InboxRecord, rows []segment.Event) (bool, error) {
+	if c.cfg.SyncStateStore == nil {
+		return false, nil
+	}
+	seq := inboxRecordUpstreamSeq(rec, rows)
 	if seq <= 0 {
 		return false, nil
 	}
@@ -3027,20 +3174,7 @@ func (c *Coordinator) inboxAccountIdentitySuperseded(ctx context.Context, rec *I
 	// state in the same batch as the archived row, so durable state can never
 	// be ahead of the archive. Promoted-but-unflushed entries could survive a
 	// failed append and must not make the retry treat the row as superseded.
-	var applied int64
-	var err error
-	if rec.Kind == "identity" {
-		applied, err = c.cfg.SyncStateStore.LoadDurableIdentitySeq(ctx, atmos.DID(rec.DID))
-	} else {
-		applied, err = c.cfg.SyncStateStore.LoadDurableAccountSeq(ctx, atmos.DID(rec.DID))
-		if err == nil {
-			var state *atmossync.HostingState
-			state, err = c.cfg.SyncStateStore.LoadDurableHosting(ctx, atmos.DID(rec.DID))
-			if err == nil && state != nil && state.Seq > applied {
-				applied = state.Seq
-			}
-		}
-	}
+	applied, err := c.loadAppliedInboxSeq(ctx, rec)
 	if err != nil {
 		return false, fmt.Errorf("repair: load applied %s seq for %s: %w", rec.Kind, rec.DID, err)
 	}
@@ -3072,49 +3206,75 @@ func (c *Coordinator) discardSupersededInboxRecord(ctx context.Context, job *Job
 // account hosting state) into the same durable batch as the archived inbox
 // row. It must run inside the writer's finalize hook so a failed append never
 // leaves applied state ahead of the archive.
-func (c *Coordinator) stageInboxAppliedState(b *pebble.Batch, rec *InboxRecord, rows []segment.Event) (func(bool), error) {
-	did := atmos.DID(rec.DID)
-	var accountSeq, identitySeq, hostingSeq int64
-	var hosting *atmossync.HostingState
+type inboxAppliedState struct {
+	accountSeq  int64
+	identitySeq int64
+	hostingSeq  int64
+	hosting     *atmossync.HostingState
+}
+
+func inboxRowSeq(rec *InboxRecord, row segment.Event) int64 {
+	seq := row.UpstreamRelayCursor
+	if seq <= 0 {
+		return rec.UpstreamSeq
+	}
+	return seq
+}
+
+func applyInboxAccountRow(state *inboxAppliedState, rec *InboxRecord, row segment.Event) {
+	seq := inboxRowSeq(rec, row)
+	if seq > state.accountSeq {
+		state.accountSeq = seq
+	}
+	if seq < state.hostingSeq {
+		return
+	}
+	state.hostingSeq = seq
+	var account atmosapi.SyncSubscribeRepos_Account
+	if err := account.UnmarshalCBOR(row.Payload); err != nil {
+		state.hosting = nil
+		return
+	}
+	hosting := atmossync.HostingState{Active: account.Active, Seq: seq, Time: account.Time}
+	if account.Status.HasVal() {
+		hosting.Status = account.Status.Val()
+	}
+	state.hosting = &hosting
+}
+
+func applyInboxIdentityRow(state *inboxAppliedState, rec *InboxRecord, row segment.Event) {
+	seq := inboxRowSeq(rec, row)
+	if seq > state.identitySeq {
+		state.identitySeq = seq
+	}
+}
+
+func collectInboxAppliedState(rec *InboxRecord, rows []segment.Event) inboxAppliedState {
+	var state inboxAppliedState
 	for i := range rows {
 		row := rows[i]
 		switch row.Kind {
 		case segment.KindAccount:
-			seq := row.UpstreamRelayCursor
-			if seq <= 0 {
-				seq = rec.UpstreamSeq
-			}
-			if seq > accountSeq {
-				accountSeq = seq
-			}
-			if seq >= hostingSeq {
-				hostingSeq = seq
-				var account atmosapi.SyncSubscribeRepos_Account
-				if err := account.UnmarshalCBOR(row.Payload); err == nil {
-					state := atmossync.HostingState{Active: account.Active, Seq: seq, Time: account.Time}
-					if account.Status.HasVal() {
-						state.Status = account.Status.Val()
-					}
-					hosting = &state
-				} else {
-					hosting = nil
-				}
-			}
+			applyInboxAccountRow(&state, rec, row)
 		case segment.KindIdentity:
-			seq := row.UpstreamRelayCursor
-			if seq <= 0 {
-				seq = rec.UpstreamSeq
-			}
-			if seq > identitySeq {
-				identitySeq = seq
-			}
+			applyInboxIdentityRow(&state, rec, row)
 		}
 	}
+	return state
+}
+
+// stageInboxAppliedState writes the applied account/identity ratchet (and
+// account hosting state) into the same durable batch as the archived inbox
+// row. It must run inside the writer's finalize hook so a failed append never
+// leaves applied state ahead of the archive.
+func (c *Coordinator) stageInboxAppliedState(b *pebble.Batch, rec *InboxRecord, rows []segment.Event) (func(bool), error) {
+	state := collectInboxAppliedState(rec, rows)
+	did := atmos.DID(rec.DID)
 	switch rec.Kind {
 	case "account":
-		return c.cfg.SyncStateStore.StageAppliedAccountRow(b, did, accountSeq, hosting)
+		return c.cfg.SyncStateStore.StageAppliedAccountRow(b, did, state.accountSeq, state.hosting)
 	case "identity":
-		return c.cfg.SyncStateStore.StageAppliedIdentitySeq(b, did, identitySeq)
+		return c.cfg.SyncStateStore.StageAppliedIdentitySeq(b, did, state.identitySeq)
 	default:
 		return func(bool) {
 			// hypercerts: no applied state to stage for this inbox record.

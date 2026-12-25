@@ -47,16 +47,21 @@ type needE2EEnv struct {
 
 func newNeedE2EEnv(t *testing.T, mutate func(*repair.Config)) *needE2EEnv {
 	t.Helper()
+	return newNeedE2EEnvWithPolicy(t, []string{"app.bsky.feed.post"}, mutate)
+}
+
+func newNeedE2EEnvWithPolicy(t *testing.T, collections []string, mutate func(*repair.Config)) *needE2EEnv {
+	t.Helper()
 	dir := t.TempDir()
 	st, err := store.Open(filepath.Join(dir, "meta"), nil)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = st.Close() })
-	policy, err := selection.Open(st, []string{"app.bsky.feed.post"})
+	policy, err := selection.Open(st, collections)
 	require.NoError(t, err)
 	history, err := attribution.Open(st, "stream", "need-e2e-"+t.Name())
 	require.NoError(t, err)
 	require.NoError(t, history.EnsureInitialPolicyHistory(attribution.Policy{
-		Revision: 1, Collections: []string{"app.bsky.feed.post"},
+		Revision: 1, Collections: collections,
 	}, nil))
 	state := syncstate.New(st)
 	writer, err := ingest.Open(ingest.Config{

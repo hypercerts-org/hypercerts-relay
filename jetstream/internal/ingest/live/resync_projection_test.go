@@ -42,6 +42,68 @@ func removeRecordBlock(t *testing.T, ev *streaming.Event) {
 	ev.Commit.Blocks = buf.Bytes()
 }
 
+type resyncProjectionCase struct {
+	name       string
+	build      func(t *testing.T) streaming.Event
+	wantRows   int
+	wantErrIs  error
+	wantAnyErr bool
+	wantReason ingest.DropReason
+	wantDrops  int
+	wantMiss   int
+	wantLong   int
+}
+
+func resyncProjectionOps(evt streaming.Event) func(yield func(repair.ResyncOp, error) bool) {
+	return func(yield func(repair.ResyncOp, error) bool) {
+		for op, opErr := range evt.Operations() {
+			if opErr != nil {
+				if !yield(repair.ResyncOp{}, opErr) {
+					return
+				}
+				continue
+			}
+			if !yield(repair.ResyncOp{
+				Action: op.Action, Collection: op.Collection, RKey: op.RKey,
+				Repo: op.Repo, Rev: op.Rev, CID: op.CID, BlockData: op.BlockData(),
+			}, nil) {
+				return
+			}
+		}
+	}
+}
+
+func runResyncProjectionSharedCase(t *testing.T, tc resyncProjectionCase) {
+	t.Helper()
+	t.Parallel()
+	ev := tc.build(t)
+	clean := &comatproto.SyncSubscribeRepos_Sync{DID: ev.Sync.DID, Rev: ev.Sync.Rev, Time: ev.Sync.Time}
+	marker, err := clean.MarshalCBOR()
+	require.NoError(t, err)
+
+	var rows []segment.Event
+	stats, projErr := repair.ProjectResyncRows(resyncProjectionOps(ev), repair.ResyncProjectionConfig{
+		DID: ev.Sync.DID, Rev: ev.Sync.Rev, Seq: ev.Seq,
+		WitnessedAt: testWitnessedAt, Collections: []string{"app.bsky.feed.post"}, MarkerPayload: marker,
+	}, func(row segment.Event) error {
+		rows = append(rows, row)
+		return nil
+	})
+	if tc.wantAnyErr {
+		require.Error(t, projErr)
+	} else if tc.wantErrIs != nil {
+		require.ErrorIs(t, projErr, tc.wantErrIs)
+	} else {
+		require.NoError(t, projErr)
+	}
+	require.Len(t, rows, tc.wantRows)
+	require.Equal(t, tc.wantMiss, stats.MissingBlocks)
+	require.Equal(t, tc.wantLong, stats.FieldTooLong)
+	if tc.wantReason != "" {
+		require.Equal(t, tc.wantDrops, stats.Dropped[tc.wantReason])
+	}
+}
+
 func TestResyncProjectionSharedRules(t *testing.T) {
 	t.Parallel()
 
@@ -49,19 +111,8 @@ func TestResyncProjectionSharedRules(t *testing.T) {
 	const rev = "3mmoojp7vgo2g"
 	const otherDID = "did:plc:projectionother"
 	const otherRev = "3mmoojp7vgo2h"
-	collections := []string{"app.bsky.feed.post"}
 
-	cases := []struct {
-		name       string
-		build      func(t *testing.T) streaming.Event
-		wantRows   int
-		wantErrIs  error
-		wantAnyErr bool
-		wantReason ingest.DropReason
-		wantDrops  int
-		wantMiss   int
-		wantLong   int
-	}{
+	cases := []resyncProjectionCase{
 		{
 			name: "selected and unselected accepted",
 			build: func(t *testing.T) streaming.Event {
@@ -167,50 +218,7 @@ func TestResyncProjectionSharedRules(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			ev := tc.build(t)
-			clean := &comatproto.SyncSubscribeRepos_Sync{DID: ev.Sync.DID, Rev: ev.Sync.Rev, Time: ev.Sync.Time}
-			marker, err := clean.MarshalCBOR()
-			require.NoError(t, err)
-
-			ops := func(yield func(repair.ResyncOp, error) bool) {
-				for op, opErr := range ev.Operations() {
-					if opErr != nil {
-						if !yield(repair.ResyncOp{}, opErr) {
-							return
-						}
-						continue
-					}
-					if !yield(repair.ResyncOp{
-						Action: op.Action, Collection: op.Collection, RKey: op.RKey,
-						Repo: op.Repo, Rev: op.Rev, CID: op.CID, BlockData: op.BlockData(),
-					}, nil) {
-						return
-					}
-				}
-			}
-			var rows []segment.Event
-			stats, projErr := repair.ProjectResyncRows(ops, repair.ResyncProjectionConfig{
-				DID: ev.Sync.DID, Rev: ev.Sync.Rev, Seq: ev.Seq,
-				WitnessedAt: testWitnessedAt, Collections: collections, MarkerPayload: marker,
-			}, func(row segment.Event) error {
-				rows = append(rows, row)
-				return nil
-			})
-
-			if tc.wantAnyErr {
-				require.Error(t, projErr)
-			} else if tc.wantErrIs != nil {
-				require.ErrorIs(t, projErr, tc.wantErrIs)
-			} else {
-				require.NoError(t, projErr)
-			}
-			require.Len(t, rows, tc.wantRows)
-			require.Equal(t, tc.wantMiss, stats.MissingBlocks)
-			require.Equal(t, tc.wantLong, stats.FieldTooLong)
-			if tc.wantReason != "" {
-				require.Equal(t, tc.wantDrops, stats.Dropped[tc.wantReason])
-			}
+			runResyncProjectionSharedCase(t, tc)
 		})
 	}
 }

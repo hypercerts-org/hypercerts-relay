@@ -513,16 +513,28 @@ func (p *PebbleStateStore) StageAppliedIdentitySeq(b *pebble.Batch, did atmos.DI
 	if err := b.Set(identKey(did), buf, nil); err != nil {
 		return nil, fmt.Errorf("syncstate: stage applied identity seq %s: %w", did, err)
 	}
+	prev, hadPrev, staged := p.promoteStagedIdentity(did, seq)
+	return p.finishStagedIdentity(did, seq, prev, hadPrev, staged), nil
+}
+
+// hypercerts: promoteStagedIdentity updates the in-memory identity ratchet for
+// a durable batch write and returns the previous state needed to roll it back.
+func (p *PebbleStateStore) promoteStagedIdentity(did atmos.DID, seq int64) (prev int64, hadPrev bool, staged int64) {
 	p.mu.Lock()
-	prev, hadPrev := p.promotedIdent[did]
-	staged := seq
+	prev, hadPrev = p.promotedIdent[did]
+	staged = seq
 	if hadPrev && prev > staged {
 		staged = prev
 	} else {
 		p.promotedIdent[did] = seq
 	}
 	p.mu.Unlock()
+	return prev, hadPrev, staged
+}
 
+// hypercerts: finishStagedIdentity builds the one-shot finish callback for a
+// staged identity ratchet write.
+func (p *PebbleStateStore) finishStagedIdentity(did atmos.DID, seq, prev int64, hadPrev bool, staged int64) func(bool) {
 	finished := false
 	return func(committed bool) {
 		if finished {
@@ -532,19 +544,33 @@ func (p *PebbleStateStore) StageAppliedIdentitySeq(b *pebble.Batch, did atmos.DI
 		p.mu.Lock()
 		defer p.mu.Unlock()
 		if committed {
-			if cur, ok := p.promotedIdent[did]; ok && cur <= seq {
-				delete(p.promotedIdent, did)
-			}
+			p.commitStagedIdentityLocked(did, seq)
 			return
 		}
-		if cur, ok := p.promotedIdent[did]; ok && cur == staged {
-			if hadPrev {
-				p.promotedIdent[did] = prev
-			} else {
-				delete(p.promotedIdent, did)
-			}
-		}
-	}, nil
+		p.rollbackStagedIdentityLocked(did, prev, hadPrev, staged)
+	}
+}
+
+// hypercerts: commitStagedIdentityLocked clears a promoted identity ratchet
+// covered by the committed durable batch.
+func (p *PebbleStateStore) commitStagedIdentityLocked(did atmos.DID, seq int64) {
+	if cur, ok := p.promotedIdent[did]; ok && cur <= seq {
+		delete(p.promotedIdent, did)
+	}
+}
+
+// hypercerts: rollbackStagedIdentityLocked restores the promoted identity
+// ratchet after a failed batch commit.
+func (p *PebbleStateStore) rollbackStagedIdentityLocked(did atmos.DID, prev int64, hadPrev bool, staged int64) {
+	cur, ok := p.promotedIdent[did]
+	if !ok || cur != staged {
+		return
+	}
+	if hadPrev {
+		p.promotedIdent[did] = prev
+	} else {
+		delete(p.promotedIdent, did)
+	}
 }
 
 // hypercerts: StageAppliedAccountRow writes the #account applied-seq ratchet and, when
@@ -777,60 +803,13 @@ func (p *PebbleStateStore) StageRepairedChain(ctx context.Context, did atmos.DID
 	if err != nil {
 		return nil, nil, fmt.Errorf("syncstate: stage repaired chain %s: %w", did, err)
 	}
-
-	p.mu.Lock()
-	stop := context.AfterFunc(ctx, func() {
-		p.mu.Lock()
-		p.flushCond.Broadcast()
-		p.mu.Unlock()
-	})
+	committedBuf, hasCommitted, floor, hasFloor, stop, err := p.reserveChainAdvance(ctx, did, allowUnblock)
 	defer stop()
-	for {
-		_, inFlightFlush := p.capturedChain[did]
-		_, inFlightAdvance := p.advancingChain[did]
-		if !inFlightFlush && !inFlightAdvance {
-			break
-		}
-		if ctx.Err() != nil {
-			p.mu.Unlock()
-			return nil, nil, ctx.Err()
-		}
-		p.flushCond.Wait()
+	if err != nil {
+		return nil, nil, err
 	}
-	committedBuf, hasCommitted := p.committedChain.get(did)
-	if hasCommitted {
-		committedBuf = append([]byte(nil), committedBuf...)
-	}
-	floor, hasFloor := p.repairedFloor[did]
-	if _, blocked := p.blockedChain[did]; blocked && !allowUnblock {
-		p.mu.Unlock()
-		return nil, nil, ErrChainPromotionBlocked
-	}
-	if p.advancingChain == nil {
-		p.advancingChain = make(map[atmos.DID]struct{})
-	}
-	p.advancingChain[did] = struct{}{}
-	p.mu.Unlock()
-
 	release := func(committed bool) {
-		p.mu.Lock()
-		defer p.mu.Unlock()
-		if committed {
-			if pend, ok := p.pendingChain[did]; ok && pend.rev <= rev {
-				delete(p.pendingChain, did)
-			}
-			if promoted, ok := p.promotedChain[did]; ok {
-				if st, decErr := decodeChainState(promoted); decErr != nil || st.Rev <= rev {
-					delete(p.promotedChain, did)
-				}
-			}
-			p.committedChain.put(did, buf)
-			if cur, ok := p.repairedFloor[did]; !ok || rev > cur {
-				p.repairedFloor[did] = rev
-			}
-		}
-		delete(p.advancingChain, did)
-		p.flushCond.Broadcast()
+		p.releaseChainAdvance(did, rev, buf, committed)
 	}
 
 	durableRev, hasDurable, err := p.durableChainRev(did, committedBuf, hasCommitted, floor, hasFloor)
@@ -851,15 +830,88 @@ func (p *PebbleStateStore) StageRepairedChain(ctx context.Context, did atmos.DID
 		}
 		return nil
 	}
+	return stage, singleShotChainFinish(release), nil
+}
+
+// hypercerts: reserveChainAdvance waits for in-flight flush/advance windows on
+// did, rejects a promotion-blocked DID unless allowed, and marks the advance
+// in flight while returning the durable inputs needed by StageRepairedChain.
+func (p *PebbleStateStore) reserveChainAdvance(ctx context.Context, did atmos.DID, allowUnblock bool) (committedBuf []byte, hasCommitted bool, floor string, hasFloor bool, stop func() bool, err error) {
+	p.mu.Lock()
+	stop = context.AfterFunc(ctx, func() {
+		p.mu.Lock()
+		p.flushCond.Broadcast()
+		p.mu.Unlock()
+	})
+	for {
+		_, inFlightFlush := p.capturedChain[did]
+		_, inFlightAdvance := p.advancingChain[did]
+		if !inFlightFlush && !inFlightAdvance {
+			break
+		}
+		if ctx.Err() != nil {
+			p.mu.Unlock()
+			return nil, false, "", false, stop, ctx.Err()
+		}
+		p.flushCond.Wait()
+	}
+	committedBuf, hasCommitted = p.committedChain.get(did)
+	if hasCommitted {
+		committedBuf = append([]byte(nil), committedBuf...)
+	}
+	floor, hasFloor = p.repairedFloor[did]
+	if _, blocked := p.blockedChain[did]; blocked && !allowUnblock {
+		p.mu.Unlock()
+		return nil, false, "", false, stop, ErrChainPromotionBlocked
+	}
+	if p.advancingChain == nil {
+		p.advancingChain = make(map[atmos.DID]struct{})
+	}
+	p.advancingChain[did] = struct{}{}
+	p.mu.Unlock()
+	return committedBuf, hasCommitted, floor, hasFloor, stop, nil
+}
+
+// hypercerts: releaseChainAdvance applies the committed chain advance or
+// releases the in-flight marker after a failed/no-op stage.
+func (p *PebbleStateStore) releaseChainAdvance(did atmos.DID, rev string, buf []byte, committed bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if committed {
+		p.commitRepairedChainLocked(did, rev, buf)
+	}
+	delete(p.advancingChain, did)
+	p.flushCond.Broadcast()
+}
+
+// hypercerts: commitRepairedChainLocked updates promoted/pending/committed
+// chain state and the repaired floor after a repaired chain batch commits.
+func (p *PebbleStateStore) commitRepairedChainLocked(did atmos.DID, rev string, buf []byte) {
+	if pend, ok := p.pendingChain[did]; ok && pend.rev <= rev {
+		delete(p.pendingChain, did)
+	}
+	if promoted, ok := p.promotedChain[did]; ok {
+		if st, decErr := decodeChainState(promoted); decErr != nil || st.Rev <= rev {
+			delete(p.promotedChain, did)
+		}
+	}
+	p.committedChain.put(did, buf)
+	if cur, ok := p.repairedFloor[did]; !ok || rev > cur {
+		p.repairedFloor[did] = rev
+	}
+}
+
+// hypercerts: singleShotChainFinish wraps a release callback so it runs at
+// most once.
+func singleShotChainFinish(release func(bool)) func(bool) {
 	finished := false
-	finish := func(committed bool) {
+	return func(committed bool) {
 		if finished {
 			return
 		}
 		finished = true
 		release(committed)
 	}
-	return stage, finish, nil
 }
 
 // hypercerts: AdvanceReconciledChain moves a DID's durable chain state to a

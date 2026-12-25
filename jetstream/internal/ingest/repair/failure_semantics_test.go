@@ -114,8 +114,11 @@ func TestNoteDrivenFailureKeepsTokenAndReschedulesDue(t *testing.T) {
 	require.NoError(t, e.coord.RequireRepair(did, "chain_break", rev))
 	note, _ := e.coord.Need(did)
 	root := cbor.ComputeCID(cbor.CodecDagCBOR, []byte("note-fail-root"))
-	handled, err := stageNoteRepair(t, e.coord, did, rev, "chain_break", note.Token, root.String(),
-		noteTestRows(did, rev, "fresh", 0))
+	handled, err := stageNoteRepair(t, e.coord, noteRepairStage{
+		did: did, rev: rev, reason: "chain_break",
+		token: note.Token, chainDataCID: root.String(),
+		rows: noteTestRows(did, rev, "fresh", 0),
+	})
 	require.NoError(t, err)
 	require.True(t, handled)
 	// Simulate the scheduler's fetch-success schedule (10m) with no error.
@@ -501,8 +504,11 @@ func TestDrainFailureBacksOffAndGivesUpPreservingAccountIdentity(t *testing.T) {
 	require.NoError(t, e.coord.RequireRepair(did, "chain_break", snapRev))
 	note, _ := e.coord.Need(did)
 	root := cbor.ComputeCID(cbor.CodecDagCBOR, []byte("drain-giveup-root"))
-	handled, err := stageNoteRepair(t, e.coord, did, snapRev, "chain_break", note.Token, root.String(),
-		noteTestRows(did, snapRev, "fresh", 0))
+	handled, err := stageNoteRepair(t, e.coord, noteRepairStage{
+		did: did, rev: snapRev, reason: "chain_break",
+		token: note.Token, chainDataCID: root.String(),
+		rows: noteTestRows(did, snapRev, "fresh", 0),
+	})
 	require.NoError(t, err)
 	require.True(t, handled)
 	enqueue := func(seq int64, kind, rev string, rows []segment.Event) {
@@ -584,8 +590,11 @@ func TestDrainFailureBackoffSurvivesRestart(t *testing.T) {
 	require.NoError(t, e.coord.RequireRepair(did, "chain_break", snapRev))
 	note, _ := e.coord.Need(did)
 	root := cbor.ComputeCID(cbor.CodecDagCBOR, []byte("drain-restart-root"))
-	handled, err := stageNoteRepair(t, e.coord, did, snapRev, "chain_break", note.Token, root.String(),
-		noteTestRows(did, snapRev, "fresh", 0))
+	handled, err := stageNoteRepair(t, e.coord, noteRepairStage{
+		did: did, rev: snapRev, reason: "chain_break",
+		token: note.Token, chainDataCID: root.String(),
+		rows: noteTestRows(did, snapRev, "fresh", 0),
+	})
 	require.NoError(t, err)
 	require.True(t, handled)
 	rows, _ := buildTestCommitRows(did, rev1, "commit1")

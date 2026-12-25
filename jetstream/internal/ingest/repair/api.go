@@ -31,21 +31,8 @@ func Target(ctx context.Context) (host, pds string) {
 // the durable repair coordinator, acquiring the same per-DID gate as live
 // ingestion, and waits for publication and inbox drain to finish.
 func (c *Coordinator) RunRepair(ctx context.Context, req ResyncRequest) error {
-	// Wait for any existing gate on this DID to clear before staging our own.
-	for {
-		c.mu.Lock()
-		job := c.jobs[req.DID]
-		if job == nil || !job.Phase.active() {
-			c.mu.Unlock()
-			break
-		}
-		ch := c.watchLocked(req.DID)
-		c.mu.Unlock()
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-ch:
-		}
+	if err := c.waitForInactiveGate(ctx, req.DID); err != nil {
+		return err
 	}
 	handled, err := c.InterceptResync(ctx, req)
 	if err != nil {
@@ -54,33 +41,22 @@ func (c *Coordinator) RunRepair(ctx context.Context, req ResyncRequest) error {
 	if !handled {
 		return errors.New("repair: resync was not handled")
 	}
-	c.mu.Lock()
-	job := c.jobs[req.DID]
-	if job == nil {
-		c.mu.Unlock()
-		return errors.New("repair: durable job missing after staging")
+	gen, err := c.repairJobGeneration(req.DID)
+	if err != nil {
+		return err
 	}
-	gen := job.Generation
-	c.mu.Unlock()
+	return c.waitForRepairCompletion(ctx, req.DID, gen)
+}
+
+func (c *Coordinator) waitForInactiveGate(ctx context.Context, did string) error {
 	for {
 		c.mu.Lock()
-		job = c.jobs[req.DID]
-		if job == nil || job.Generation != gen {
+		job := c.jobs[did]
+		if job == nil || !job.Phase.active() {
 			c.mu.Unlock()
-			return errors.New("repair: durable job disappeared while waiting")
+			return nil
 		}
-		if job.Phase.terminal() {
-			phase, code, msg := job.Phase, job.FailureCode, job.FailureMessage
-			c.mu.Unlock()
-			if phase == PhaseComplete {
-				return nil
-			}
-			if code == "chain_blocked" {
-				return fmt.Errorf("%w: repair job %s ended %s (%s): %s", syncstate.ErrChainPromotionBlocked, req.DID, phase, code, msg)
-			}
-			return fmt.Errorf("repair: job %s ended %s (%s): %s", req.DID, phase, code, msg)
-		}
-		ch := c.watchLocked(req.DID)
+		ch := c.watchLocked(did)
 		c.mu.Unlock()
 		select {
 		case <-ctx.Done():
@@ -88,6 +64,49 @@ func (c *Coordinator) RunRepair(ctx context.Context, req ResyncRequest) error {
 		case <-ch:
 		}
 	}
+}
+
+func (c *Coordinator) repairJobGeneration(did string) (uint64, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	job := c.jobs[did]
+	if job == nil {
+		return 0, errors.New("repair: durable job missing after staging")
+	}
+	return job.Generation, nil
+}
+
+func (c *Coordinator) waitForRepairCompletion(ctx context.Context, did string, gen uint64) error {
+	for {
+		c.mu.Lock()
+		job := c.jobs[did]
+		if job == nil || job.Generation != gen {
+			c.mu.Unlock()
+			return errors.New("repair: durable job disappeared while waiting")
+		}
+		if job.Phase.terminal() {
+			phase, code, msg := job.Phase, job.FailureCode, job.FailureMessage
+			c.mu.Unlock()
+			return repairTerminalResult(did, phase, code, msg)
+		}
+		ch := c.watchLocked(did)
+		c.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ch:
+		}
+	}
+}
+
+func repairTerminalResult(did string, phase Phase, code, msg string) error {
+	if phase == PhaseComplete {
+		return nil
+	}
+	if code == "chain_blocked" {
+		return fmt.Errorf("%w: repair job %s ended %s (%s): %s", syncstate.ErrChainPromotionBlocked, did, phase, code, msg)
+	}
+	return fmt.Errorf("repair: job %s ended %s (%s): %s", did, phase, code, msg)
 }
 
 // BeginExternalGate acquires the durable per-DID gate for an existing

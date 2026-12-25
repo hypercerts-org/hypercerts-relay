@@ -55,73 +55,100 @@ type ResyncProjectionStats struct {
 // invariants (DID/rev match, no duplicate paths), drops invalid/unselected/
 // missing-block/field-too-long rows, and emits selected materialization rows.
 // Repair fetch workers and other replacement-set callers share these rules.
+func buildResyncRow(op ResyncOp, kind segment.Kind, cfg ResyncProjectionConfig) segment.Event {
+	return segment.Event{
+		WitnessedAt:         cfg.WitnessedAt,
+		UpstreamRelayCursor: cfg.Seq,
+		Kind:                kind,
+		DID:                 string(op.Repo),
+		Collection:          string(op.Collection),
+		Rkey:                string(op.RKey),
+		Rev:                 string(op.Rev),
+	}
+}
+
+func validateResyncRowIdentity(row segment.Event, did, rev string, keys map[string]struct{}) error {
+	if row.DID != did || row.Rev != rev {
+		return fmt.Errorf("%w: replacement row %s/%s carries did=%s rev=%s",
+			ingest.ErrSyncRecordMismatch, row.Collection, row.Rkey, row.DID, row.Rev)
+	}
+	key := row.Collection + "/" + row.Rkey
+	if _, dup := keys[key]; dup {
+		return fmt.Errorf("%w: replacement set repeats %s", ingest.ErrSyncRecordMismatch, key)
+	}
+	keys[key] = struct{}{}
+	return nil
+}
+
+func projectResyncOp(op ResyncOp, cfg ResyncProjectionConfig, stats *ResyncProjectionStats, keys map[string]struct{}, emit func(segment.Event) error) error {
+	kind, err := resyncActionKind(op.Action)
+	if err != nil {
+		return fmt.Errorf("resync: did=%s: %w", op.Repo, err)
+	}
+	if reason := validateResyncOp(op); reason != "" {
+		stats.Dropped[reason]++
+		return nil
+	}
+	row := buildResyncRow(op, kind, cfg)
+	if kind.IsMaterialization() {
+		stats.SawMaterialization = true
+		if err := validateResyncRowIdentity(row, cfg.DID, cfg.Rev, keys); err != nil {
+			return err
+		}
+	}
+	if !kind.IsMaterialization() || !slices.Contains(cfg.Collections, row.Collection) {
+		return nil
+	}
+	if kind != segment.KindDelete {
+		if op.BlockData == nil {
+			stats.MissingBlocks++
+			return nil
+		}
+		row.Payload = append([]byte(nil), op.BlockData...)
+	}
+	if err := segment.ValidateEvent(row); err != nil {
+		if errors.Is(err, segment.ErrFieldTooLong) {
+			stats.FieldTooLong++
+			return nil
+		}
+		return fmt.Errorf("resync: did=%s invalid resync row %s/%s: %w", cfg.DID, row.Collection, row.Rkey, err)
+	}
+	if err := emit(row); err != nil {
+		return err
+	}
+	if row.Kind.IsMaterialization() {
+		stats.ScopedPaths = append(stats.ScopedPaths, row.Collection+"/"+row.Rkey)
+	}
+	return nil
+}
+
+func validateResyncMarker(cfg ResyncProjectionConfig, stats ResyncProjectionStats) error {
+	if cfg.MarkerPayload == nil {
+		return nil
+	}
+	_, err := tombstone.EncodeScopedSync(cfg.MarkerPayload, tombstone.SyncScope{
+		Collections: cfg.Collections, Paths: stats.ScopedPaths,
+	})
+	return err
+}
+
+// ProjectResyncRows iterates ops once, enforces the replacement-set
+// invariants (DID/rev match, no duplicate paths), drops invalid/unselected/
+// missing-block/field-too-long rows, and emits selected materialization rows.
+// Repair fetch workers and other replacement-set callers share these rules.
 func ProjectResyncRows(ops iter.Seq2[ResyncOp, error], cfg ResyncProjectionConfig, emit func(segment.Event) error) (ResyncProjectionStats, error) {
 	stats := ResyncProjectionStats{Dropped: map[ingest.DropReason]int{}}
-	did, rev := cfg.DID, cfg.Rev
 	keys := make(map[string]struct{})
 	for op, err := range ops {
 		if err != nil {
-			return stats, fmt.Errorf("resync: decode resync ops for did=%s: %w", did, err)
+			return stats, fmt.Errorf("resync: decode resync ops for did=%s: %w", cfg.DID, err)
 		}
-		kind, err := resyncActionKind(op.Action)
-		if err != nil {
-			return stats, fmt.Errorf("resync: did=%s: %w", op.Repo, err)
-		}
-		if reason := validateResyncOp(op); reason != "" {
-			stats.Dropped[reason]++
-			continue
-		}
-		row := segment.Event{
-			WitnessedAt:         cfg.WitnessedAt,
-			UpstreamRelayCursor: cfg.Seq,
-			Kind:                kind,
-			DID:                 string(op.Repo),
-			Collection:          string(op.Collection),
-			Rkey:                string(op.RKey),
-			Rev:                 string(op.Rev),
-		}
-		if kind.IsMaterialization() {
-			stats.SawMaterialization = true
-			if row.DID != did || row.Rev != rev {
-				return stats, fmt.Errorf("%w: replacement row %s/%s carries did=%s rev=%s",
-					ingest.ErrSyncRecordMismatch, row.Collection, row.Rkey, row.DID, row.Rev)
-			}
-			key := row.Collection + "/" + row.Rkey
-			if _, dup := keys[key]; dup {
-				return stats, fmt.Errorf("%w: replacement set repeats %s", ingest.ErrSyncRecordMismatch, key)
-			}
-			keys[key] = struct{}{}
-		}
-		if !kind.IsMaterialization() || !slices.Contains(cfg.Collections, row.Collection) {
-			continue
-		}
-		if kind != segment.KindDelete {
-			if op.BlockData == nil {
-				stats.MissingBlocks++
-				continue
-			}
-			row.Payload = append([]byte(nil), op.BlockData...)
-		}
-		if err := segment.ValidateEvent(row); err != nil {
-			if errors.Is(err, segment.ErrFieldTooLong) {
-				stats.FieldTooLong++
-				continue
-			}
-			return stats, fmt.Errorf("resync: did=%s invalid resync row %s/%s: %w", did, row.Collection, row.Rkey, err)
-		}
-		if err := emit(row); err != nil {
+		if err := projectResyncOp(op, cfg, &stats, keys, emit); err != nil {
 			return stats, err
-		}
-		if row.Kind.IsMaterialization() {
-			stats.ScopedPaths = append(stats.ScopedPaths, row.Collection+"/"+row.Rkey)
 		}
 	}
-	if cfg.MarkerPayload != nil {
-		if _, err := tombstone.EncodeScopedSync(cfg.MarkerPayload, tombstone.SyncScope{
-			Collections: cfg.Collections, Paths: stats.ScopedPaths,
-		}); err != nil {
-			return stats, err
-		}
+	if err := validateResyncMarker(cfg, stats); err != nil {
+		return stats, err
 	}
 	return stats, nil
 }

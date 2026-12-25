@@ -1355,61 +1355,45 @@ func TestBeginExternalGateDoesNotMissFastActiveCompletion(t *testing.T) {
 	}
 }
 
-func TestConcurrentResyncInboxAndLiveEnqueueSerialize(t *testing.T) {
-	e := newReviewEnv(t, reviewEnvOpts{})
-	const did = "did:plc:mixedenqueue"
-	stageTestResync(t, e.coord, did, "3mmoojp7vgo2g", 1, 111)
-	var wg sync.WaitGroup
-	errs := make(chan error, 8)
-	for i := 0; i < 4; i++ {
-		wg.Add(2)
-		go func(i int) {
-			defer wg.Done()
-			marker, _ := syncMarkerPayloadForTest(did, "3mmoojp7vgo2h")
-			ok, err := e.coord.InterceptResync(t.Context(), ResyncRequest{
-				DID: did, Rev: "3mmoojp7vgo2h", EnvelopePayload: marker, WitnessedAt: int64(2000 + i),
-				Source: "live", Reason: "sync_event", UnblockChain: true,
-				Iterate: func(_ []string, emit func(segment.Event) error) error {
-					return emit(segment.Event{Kind: segment.KindCreateResync, DID: did, Rev: "3mmoojp7vgo2h", Collection: "app.bsky.feed.post", Rkey: "sync" + string(rune('a'+i)), Payload: []byte(`{"sync":true}`)})
-				},
-			})
-			if err != nil {
-				errs <- err
-				return
-			}
-			if !ok {
-				errs <- errors.New("gated resync not handled")
-			}
-		}(i)
-		go func(i int) {
-			defer wg.Done()
-			outcome, err := e.coord.TryEnqueueInbox(t.Context(), InboxInput{
-				DID: did, Seq: int64(100 + i), Kind: "commit", Rev: "3mmoojp7vgo2h", WitnessedAt: int64(3000 + i),
-				Rows: []segment.Event{{Kind: segment.KindCreate, DID: did, Rev: "3mmoojp7vgo2h", Collection: "app.bsky.feed.post", Rkey: "live" + string(rune('a'+i)), Payload: []byte(`{"live":true}`)}},
-			})
-			if err != nil {
-				errs <- err
-				return
-			}
-			if outcome != InboxEnqueued {
-				errs <- errors.New("live enqueue rejected while gate active")
-			}
-		}(i)
+func concurrentGatedResync(t *testing.T, e *testEnv, did string, i int) error {
+	t.Helper()
+	marker, _ := syncMarkerPayloadForTest(did, "3mmoojp7vgo2h")
+	ok, err := e.coord.InterceptResync(t.Context(), ResyncRequest{
+		DID: did, Rev: "3mmoojp7vgo2h", EnvelopePayload: marker, WitnessedAt: int64(2000 + i),
+		Source: "live", Reason: "sync_event", UnblockChain: true,
+		Iterate: func(_ []string, emit func(segment.Event) error) error {
+			return emit(segment.Event{Kind: segment.KindCreateResync, DID: did, Rev: "3mmoojp7vgo2h", Collection: "app.bsky.feed.post", Rkey: "sync" + string(rune('a'+i)), Payload: []byte(`{"sync":true}`)})
+		},
+	})
+	if err != nil {
+		return err
 	}
-	wg.Wait()
-	close(errs)
-	for err := range errs {
-		require.NoError(t, err)
+	if !ok {
+		return errors.New("gated resync not handled")
 	}
-	// All records must have distinct sequence keys and valid blobs.
-	if outcome, err := e.coord.TryEnqueueInbox(t.Context(), InboxInput{
-		DID: did, Seq: 999, Kind: "commit", Rev: "3mmoojp7vgo2h",
-		Rows: []segment.Event{{Kind: segment.KindCreate, DID: did, Rev: "3mmoojp7vgo2h", Collection: "app.bsky.feed.post", Rkey: "sentinel", Payload: []byte(`{"sentinel":true}`)}},
-	}); err != nil || outcome != InboxEnqueued {
-		t.Fatalf("sentinel enqueue failed: outcome=%v err=%v", outcome, err)
+	return nil
+}
+
+func concurrentLiveEnqueue(t *testing.T, e *testEnv, did string, i int) error {
+	t.Helper()
+	outcome, err := e.coord.TryEnqueueInbox(t.Context(), InboxInput{
+		DID: did, Seq: int64(100 + i), Kind: "commit", Rev: "3mmoojp7vgo2h", WitnessedAt: int64(3000 + i),
+		Rows: []segment.Event{{Kind: segment.KindCreate, DID: did, Rev: "3mmoojp7vgo2h", Collection: "app.bsky.feed.post", Rkey: "live" + string(rune('a'+i)), Payload: []byte(`{"live":true}`)}},
+	})
+	if err != nil {
+		return err
 	}
+	if outcome != InboxEnqueued {
+		return errors.New("live enqueue rejected while gate active")
+	}
+	return nil
+}
+
+func verifySerializedInbox(t *testing.T, e *testEnv, wantCount int) {
+	t.Helper()
 	it, err := e.store.NewIter(nil)
 	require.NoError(t, err)
+	defer func() { _ = it.Close() }()
 	seen := map[int64]bool{}
 	count := 0
 	for it.First(); it.Valid(); it.Next() {
@@ -1426,8 +1410,43 @@ func TestConcurrentResyncInboxAndLiveEnqueueSerialize(t *testing.T) {
 			}
 		}
 	}
-	_ = it.Close()
-	require.Equal(t, 9, count)
+	require.Equal(t, wantCount, count)
+}
+
+func TestConcurrentResyncInboxAndLiveEnqueueSerialize(t *testing.T) {
+	e := newReviewEnv(t, reviewEnvOpts{})
+	const did = "did:plc:mixedenqueue"
+	stageTestResync(t, e.coord, did, "3mmoojp7vgo2g", 1, 111)
+	var wg sync.WaitGroup
+	errs := make(chan error, 8)
+	for i := 0; i < 4; i++ {
+		wg.Add(2)
+		go func(i int) {
+			defer wg.Done()
+			if err := concurrentGatedResync(t, e, did, i); err != nil {
+				errs <- err
+			}
+		}(i)
+		go func(i int) {
+			defer wg.Done()
+			if err := concurrentLiveEnqueue(t, e, did, i); err != nil {
+				errs <- err
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		require.NoError(t, err)
+	}
+	// All records must have distinct sequence keys and valid blobs.
+	if outcome, err := e.coord.TryEnqueueInbox(t.Context(), InboxInput{
+		DID: did, Seq: 999, Kind: "commit", Rev: "3mmoojp7vgo2h",
+		Rows: []segment.Event{{Kind: segment.KindCreate, DID: did, Rev: "3mmoojp7vgo2h", Collection: "app.bsky.feed.post", Rkey: "sentinel", Payload: []byte(`{"sentinel":true}`)}},
+	}); err != nil || outcome != InboxEnqueued {
+		t.Fatalf("sentinel enqueue failed: outcome=%v err=%v", outcome, err)
+	}
+	verifySerializedInbox(t, e, 9)
 	e.startWorker(t)
 	waitPhase(t, e.coord, did, PhaseComplete)
 }

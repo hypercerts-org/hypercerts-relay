@@ -214,6 +214,19 @@ func blobSizeForRows(rows []segment.Event) int64 {
 }
 
 func readBlob(fs vfs.FS, path, wantSHA string, maxBytes int64) ([]segment.Event, blobInfo, error) {
+	data, info, err := readBlobData(fs, path, wantSHA, maxBytes)
+	if err != nil {
+		return nil, info, err
+	}
+	rows, err := decodeBlobRows(data)
+	if err != nil {
+		return nil, info, err
+	}
+	info.Rows = len(rows)
+	return rows, info, nil
+}
+
+func readBlobData(fs vfs.FS, path, wantSHA string, maxBytes int64) ([]byte, blobInfo, error) {
 	info := blobInfo{}
 	file, err := repairFS(fs).Open(path)
 	if err != nil {
@@ -239,43 +252,53 @@ func readBlob(fs vfs.FS, path, wantSHA string, maxBytes int64) ([]segment.Event,
 	if len(data) < len(blobMagic) || string(data[:len(blobMagic)]) != blobMagic {
 		return nil, info, errors.New("repair: invalid blob magic")
 	}
-	data = data[len(blobMagic):]
+	return data[len(blobMagic):], info, nil
+}
+
+func decodeBlobRows(data []byte) ([]segment.Event, error) {
 	var rows []segment.Event
 	for len(data) > 0 {
-		if len(data) < 4 {
-			return nil, info, errors.New("repair: truncated blob row length")
+		row, rest, err := decodeBlobRow(data)
+		if err != nil {
+			return nil, err
 		}
-		metaLen := int(binary.BigEndian.Uint32(data[:4]))
-		data = data[4:]
-		if metaLen <= 0 || metaLen > maxBlobMetaSize || metaLen > len(data) {
-			return nil, info, errors.New("repair: invalid blob row metadata length")
-		}
-		var meta blobRowMeta
-		if err := json.Unmarshal(data[:metaLen], &meta); err != nil {
-			return nil, info, fmt.Errorf("repair: decode blob row metadata: %w", err)
-		}
-		data = data[metaLen:]
-		if int(meta.PayloadLen) < 0 || int(meta.PayloadLen) > len(data) {
-			return nil, info, errors.New("repair: truncated blob payload")
-		}
-		row := segment.Event{
-			Kind:                meta.Kind,
-			DID:                 meta.DID,
-			Collection:          meta.Collection,
-			Rkey:                meta.Rkey,
-			Rev:                 meta.Rev,
-			WitnessedAt:         meta.WitnessedAt,
-			IndexedAt:           meta.IndexedAt,
-			UpstreamRelayCursor: meta.UpstreamRelayCursor,
-		}
-		if meta.PayloadLen > 0 {
-			row.Payload = append([]byte(nil), data[:meta.PayloadLen]...)
-		}
-		data = data[meta.PayloadLen:]
 		rows = append(rows, row)
+		data = rest
 	}
-	info.Rows = len(rows)
-	return rows, info, nil
+	return rows, nil
+}
+
+func decodeBlobRow(data []byte) (segment.Event, []byte, error) {
+	if len(data) < 4 {
+		return segment.Event{}, nil, errors.New("repair: truncated blob row length")
+	}
+	metaLen := int(binary.BigEndian.Uint32(data[:4]))
+	data = data[4:]
+	if metaLen <= 0 || metaLen > maxBlobMetaSize || metaLen > len(data) {
+		return segment.Event{}, nil, errors.New("repair: invalid blob row metadata length")
+	}
+	var meta blobRowMeta
+	if err := json.Unmarshal(data[:metaLen], &meta); err != nil {
+		return segment.Event{}, nil, fmt.Errorf("repair: decode blob row metadata: %w", err)
+	}
+	data = data[metaLen:]
+	if int(meta.PayloadLen) < 0 || int(meta.PayloadLen) > len(data) {
+		return segment.Event{}, nil, errors.New("repair: truncated blob payload")
+	}
+	row := segment.Event{
+		Kind:                meta.Kind,
+		DID:                 meta.DID,
+		Collection:          meta.Collection,
+		Rkey:                meta.Rkey,
+		Rev:                 meta.Rev,
+		WitnessedAt:         meta.WitnessedAt,
+		IndexedAt:           meta.IndexedAt,
+		UpstreamRelayCursor: meta.UpstreamRelayCursor,
+	}
+	if meta.PayloadLen > 0 {
+		row.Payload = append([]byte(nil), data[:meta.PayloadLen]...)
+	}
+	return row, data[meta.PayloadLen:], nil
 }
 
 func removePath(fs vfs.FS, path string) error {

@@ -248,8 +248,11 @@ func TestSkippedCommitDuringGatePersistsAndLaterRepairCovers(t *testing.T) {
 
 	// A later note repair at/after the skipped rev covers the change and
 	// clears the note.
-	handled, err := stageNoteRepair(t, reopened, did, repairRev, "inbox_budget", kept.Token, rootK.String(),
-		noteTestRows(did, repairRev, "later", 0))
+	handled, err := stageNoteRepair(t, reopened, noteRepairStage{
+		did: did, rev: repairRev, reason: "inbox_budget",
+		token: kept.Token, chainDataCID: rootK.String(),
+		rows: noteTestRows(did, repairRev, "later", 0),
+	})
 	require.NoError(t, err)
 	require.True(t, handled)
 	waitRepairPhaseCh(t, reopened, did, PhaseComplete)
@@ -345,8 +348,11 @@ func TestSkippedCommitCrashBetweenNoteAndJobFloorStillBlocksDrainChain(t *testin
 	}
 
 	// Follow-up note repair at/after the floor covers the skipped commit.
-	handled, err := stageNoteRepair(t, reopened, did, repairRev, "inbox_budget", kept.Token, rootK.String(),
-		noteTestRows(did, repairRev, "covered", 0))
+	handled, err := stageNoteRepair(t, reopened, noteRepairStage{
+		did: did, rev: repairRev, reason: "inbox_budget",
+		token: kept.Token, chainDataCID: rootK.String(),
+		rows: noteTestRows(did, repairRev, "covered", 0),
+	})
 	require.NoError(t, err)
 	require.True(t, handled)
 	waitRepairPhaseCh(t, reopened, did, PhaseComplete)
@@ -412,8 +418,11 @@ func TestNoteFloorBlocksGatedSyncDrainPastMissingCommit(t *testing.T) {
 			t.Fatal("gated sync at/after the note floor must not be published")
 		}
 	}
-	handled, err = stageNoteRepair(t, e.coord, did, repairRev, inboxSkipReason, kept.Token, rootK.String(),
-		noteTestRows(did, repairRev, "covered-sync", 0))
+	handled, err = stageNoteRepair(t, e.coord, noteRepairStage{
+		did: did, rev: repairRev, reason: inboxSkipReason,
+		token: kept.Token, chainDataCID: rootK.String(),
+		rows: noteTestRows(did, repairRev, "covered-sync", 0),
+	})
 	require.NoError(t, err)
 	require.True(t, handled)
 	waitRepairPhaseCh(t, e.coord, did, PhaseComplete)
@@ -430,8 +439,11 @@ func TestNoteDrivenGateDrainsNewerLiveCommit(t *testing.T) {
 	rootG := cbor.ComputeCID(cbor.CodecDagCBOR, []byte("note-gate-root"))
 	require.NoError(t, e.coord.RequireRepair(did, "chain_break", snapRev))
 	note, _ := e.coord.Need(did)
-	handled, err := stageNoteRepair(t, e.coord, did, snapRev, "chain_break", note.Token, rootG.String(),
-		noteTestRows(did, snapRev, "fresh", 0))
+	handled, err := stageNoteRepair(t, e.coord, noteRepairStage{
+		did: did, rev: snapRev, reason: "chain_break",
+		token: note.Token, chainDataCID: rootG.String(),
+		rows: noteTestRows(did, snapRev, "fresh", 0),
+	})
 	require.NoError(t, err)
 	require.True(t, handled)
 	outcome, err := e.coord.TryEnqueueInbox(t.Context(), InboxInput{
@@ -510,7 +522,11 @@ func startBlockingNoteFetch(t *testing.T, e *testEnv, did, rev string, rows []se
 		case <-ctx.Done():
 			return FetchOutcome{}, ctx.Err()
 		}
-		handled, err := stageNoteRepair(t, e.coord, did, rev, need.Reason, token, root, rows)
+		handled, err := stageNoteRepair(t, e.coord, noteRepairStage{
+			did: did, rev: rev, reason: need.Reason,
+			token: token, chainDataCID: root,
+			rows: rows,
+		})
 		if err != nil {
 			return FetchOutcome{}, err
 		}
@@ -551,134 +567,156 @@ func startBlockingNoteFetch(t *testing.T, e *testEnv, did, rev string, rows []se
 	return f
 }
 
+func overlapSnapshotRows(did, snapRev string) []segment.Event {
+	return []segment.Event{
+		{Kind: segment.KindCreateResync, DID: did, Rev: snapRev, Collection: "app.bsky.feed.post", Rkey: "a", Payload: []byte(`{"a":"snapshot"}`)},
+		{Kind: segment.KindCreateResync, DID: did, Rev: snapRev, Collection: "app.bsky.feed.post", Rkey: "fresh", Payload: []byte(`{"fresh":true}`)},
+	}
+}
+
+func testLiveOverlapNewerCommitWins(t *testing.T) {
+	t.Helper()
+	e := newReviewEnv(t, reviewEnvOpts{})
+	const did = "did:plc:overlapnewer"
+	const snapRev = "3mmoojp7vgo2c"
+	const liveRev = "3mmoojp7vgo2d"
+	root := cbor.ComputeCID(cbor.CodecDagCBOR, []byte("overlap-newer-root"))
+	rows := overlapSnapshotRows(did, snapRev)
+	f := startBlockingNoteFetch(t, e, did, snapRev, rows, root.String())
+	live := segment.Event{
+		Kind: segment.KindUpdate, DID: did, Rev: liveRev,
+		Collection: "app.bsky.feed.post", Rkey: "a", Payload: []byte(`{"a":"newer"}`),
+	}
+	appendLiveTestRow(t, e, &live)
+	require.NotZero(t, live.Seq)
+	close(f.release)
+	waitRepairPhaseCh(t, e.coord, did, PhaseComplete)
+	_, ok := e.coord.Need(did)
+	require.False(t, ok)
+
+	seen := readTestRows(t, e)
+	var sawNewer, sawFresh, sawOldSnapshot bool
+	for _, row := range seen {
+		if row.DID != did {
+			continue
+		}
+		if row.Rkey == "a" {
+			if row.Rev == liveRev && row.Kind == segment.KindUpdate {
+				sawNewer = true
+			}
+			if row.Rev == snapRev {
+				sawOldSnapshot = true
+			}
+		}
+		if row.Rkey == "fresh" && row.Rev == snapRev {
+			sawFresh = true
+		}
+	}
+	require.True(t, sawNewer, "newer live row must remain in the archive")
+	require.True(t, sawFresh, "other snapshot replacement row must publish")
+	require.False(t, sawOldSnapshot, "older snapshot row must not overwrite the newer live row")
+}
+
+func testLiveOverlapOlderCommitFiltered(t *testing.T) {
+	t.Helper()
+	e := newReviewEnv(t, reviewEnvOpts{})
+	const did = "did:plc:overlapolder"
+	const snapRev = "3mmoojp7vgo2c"
+	const oldRev = "3mmoojp7vgo2a"
+	root := cbor.ComputeCID(cbor.CodecDagCBOR, []byte("overlap-older-root"))
+	require.NoError(t, e.coord.RequireRepair(did, "chain_break", snapRev))
+	note, _ := e.coord.Need(did)
+	handled, err := stageNoteRepair(t, e.coord, noteRepairStage{
+		did: did, rev: snapRev, reason: "chain_break",
+		token: note.Token, chainDataCID: root.String(),
+		rows: noteTestRows(did, snapRev, "fresh", 0),
+	})
+	require.NoError(t, err)
+	require.True(t, handled)
+	e.startWorker(t)
+	waitRepairPhaseCh(t, e.coord, did, PhaseComplete)
+	_, ok := e.coord.Need(did)
+	require.False(t, ok)
+
+	older := segment.Event{
+		Kind: segment.KindCreate, DID: did, Rev: oldRev,
+		Collection: "app.bsky.feed.post", Rkey: "stale-old", Payload: []byte(`{"stale":true}`),
+	}
+	appendLiveTestRow(t, e, &older)
+	require.Zero(t, older.Seq, "commit below the durable snapshot boundary must be filtered")
+	seen := readTestRows(t, e)
+	for _, row := range seen {
+		if row.DID == did && row.Rkey == "stale-old" {
+			t.Fatalf("older commit below snapshot boundary was archived at rev %s", row.Rev)
+		}
+	}
+}
+
+func testLiveOverlapDeleteNotResurrected(t *testing.T) {
+	t.Helper()
+	e := newReviewEnv(t, reviewEnvOpts{})
+	const did = "did:plc:overlapdelete"
+	const seedRev = "3mmoojp7vgo2a"
+	const snapRev = "3mmoojp7vgo2c"
+	const deleteRev = "3mmoojp7vgo2d"
+	seed := segment.Event{
+		Kind: segment.KindCreate, DID: did, Rev: seedRev,
+		Collection: "app.bsky.feed.post", Rkey: "d", Payload: []byte(`{"d":"seed"}`),
+	}
+	appendLiveTestRow(t, e, &seed)
+	require.NoError(t, e.writer.Flush(t.Context()))
+	root := cbor.ComputeCID(cbor.CodecDagCBOR, []byte("overlap-delete-root"))
+	rows := []segment.Event{
+		{Kind: segment.KindCreateResync, DID: did, Rev: snapRev, Collection: "app.bsky.feed.post", Rkey: "d", Payload: []byte(`{"d":"snapshot"}`)},
+		{Kind: segment.KindCreateResync, DID: did, Rev: snapRev, Collection: "app.bsky.feed.post", Rkey: "fresh", Payload: []byte(`{"fresh":true}`)},
+	}
+	f := startBlockingNoteFetch(t, e, did, snapRev, rows, root.String())
+	del := segment.Event{
+		Kind: segment.KindDelete, DID: did, Rev: deleteRev,
+		Collection: "app.bsky.feed.post", Rkey: "d",
+	}
+	appendLiveTestRow(t, e, &del)
+	require.NotZero(t, del.Seq)
+	require.NoError(t, e.writer.Flush(t.Context()))
+	close(f.release)
+	waitRepairPhaseCh(t, e.coord, did, PhaseComplete)
+	_, ok := e.coord.Need(did)
+	require.False(t, ok)
+
+	seen := readTestRows(t, e)
+	var lastD segment.Event
+	var sawSnapshotD bool
+	for _, row := range seen {
+		if row.DID != did || row.Rkey != "d" {
+			continue
+		}
+		if row.Rev == snapRev {
+			sawSnapshotD = true
+		}
+		if row.Seq >= lastD.Seq {
+			lastD = row
+		}
+	}
+	require.False(t, sawSnapshotD, "snapshot must not resurrect the record deleted during fetch")
+	require.Equal(t, segment.KindDelete, lastD.Kind, "the live delete must remain the latest row")
+	require.Equal(t, deleteRev, lastD.Rev)
+}
+
 func TestLiveOverlapDuringNoteFetchAndPublish(t *testing.T) {
 	t.Parallel()
 
 	t.Run("newer live commit during fetch wins over snapshot", func(t *testing.T) {
 		t.Parallel()
-		e := newReviewEnv(t, reviewEnvOpts{})
-		const did = "did:plc:overlapnewer"
-		const snapRev = "3mmoojp7vgo2c"
-		const liveRev = "3mmoojp7vgo2d"
-		root := cbor.ComputeCID(cbor.CodecDagCBOR, []byte("overlap-newer-root"))
-		rows := []segment.Event{
-			{Kind: segment.KindCreateResync, DID: did, Rev: snapRev, Collection: "app.bsky.feed.post", Rkey: "a", Payload: []byte(`{"a":"snapshot"}`)},
-			{Kind: segment.KindCreateResync, DID: did, Rev: snapRev, Collection: "app.bsky.feed.post", Rkey: "fresh", Payload: []byte(`{"fresh":true}`)},
-		}
-		f := startBlockingNoteFetch(t, e, did, snapRev, rows, root.String())
-		live := segment.Event{
-			Kind: segment.KindUpdate, DID: did, Rev: liveRev,
-			Collection: "app.bsky.feed.post", Rkey: "a", Payload: []byte(`{"a":"newer"}`),
-		}
-		appendLiveTestRow(t, e, &live)
-		require.NotZero(t, live.Seq)
-		close(f.release)
-		waitRepairPhaseCh(t, e.coord, did, PhaseComplete)
-		_, ok := e.coord.Need(did)
-		require.False(t, ok)
-
-		seen := readTestRows(t, e)
-		var sawNewer, sawFresh, sawOldSnapshot bool
-		for _, row := range seen {
-			if row.DID != did {
-				continue
-			}
-			if row.Rkey == "a" {
-				if row.Rev == liveRev && row.Kind == segment.KindUpdate {
-					sawNewer = true
-				}
-				if row.Rev == snapRev {
-					sawOldSnapshot = true
-				}
-			}
-			if row.Rkey == "fresh" && row.Rev == snapRev {
-				sawFresh = true
-			}
-		}
-		require.True(t, sawNewer, "newer live row must remain in the archive")
-		require.True(t, sawFresh, "other snapshot replacement row must publish")
-		require.False(t, sawOldSnapshot, "older snapshot row must not overwrite the newer live row")
+		testLiveOverlapNewerCommitWins(t)
 	})
 
 	t.Run("older commit appended after publication is filtered", func(t *testing.T) {
 		t.Parallel()
-		e := newReviewEnv(t, reviewEnvOpts{})
-		const did = "did:plc:overlapolder"
-		const snapRev = "3mmoojp7vgo2c"
-		const oldRev = "3mmoojp7vgo2a"
-		root := cbor.ComputeCID(cbor.CodecDagCBOR, []byte("overlap-older-root"))
-		require.NoError(t, e.coord.RequireRepair(did, "chain_break", snapRev))
-		note, _ := e.coord.Need(did)
-		handled, err := stageNoteRepair(t, e.coord, did, snapRev, "chain_break", note.Token, root.String(),
-			noteTestRows(did, snapRev, "fresh", 0))
-		require.NoError(t, err)
-		require.True(t, handled)
-		e.startWorker(t)
-		waitRepairPhaseCh(t, e.coord, did, PhaseComplete)
-		_, ok := e.coord.Need(did)
-		require.False(t, ok)
-
-		older := segment.Event{
-			Kind: segment.KindCreate, DID: did, Rev: oldRev,
-			Collection: "app.bsky.feed.post", Rkey: "stale-old", Payload: []byte(`{"stale":true}`),
-		}
-		appendLiveTestRow(t, e, &older)
-		require.Zero(t, older.Seq, "commit below the durable snapshot boundary must be filtered")
-		seen := readTestRows(t, e)
-		for _, row := range seen {
-			if row.DID == did && row.Rkey == "stale-old" {
-				t.Fatalf("older commit below snapshot boundary was archived at rev %s", row.Rev)
-			}
-		}
+		testLiveOverlapOlderCommitFiltered(t)
 	})
 
 	t.Run("live delete during fetch is not resurrected by snapshot", func(t *testing.T) {
 		t.Parallel()
-		e := newReviewEnv(t, reviewEnvOpts{})
-		const did = "did:plc:overlapdelete"
-		const seedRev = "3mmoojp7vgo2a"
-		const snapRev = "3mmoojp7vgo2c"
-		const deleteRev = "3mmoojp7vgo2d"
-		seed := segment.Event{
-			Kind: segment.KindCreate, DID: did, Rev: seedRev,
-			Collection: "app.bsky.feed.post", Rkey: "d", Payload: []byte(`{"d":"seed"}`),
-		}
-		appendLiveTestRow(t, e, &seed)
-		require.NoError(t, e.writer.Flush(t.Context()))
-		root := cbor.ComputeCID(cbor.CodecDagCBOR, []byte("overlap-delete-root"))
-		rows := []segment.Event{
-			{Kind: segment.KindCreateResync, DID: did, Rev: snapRev, Collection: "app.bsky.feed.post", Rkey: "d", Payload: []byte(`{"d":"snapshot"}`)},
-			{Kind: segment.KindCreateResync, DID: did, Rev: snapRev, Collection: "app.bsky.feed.post", Rkey: "fresh", Payload: []byte(`{"fresh":true}`)},
-		}
-		f := startBlockingNoteFetch(t, e, did, snapRev, rows, root.String())
-		del := segment.Event{
-			Kind: segment.KindDelete, DID: did, Rev: deleteRev,
-			Collection: "app.bsky.feed.post", Rkey: "d",
-		}
-		appendLiveTestRow(t, e, &del)
-		require.NotZero(t, del.Seq)
-		require.NoError(t, e.writer.Flush(t.Context()))
-		close(f.release)
-		waitRepairPhaseCh(t, e.coord, did, PhaseComplete)
-		_, ok := e.coord.Need(did)
-		require.False(t, ok)
-
-		seen := readTestRows(t, e)
-		var lastD segment.Event
-		var sawSnapshotD bool
-		for _, row := range seen {
-			if row.DID != did || row.Rkey != "d" {
-				continue
-			}
-			if row.Rev == snapRev {
-				sawSnapshotD = true
-			}
-			if row.Seq >= lastD.Seq {
-				lastD = row
-			}
-		}
-		require.False(t, sawSnapshotD, "snapshot must not resurrect the record deleted during fetch")
-		require.Equal(t, segment.KindDelete, lastD.Kind, "the live delete must remain the latest row")
-		require.Equal(t, deleteRev, lastD.Rev)
+		testLiveOverlapDeleteNotResurrected(t)
 	})
 }

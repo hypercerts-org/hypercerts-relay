@@ -28,17 +28,29 @@ type verifierBuildConfig struct {
 	verifyFailures  *verifyFailureLog
 }
 
-func newRuntimeVerifier(cfg verifierBuildConfig) (*atmossync.Verifier, error) {
-	if cfg.directory == nil {
-		return nil, errors.New("jetstreamd: verifier requires identity directory")
+func newSyncInterceptClient(base *xrpc.Client, coord *repair.Coordinator) *xrpc.Client {
+	baseHTTP := base.HTTPClient.ValOr(nil)
+	httpClient := &http.Client{}
+	if baseHTTP != nil {
+		httpClient.CheckRedirect = baseHTTP.CheckRedirect
+		httpClient.Jar = baseHTTP.Jar
+		httpClient.Timeout = baseHTTP.Timeout
+		httpClient.Transport = repair.NewSyncInterceptTransport(baseHTTP.Transport, coord)
+	} else {
+		httpClient.Transport = repair.NewSyncInterceptTransport(nil, coord)
 	}
-	if cfg.stateStore == nil {
-		return nil, errors.New("jetstreamd: verifier requires state store")
+	syncXRPC := &xrpc.Client{
+		Host:       base.Host,
+		HTTPClient: gt.Some(httpClient),
+		Retry:      gt.Some(xrpc.RetryPolicy{MaxAttempts: gt.Some(1)}),
 	}
-	if cfg.relayClient == nil {
-		return nil, errors.New("jetstreamd: verifier requires relay xrpc client")
+	if base.UserAgent.HasVal() {
+		syncXRPC.UserAgent = base.UserAgent
 	}
+	return syncXRPC
+}
 
+func buildVerifierSyncClient(cfg verifierBuildConfig) (*atmossync.Client, atmossync.VerifierPolicy, rate.Limit) {
 	syncClient := atmossync.NewClient(atmossync.Options{Client: cfg.relayClient})
 	policy := atmossync.PolicyResync
 	resyncLimit := rate.Limit(rate.Every(cfg.opts.effectiveResyncInterval()))
@@ -53,27 +65,44 @@ func newRuntimeVerifier(cfg verifierBuildConfig) (*atmossync.Verifier, error) {
 		// ResyncInterval in this mode.
 		policy = atmossync.PolicyError
 		resyncLimit = rate.Inf
-		baseHTTP := cfg.relayClient.HTTPClient.ValOr(nil)
-		httpClient := &http.Client{}
-		if baseHTTP != nil {
-			httpClient.CheckRedirect = baseHTTP.CheckRedirect
-			httpClient.Jar = baseHTTP.Jar
-			httpClient.Timeout = baseHTTP.Timeout
-			httpClient.Transport = repair.NewSyncInterceptTransport(baseHTTP.Transport, cfg.repair)
-		} else {
-			httpClient.Transport = repair.NewSyncInterceptTransport(nil, cfg.repair)
+		syncClient = atmossync.NewClient(atmossync.Options{
+			Client: newSyncInterceptClient(cfg.relayClient, cfg.repair),
+		})
+	}
+	return syncClient, policy, resyncLimit
+}
+
+func newVerifierFailureHook(cfg verifierBuildConfig) func(atmos.DID, error) {
+	return func(did atmos.DID, vErr error) {
+		class := obs.Classify(vErr)
+		cfg.verifierMetrics.IncFailure(class)
+		if cfg.verifyFailures != nil {
+			cfg.verifyFailures.observe(string(did), class, vErr)
 		}
-		syncXRPC := &xrpc.Client{
-			Host:       cfg.relayClient.Host,
-			HTTPClient: gt.Some(httpClient),
-			Retry:      gt.Some(xrpc.RetryPolicy{MaxAttempts: gt.Some(1)}),
+		if cfg.repair == nil {
+			return
 		}
-		if cfg.relayClient.UserAgent.HasVal() {
-			syncXRPC.UserAgent = cfg.relayClient.UserAgent
+		if needDID, reason, requiredRev, ok := repair.VerificationFailureNeed(vErr); ok {
+			// The hook cannot return an error; a failed booking latches in
+			// the coordinator and stops ingestion without advancing the
+			// cursor (see NeedStore.BookingFailed).
+			_ = cfg.repair.RequireRepair(needDID, reason, requiredRev)
 		}
-		syncClient = atmossync.NewClient(atmossync.Options{Client: syncXRPC})
+	}
+}
+
+func newRuntimeVerifier(cfg verifierBuildConfig) (*atmossync.Verifier, error) {
+	if cfg.directory == nil {
+		return nil, errors.New("jetstreamd: verifier requires identity directory")
+	}
+	if cfg.stateStore == nil {
+		return nil, errors.New("jetstreamd: verifier requires state store")
+	}
+	if cfg.relayClient == nil {
+		return nil, errors.New("jetstreamd: verifier requires relay xrpc client")
 	}
 
+	syncClient, policy, resyncLimit := buildVerifierSyncClient(cfg)
 	verifierOpts := atmossync.VerifierOptions{
 		Directory:  cfg.directory,
 		StateStore: cfg.stateStore,
@@ -82,24 +111,9 @@ func newRuntimeVerifier(cfg verifierBuildConfig) (*atmossync.Verifier, error) {
 		// hypercerts: One full-repo resync per DID per ResyncInterval
 		// (upstream 3f562de + 3b2e5b2, TECH-1011). With a coordinator the
 		// verifier limit is Inf and the repair scheduler enforces it.
-		ResyncLimit: gt.Some(resyncLimit),
-		ResyncBurst: gt.Some(1),
-		OnVerificationFailure: gt.Some(func(did atmos.DID, vErr error) {
-			class := obs.Classify(vErr)
-			cfg.verifierMetrics.IncFailure(class)
-			if cfg.verifyFailures != nil {
-				cfg.verifyFailures.observe(string(did), class, vErr)
-			}
-			if cfg.repair == nil {
-				return
-			}
-			if needDID, reason, requiredRev, ok := repair.VerificationFailureNeed(vErr); ok {
-				// The hook cannot return an error; a failed booking latches in
-				// the coordinator and stops ingestion without advancing the
-				// cursor (see NeedStore.BookingFailed).
-				_ = cfg.repair.RequireRepair(needDID, reason, requiredRev)
-			}
-		}),
+		ResyncLimit:           gt.Some(resyncLimit),
+		ResyncBurst:           gt.Some(1),
+		OnVerificationFailure: gt.Some(newVerifierFailureHook(cfg)),
 	}
 	if cfg.repair != nil {
 		// hypercerts: Coordinator mode uses one unused atmos async worker,
