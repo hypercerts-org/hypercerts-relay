@@ -379,6 +379,115 @@ func TestReenableWaitsForDrainingSubscriptionBeforeCursorFlush(t *testing.T) {
 	require.Equal(t, models.HostStatusOffline, host.Status, "old cursor flush must not activate the re-enabled host")
 }
 
+func TestSourceStopWaitIsBoundedAndRetryable(t *testing.T) {
+	ctx := context.Background()
+	fixture := newSourceFixture(t)
+	r, db, processed := newSourceLifecycleRelay(t)
+	r.Slurper.sourceDrainTimeout = 50 * time.Millisecond
+
+	const did = "did:plc:abcdefghijklmnopqrstuvwx"
+	workerEntered := make(chan struct{})
+	var workerOnce sync.Once
+	// Model an event worker that is stuck waiting for the account event lock
+	// after the subscription has been canceled.
+	accountLock := r.accountEventLock(did)
+	accountLock.Lock()
+	lockHeld := true
+	unlockAccount := func() {
+		if lockHeld {
+			lockHeld = false
+			accountLock.Unlock()
+		}
+	}
+	t.Cleanup(unlockAccount)
+	r.Slurper.processCallback = func(_ context.Context, evt *stream.XRPCStreamEvent, _ string, _ uint64) error {
+		workerOnce.Do(func() { close(workerEntered) })
+		lock := r.accountEventLock(did)
+		lock.Lock()
+		defer lock.Unlock()
+		processed <- evt.Sequence()
+		return nil
+	}
+
+	validated, connection := addPassedSource(t, r, fixture)
+	connection.emit(t, &stream.XRPCStreamEvent{RepoIdentity: &comatproto.SyncSubscribeRepos_Identity{
+		Seq: 7, Did: did, Time: "2026-09-07T12:00:00Z",
+	}})
+	select {
+	case <-workerEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("source worker did not start")
+	}
+
+	const operationBound = time.Second
+	disableResult := make(chan error, 1)
+	go func() {
+		_, err := r.SetSourceState(ctx, validated.HostID, validated.Revision, models.SourceStateDisabled)
+		disableResult <- err
+	}()
+	select {
+	case err := <-disableResult:
+		require.ErrorIs(t, err, ErrSourceDrainTimeout)
+	case <-time.After(operationBound):
+		t.Fatal("source disable did not return within the bounded stop wait")
+	}
+
+	var disabled models.Source
+	require.NoError(t, db.Where("host_id = ?", validated.HostID).First(&disabled).Error)
+	require.Equal(t, models.SourceStateDisabled, disabled.State)
+	require.Equal(t, validated.Revision+1, disabled.Revision)
+	require.Eventually(t, func() bool {
+		r.Slurper.subsLk.Lock()
+		sub := r.Slurper.subs[fixture.host]
+		r.Slurper.subsLk.Unlock()
+		return sub != nil && sub.ctx.Err() != nil
+	}, time.Second, time.Millisecond, "canceled subscription did not remain registered while stalled")
+
+	enableResult := make(chan error, 1)
+	go func() {
+		_, err := r.SetSourceState(ctx, validated.HostID, disabled.Revision, models.SourceStateEnabled)
+		enableResult <- err
+	}()
+	select {
+	case err := <-enableResult:
+		require.ErrorIs(t, err, ErrSourceDrainTimeout)
+	case <-time.After(operationBound):
+		t.Fatal("source enable did not return within the bounded stop wait")
+	}
+
+	var duringWait models.Source
+	require.NoError(t, db.Where("host_id = ?", validated.HostID).First(&duringWait).Error)
+	require.Equal(t, models.SourceStateDisabled, duringWait.State, "enable must not commit while the old subscription is still draining")
+	require.Equal(t, disabled.Revision, duringWait.Revision)
+	requireNoSourceConnection(t, fixture)
+
+	unlockAccount()
+	select {
+	case sequence := <-processed:
+		require.Equal(t, int64(7), sequence)
+	case <-time.After(5 * time.Second):
+		t.Fatal("stalled source worker did not finish after unblocking")
+	}
+	require.Eventually(t, func() bool {
+		return !r.Slurper.CheckIfSubscribed(fixture.host)
+	}, 5*time.Second, time.Millisecond, "canceled subscription did not drain after unblocking")
+
+	enabled, err := r.SetSourceState(ctx, validated.HostID, disabled.Revision, models.SourceStateEnabled)
+	require.NoError(t, err)
+	require.Equal(t, models.SourceStateEnabled, enabled.DesiredState)
+	require.Equal(t, disabled.Revision+1, enabled.Revision)
+	resumed := fixture.next(t)
+	resumed.emit(t, &stream.XRPCStreamEvent{RepoIdentity: &comatproto.SyncSubscribeRepos_Identity{
+		Seq: 8, Did: did, Time: "2026-09-07T12:00:00Z",
+	}})
+	select {
+	case sequence := <-processed:
+		require.Equal(t, int64(8), sequence)
+	case <-time.After(5 * time.Second):
+		t.Fatal("re-enabled source did not process events after retry")
+	}
+}
+
 func TestSourceRestartOnlyReconnectsEnabledPassedPolicies(t *testing.T) {
 	ctx := context.Background()
 	enabledIdle := newSourceFixture(t)

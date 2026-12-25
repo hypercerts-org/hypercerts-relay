@@ -35,6 +35,8 @@ type PersistHostStatusFunc func(ctx context.Context, hostID uint64, state models
 type Slurper struct {
 	// hypercerts: waits before redialing after the given number of consecutive no-progress source failures (including handler panics); reports false if ctx ended. Replaced in tests.
 	waitAfterHandlerPanic func(ctx context.Context, attempt int) bool
+	// hypercerts: Bound lifecycle waits for canceled source subscriptions to drain; zero uses defaultSourceDrainTimeout.
+	sourceDrainTimeout time.Duration
 
 	processCallback ProcessMessageFunc
 	Config          *SlurperConfig

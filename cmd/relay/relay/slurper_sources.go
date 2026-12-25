@@ -1,6 +1,20 @@
 package relay
 
-import "context"
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+)
+
+// hypercerts: Bound source stop/drain waits so lifecycle operations cannot block
+// forever on a stuck subscription worker. The bound exceeds the 10s final cursor
+// flush in subscribeWithRedialer so a healthy subscription can finish draining.
+const defaultSourceDrainTimeout = 30 * time.Second
+
+// ErrSourceDrainTimeout reports that a canceled subscription was still stopping
+// when the bounded wait expired. Callers may retry after it drains.
+var ErrSourceDrainTimeout = errors.New("timed out waiting for source subscription to drain")
 
 func (sub *Subscription) setState(state string) {
 	sub.lk.Lock()
@@ -34,8 +48,10 @@ func (s *Slurper) StopSource(ctx context.Context, hostname string) error {
 }
 
 // hypercerts: Wait for a canceled subscription to finish before committing source enable or unblock.
-// WaitForStoppingSubscription waits for a canceled subscription to finish draining.
-// It does nothing for an absent or active subscription.
+// WaitForStoppingSubscription waits up to the drain bound for a canceled
+// subscription to finish. It does nothing for an absent or active subscription.
+// On timeout it returns ErrSourceDrainTimeout and leaves the stopping
+// subscription registered; callers must retry after it has drained.
 func (s *Slurper) WaitForStoppingSubscription(ctx context.Context, hostname string) error {
 	s.subsLk.Lock()
 	sub := s.subs[hostname]
@@ -48,11 +64,22 @@ func (s *Slurper) WaitForStoppingSubscription(ctx context.Context, hostname stri
 }
 
 func (s *Slurper) waitForSubscription(ctx context.Context, sub *Subscription) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	timeout := s.sourceDrainTimeout
+	if timeout <= 0 {
+		timeout = defaultSourceDrainTimeout
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
 	case <-sub.done:
 		return sub.finishErr
+	case <-timer.C:
+		return fmt.Errorf("%w: %s after %s; retry once the subscription has drained", ErrSourceDrainTimeout, sub.Hostname, timeout)
 	}
 }
 
