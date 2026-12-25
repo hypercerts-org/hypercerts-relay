@@ -35,11 +35,15 @@ type PersistHostStatusFunc func(ctx context.Context, hostID uint64, state models
 type Slurper struct {
 	// hypercerts: waits before redialing after the given number of consecutive no-progress source failures (including handler panics); reports false if ctx ended. Replaced in tests.
 	waitAfterHandlerPanic func(ctx context.Context, attempt int) bool
-	// hypercerts: Bound lifecycle waits for canceled source subscriptions to drain; zero uses defaultSourceDrainTimeout.
+	// hypercerts: Bound lifecycle waits for canceled source subscriptions to drain; zero uses DefaultSourceDrainTimeout.
 	sourceDrainTimeout time.Duration
 
 	processCallback ProcessMessageFunc
 	Config          *SlurperConfig
+
+	// hypercerts: Serialize cursor persistence snapshots so source lifecycle waits can drain in-flight batches.
+	persistGateOnce sync.Once
+	persistGate     chan struct{}
 
 	subsLk       sync.Mutex
 	subs         map[string]*Subscription
@@ -114,6 +118,8 @@ type Subscription struct {
 	done      chan struct{}
 	state     string
 	finishErr error
+	// hypercerts: Mark natural exits before final cursor flush so lifecycle waits drain them.
+	stopping atomic.Bool
 }
 
 // pulls lastSeq from underlying scheduler in to this Subscription
@@ -336,6 +342,8 @@ func (s *Slurper) subscribeWithRedialer(ctx context.Context, host *models.Host, 
 
 	logger := s.logger.With("host", host.Hostname)
 	defer func() {
+		// hypercerts: Mark natural exits before the final flush so lifecycle waits drain them.
+		sub.markStopping()
 		// hypercerts: Save completed work even when source cancellation ends the connection.
 		sub.UpdateSeq()
 		if s.Config.PersistCursorCallback != nil {
@@ -380,6 +388,7 @@ func (s *Slurper) subscribeWithRedialer(ctx context.Context, host *models.Host, 
 		if s.Config.RequireRateAdmission != nil {
 			if err := s.Config.RequireRateAdmission(ctx); err != nil {
 				sub.setState("failing")
+				sub.markStopping()
 				logger.Warn("rate admission lost before source dial", "err", err)
 				return
 			}
@@ -387,6 +396,7 @@ func (s *Slurper) subscribeWithRedialer(ctx context.Context, host *models.Host, 
 
 		if err := sourceTransportAllowed(host.Hostname, host.NoSSL, s.Config.TestDialContext != nil); err != nil {
 			sub.setState("failing")
+			sub.markStopping()
 			return
 		}
 		u := host.SubscribeReposURL()
@@ -412,6 +422,7 @@ func (s *Slurper) subscribeWithRedialer(ctx context.Context, host *models.Host, 
 
 			if backoff > 15 {
 				logger.Warn("host does not appear to be online, disabling for now")
+				sub.markStopping()
 				if s.Config.PersistHostStatusCallback != nil {
 					if err := s.Config.PersistHostStatusCallback(ctx, sub.HostID, models.HostStatusOffline); err != nil {
 						logger.Error("failed to update host status", "err", err)
@@ -428,6 +439,7 @@ func (s *Slurper) subscribeWithRedialer(ctx context.Context, host *models.Host, 
 		if strings.Contains(serverHdr, "atproto-relay") {
 			_ = conn.Close()
 			sub.setState("failing")
+			sub.markStopping()
 			logger.Warn("subscribed host is atproto relay of some kind, banning", "header", "Server", "value", serverHdr, "url", u)
 			if err := s.Config.PersistHostStatusCallback(ctx, sub.HostID, models.HostStatusBanned); err != nil {
 				logger.Error("failed to update host status", "err", err)
@@ -594,6 +606,7 @@ func (s *Slurper) handleConnection(ctx context.Context, conn *websocket.Conn, su
 			logger.Warn("error event from upstream", "name", evt.Error, "message", evt.Message)
 			switch evt.Error {
 			case "FutureCursor":
+				sub.markStopping()
 				if err := s.Config.PersistHostStatusCallback(ctx, sub.HostID, models.HostStatusIdle); err != nil {
 					logger.Error("failed updating host status due to future cursor", "err", err)
 				}
@@ -689,6 +702,14 @@ func (s *Slurper) persistCursors(ctx context.Context) error {
 	if s.Config.PersistCursorCallback == nil {
 		s.logger.Warn("skipping cursor persist because no PersistCursorCallback registered")
 		return nil
+	}
+	// hypercerts: Lifecycle waits drain this gate so an old snapshot cannot commit after re-enable.
+	gate := s.cursorPersistGate()
+	select {
+	case gate <- struct{}{}:
+		defer func() { <-gate }()
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 	start := time.Now()
 

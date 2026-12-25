@@ -942,6 +942,7 @@ func (r *Relay) reconcileSourceLocked(ctx context.Context, source *models.Source
 	}
 }
 
+// hypercerts: Stop a source whose stored scheme or hostname is no longer safe before returning the cause.
 func (r *Relay) stopInvalidHostSource(ctx context.Context, hostname string, cause error) error {
 	if r.Slurper != nil {
 		if err := r.Slurper.StopSource(ctx, hostname); err != nil {
@@ -951,6 +952,7 @@ func (r *Relay) stopInvalidHostSource(ctx context.Context, hostname string, caus
 	return cause
 }
 
+// hypercerts: Reconcile an enabled durable source with the live Slurper subscription.
 func (r *Relay) reconcileEnabledSourceLocked(ctx context.Context, source *models.Source, host *models.Host) error {
 	banned, err := r.sourceDomainIsBanned(ctx, host.Hostname)
 	if err != nil {
@@ -1071,12 +1073,14 @@ func (r *Relay) validateUnblockedSource(ctx context.Context, hostname string, so
 	return nil
 }
 
+// hypercerts: Persist a handoff request for an already-computed revision without mutating source state.
 func (r *Relay) queueSourceHandoff(ctx context.Context, host *models.Host, revision uint64, state models.SourceState) error {
 	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		return enqueueSourceHandoff(tx, host, revision, state)
 	})
 }
 
+// hypercerts: Atomically apply block state to the host, source revision, and handoff.
 func (r *Relay) applySourceBlock(ctx context.Context, source *models.Source, host *models.Host, state models.SourceState, status models.HostStatus) error {
 	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if err := tx.Model(&models.Host{}).Where("id = ?", host.ID).UpdateColumn("status", status).Error; err != nil {

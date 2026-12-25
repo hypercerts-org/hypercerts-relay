@@ -2,12 +2,14 @@ package relay
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -828,4 +830,167 @@ func TestNewRelayReconcilesDisabledAndRemovedHostStatus(t *testing.T) {
 		require.Equal(t, tc.want, storedHost.Status)
 		require.Equal(t, int64(42), storedHost.LastSeq)
 	}
+}
+
+func TestUnblockWaitsForNaturallyExitingSubscriptionBeforeReconnect(t *testing.T) {
+	ctx := context.Background()
+	fixture := newSourceFixture(t)
+	fixture.relayHeaderAttempt.Store(2)
+	r, db, _ := newSourceLifecycleRelay(t)
+	r.Slurper.waitAfterHandlerPanic = func(context.Context, int) bool { return true }
+
+	flushEntered := make(chan struct{})
+	releaseFlush := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseFlush) }) }
+	t.Cleanup(release)
+	var flushCalls atomic.Int32
+	r.Slurper.Config.PersistCursorCallback = func(ctx context.Context, cursors *[]HostCursor) error {
+		if flushCalls.Add(1) == 1 {
+			close(flushEntered)
+			<-releaseFlush
+		}
+		return r.PersistHostCursors(ctx, cursors)
+	}
+
+	validated, first := addPassedSource(t, r, fixture)
+	require.Eventually(t, func() bool {
+		return r.Slurper.SourceState(fixture.host) == "connected"
+	}, 5*time.Second, time.Millisecond)
+	require.NoError(t, first.conn.Close())
+
+	select {
+	case <-flushEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("naturally exiting subscription did not start its final cursor flush")
+	}
+	require.Eventually(t, func() bool {
+		var host models.Host
+		var source models.Source
+		if db.First(&host, validated.HostID).Error != nil {
+			return false
+		}
+		if db.Where("host_id = ?", validated.HostID).First(&source).Error != nil {
+			return false
+		}
+		return host.Status == models.HostStatusBanned && source.State == models.SourceStateDisabled
+	}, 5*time.Second, time.Millisecond)
+
+	unblockResult := make(chan error, 1)
+	go func() {
+		unblockResult <- r.SetSourceBlocked(ctx, fixture.host, false)
+	}()
+	select {
+	case err := <-unblockResult:
+		t.Fatalf("unblock completed before the naturally exiting subscription drained: %v", err)
+	case <-time.After(200 * time.Millisecond):
+	}
+	var duringWait models.Source
+	require.NoError(t, db.Where("host_id = ?", validated.HostID).First(&duringWait).Error)
+	require.Equal(t, models.SourceStateDisabled, duringWait.State)
+
+	release()
+	select {
+	case err := <-unblockResult:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("unblock did not finish after the old subscription drained")
+	}
+	replacement := fixture.next(t)
+	require.NotNil(t, replacement)
+	host, err := r.GetHostByID(ctx, validated.HostID)
+	require.NoError(t, err)
+	require.Equal(t, models.HostStatusOffline, host.Status)
+}
+
+func TestEnableWaitsForOutstandingCursorBatchAfterOldSubscriptionDrains(t *testing.T) {
+	ctx := context.Background()
+	fixture := newSourceFixture(t)
+	r, db, processed := newSourceLifecycleRelay(t)
+	validated, connection := addPassedSource(t, r, fixture)
+
+	connection.emit(t, &stream.XRPCStreamEvent{RepoIdentity: &comatproto.SyncSubscribeRepos_Identity{
+		Seq: 7, Did: "did:plc:abcdefghijklmnopqrstuvwx", Time: "2026-09-07T12:00:00Z",
+	}})
+	select {
+	case sequence := <-processed:
+		require.Equal(t, int64(7), sequence)
+	case <-time.After(5 * time.Second):
+		t.Fatal("source event was not processed")
+	}
+	require.Eventually(t, func() bool {
+		r.Slurper.subsLk.Lock()
+		sub := r.Slurper.subs[fixture.host]
+		r.Slurper.subsLk.Unlock()
+		if sub == nil {
+			return false
+		}
+		sub.UpdateSeq()
+		return sub.LastSeq.Load() == 7
+	}, 5*time.Second, time.Millisecond)
+
+	periodicEntered := make(chan struct{})
+	releasePeriodic := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releasePeriodic) }) }
+	t.Cleanup(release)
+	var callbackCalls atomic.Int32
+	r.Slurper.Config.PersistCursorCallback = func(ctx context.Context, cursors *[]HostCursor) error {
+		if callbackCalls.Add(1) == 1 {
+			close(periodicEntered)
+			<-releasePeriodic
+			return r.PersistHostCursors(ctx, cursors)
+		}
+		return errors.New("injected final flush failure")
+	}
+	r.Slurper.sourceDrainTimeout = 50 * time.Millisecond
+
+	periodicResult := make(chan error, 1)
+	go func() {
+		periodicResult <- r.Slurper.persistCursors(ctx)
+	}()
+	select {
+	case <-periodicEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("periodic cursor batch did not start")
+	}
+
+	_, err := r.SetSourceState(ctx, validated.HostID, validated.Revision, models.SourceStateDisabled)
+	require.ErrorIs(t, err, ErrSourceDrainTimeout)
+	var disabled models.Source
+	require.NoError(t, db.Where("host_id = ?", validated.HostID).First(&disabled).Error)
+	require.Equal(t, models.SourceStateDisabled, disabled.State)
+	require.Equal(t, validated.Revision+1, disabled.Revision)
+	require.False(t, r.Slurper.CheckIfSubscribed(fixture.host), "the old subscription should have left the registry")
+
+	_, err = r.SetSourceState(ctx, disabled.HostID, disabled.Revision, models.SourceStateEnabled)
+	require.ErrorIs(t, err, ErrSourceDrainTimeout)
+	var duringWait models.Source
+	require.NoError(t, db.Where("host_id = ?", validated.HostID).First(&duringWait).Error)
+	require.Equal(t, models.SourceStateDisabled, duringWait.State)
+	require.Equal(t, disabled.Revision, duringWait.Revision)
+	requireNoSourceConnection(t, fixture)
+
+	release()
+	select {
+	case err := <-periodicResult:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("periodic cursor batch did not finish")
+	}
+	host, err := r.GetHostByID(ctx, validated.HostID)
+	require.NoError(t, err)
+	require.Equal(t, int64(7), host.LastSeq)
+	require.Equal(t, models.HostStatusOffline, host.Status, "old batch must save while still disabled")
+
+	r.Slurper.sourceDrainTimeout = time.Second
+	enabled, err := r.SetSourceState(ctx, disabled.HostID, disabled.Revision, models.SourceStateEnabled)
+	require.NoError(t, err)
+	require.Equal(t, models.SourceStateEnabled, enabled.DesiredState)
+	resumed := fixture.next(t)
+	require.Equal(t, "7", resumed.cursor)
+	host, err = r.GetHostByID(ctx, validated.HostID)
+	require.NoError(t, err)
+	require.Equal(t, models.HostStatusOffline, host.Status, "replacement connection must not be active before cursor progress")
+	r.Slurper.Config.PersistCursorCallback = r.PersistHostCursors
 }

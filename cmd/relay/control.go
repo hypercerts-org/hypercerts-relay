@@ -197,6 +197,28 @@ func controlDecode(w http.ResponseWriter, r *http.Request, v any) bool {
 	}
 	return true
 }
+
+const (
+	controlReadHeaderTimeout = 5 * time.Second
+	controlReadTimeout       = 15 * time.Second
+	// hypercerts: The control server's write timer starts before request parsing,
+	// lock acquisition, and database work. Keep clear margin above the relay's
+	// 30s source drain bound so a timed-out drain can still return its JSON error
+	// and observed source state before the connection is closed.
+	controlWriteTimeout = 2 * relay.DefaultSourceDrainTimeout
+	controlIdleTimeout  = 30 * time.Second
+)
+
+func newControlServer(h http.Handler) *http.Server {
+	return &http.Server{
+		Handler:           h,
+		ReadHeaderTimeout: controlReadHeaderTimeout,
+		ReadTimeout:       controlReadTimeout,
+		WriteTimeout:      controlWriteTimeout,
+		IdleTimeout:       controlIdleTimeout,
+	}
+}
+
 func (s *Service) startControl(ctx context.Context, addr, tokenFile string) (func(), error) {
 	if addr == "" && tokenFile == "" {
 		return func() { /* No listener was started. */ }, nil
@@ -216,7 +238,7 @@ func (s *Service) startControl(ctx context.Context, addr, tokenFile string) (fun
 	if err != nil {
 		return nil, err
 	}
-	server := &http.Server{Handler: h, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 30 * time.Second}
+	server := newControlServer(h)
 	go func() {
 		if err := server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			s.logger.Error("private control listener stopped", "err", err)
