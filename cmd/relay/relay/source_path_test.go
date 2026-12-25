@@ -31,6 +31,9 @@ type sourceConnection struct {
 type sourceFixture struct {
 	host        string
 	connections chan *sourceConnection
+	// hypercerts: optional 1-based subscribeRepos attempt that answers as an atproto relay.
+	subscribeAttempts  atomic.Int32
+	relayHeaderAttempt atomic.Int32
 }
 
 func newSourceFixture(t *testing.T) *sourceFixture {
@@ -47,11 +50,19 @@ func newSourceFixture(t *testing.T) *sourceFixture {
 			http.NotFound(w, r)
 			return
 		}
-		conn, err := upgrader.Upgrade(w, r, nil)
+		relayHeader := f.relayHeaderAttempt.Load() == f.subscribeAttempts.Add(1)
+		var responseHeader http.Header
+		if relayHeader {
+			responseHeader = http.Header{"Server": []string{"atproto-relay"}}
+		}
+		conn, err := upgrader.Upgrade(w, r, responseHeader)
 		if err != nil {
 			return
 		}
 		defer conn.Close()
+		if relayHeader {
+			return
+		}
 		c := &sourceConnection{conn: conn, cursor: r.URL.Query().Get("cursor"), closed: make(chan struct{})}
 		f.connections <- c
 		defer close(c.closed)

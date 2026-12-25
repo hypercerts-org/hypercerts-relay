@@ -13,8 +13,16 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bluesky-social/indigo/cmd/relay/relay"
 	"github.com/stretchr/testify/require"
 )
+
+func TestControlWriteTimeoutOutlivesSourceDrain(t *testing.T) {
+	// The control write timer starts before request parsing, lock acquisition,
+	// and database work, so it must keep clear margin above the drain bound.
+	server := newControlServer(http.NewServeMux())
+	require.GreaterOrEqual(t, server.WriteTimeout, 2*relay.DefaultSourceDrainTimeout)
+}
 
 func TestPrivateControlAuthenticationAndSourceLifecycle(t *testing.T) {
 	svc, r, _ := newSourceHandlerService(t)

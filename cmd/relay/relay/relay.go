@@ -18,6 +18,45 @@ import (
 
 var tracer = otel.Tracer("relay")
 
+// hypercerts: Context-aware lock so source stop and status callbacks cannot deadlock.
+// contextMutex is a mutex whose acquisition can be abandoned when a context ends.
+// The zero value is ready for use.
+type contextMutex struct {
+	mu    sync.Mutex
+	token chan struct{}
+}
+
+func (m *contextMutex) ready() chan struct{} {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.token == nil {
+		m.token = make(chan struct{}, 1)
+		m.token <- struct{}{}
+	}
+	return m.token
+}
+
+func (m *contextMutex) Lock() {
+	<-m.ready()
+}
+
+func (m *contextMutex) Unlock() {
+	m.ready() <- struct{}{}
+}
+
+func (m *contextMutex) LockContext(ctx context.Context) error {
+	select {
+	case <-m.ready():
+		if err := ctx.Err(); err != nil {
+			m.ready() <- struct{}{}
+			return err
+		}
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 type Relay struct {
 	db          *gorm.DB
 	Dir         identity.Directory
@@ -28,7 +67,7 @@ type Relay struct {
 	Config      RelayConfig
 	// hypercerts: Serialize each account across source connections during migration.
 	eventLocks    [256]sync.Mutex
-	sourcesLk     sync.Mutex
+	sourcesLk     contextMutex
 	publicChecks  map[uint64]struct{}
 	publicCheckLk sync.Mutex
 	rates         *ratePolicies // hypercerts: Durable source/global event admission policy.
@@ -152,9 +191,17 @@ func (r *Relay) MigrateDatabase() error {
 	if err := r.db.AutoMigrate(models.Source{}, models.RecoveryReceipt{}, models.AccountSourceObservation{}, models.SourceHandoff{}); err != nil {
 		return err
 	}
-	return r.db.Exec(`INSERT INTO source (host_id, state, revision, validation_status, recovery_required, last_operation)
+	// hypercerts: Seed managed source policy for existing hosts before reconciliation.
+	if err := r.db.Exec(`INSERT INTO source (host_id, state, revision, validation_status, recovery_required, last_operation)
 		SELECT id, CASE WHEN status = 'banned' THEN 'disabled' ELSE 'enabled' END, 1, 'passed', true, 'migration'
-		FROM host WHERE true ON CONFLICT (host_id) DO NOTHING`).Error
+		FROM host WHERE true ON CONFLICT (host_id) DO NOTHING`).Error; err != nil {
+		return err
+	}
+	// hypercerts: Startup reconciliation reflects disabled or removed source policy as offline unless banned.
+	return r.db.Exec(`UPDATE host SET status = 'offline'
+		WHERE status <> 'banned' AND EXISTS (
+			SELECT 1 FROM source WHERE source.host_id = host.id AND source.state IN ('disabled', 'removed')
+		)`).Error
 }
 
 // simple check of connection to database

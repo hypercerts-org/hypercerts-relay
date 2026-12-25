@@ -46,11 +46,16 @@ Stop the old active Relay before allowing the candidate to acquire rate
 admission and begin source processing. Record the selected revision, candidate
 revision, snapshot identifier, owner paths/volumes, and cutover result.
 
+Do not point a preview candidate at the live Relay database or state volumes:
+startup migrations and disabled/removed host reconciliation write before the
+admission lease and can mutate state the serving predecessor reads. Preview on
+a copied state snapshot instead.
+
 Releases that store backfill jobs per repository (TECH-1008) convert job state
 the first time they open the Jetstream data directory. The conversion cannot be
 undone, so back up that directory before the candidate first opens it (not only
-before cutover), or start the candidate on a copy. That backup is the only
-rollback.
+before cutover), or start the candidate on a copy. Take any snapshot before the
+candidate first opens state; that backup is the only rollback.
 
 ## Restore after a failed migration or cutover
 
