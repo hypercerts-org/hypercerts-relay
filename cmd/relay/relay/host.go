@@ -82,6 +82,15 @@ func (r *Relay) UpdateHostStatus(ctx context.Context, hostID uint64, status mode
 				Updates(map[string]any{"state": models.SourceStateDisabled, "revision": gorm.Expr("revision + 1"), "last_operation": "ban", "recovery_required": true}).Error; err != nil {
 				return err
 			}
+			// hypercerts: carry open continuity-loss evidence to the ban's new source revision.
+			var source models.Source
+			if err := tx.Where(sourceHostIDPredicate, hostID).First(&source).Error; err != nil {
+				if !errors.Is(err, gorm.ErrRecordNotFound) {
+					return err
+				}
+			} else if err := carryOpenContinuityLoss(tx, hostID, source.Revision, source.RecoveryPolicyRevision); err != nil {
+				return err
+			}
 		}
 		return tx.Model(models.Host{}).Where("id = ?", hostID).Update("status", status).Error
 	})
