@@ -106,7 +106,7 @@ restart does not overflow the per-account verify queue:
 | `--live-verify-parallelism` | `JETSTREAM_LIVE_VERIFY_PARALLELISM` | 128 | Verification workers. Each account's verify queue holds twice this many events. `1` gives strict ordering with an unbounded queue and full backpressure. |
 | `--live-upstream-read-rate` | `JETSTREAM_LIVE_UPSTREAM_READ_RATE` | 500 | Maximum upstream frames read per second. `0` disables pacing. |
 | `--live-upstream-read-burst` | `JETSTREAM_LIVE_UPSTREAM_READ_BURST` | 0 | Frames read without waiting. `0` uses the verify parallelism. |
-| `--resync-interval` | `JETSTREAM_RESYNC_INTERVAL` | `10m` | Minimum interval between full-repo resyncs per DID (`0` uses the default; negative rejected at startup). Refused resyncs are counted in `jetstream_verifier_resyncs_throttled_total`. |
+| `--resync-interval` | `JETSTREAM_RESYNC_INTERVAL` | `10m` | Minimum interval between full-repo resyncs per DID (`0` uses the default; negative rejected at startup). With collection selection on, the repair scheduler enforces it across note deletion/recreation with a durable per-DID last-attempt record and floors retry backoff by it unless `--unlimited-resyncs` is set; with selection off, refused resyncs are counted in `jetstream_verifier_resyncs_throttled_total`. |
 
 Pacing bounds catch-up speed. At 500 frames per second, a backlog of one million
 Relay events takes about 35 minutes to replay. Raise the rate if the Relay's
@@ -116,9 +116,10 @@ recovery, as described below.
 
 Verification failures are logged once per account and failure class each minute.
 Later failures in that minute are counted and reported in one `verification
-failures repeated` line with the count and the last error. A resyncing account
-reports a failure for every commit it buffers. The
-`jetstream_verifier_failures_total` metric still counts every failure.
+failures repeated` line with the count and the last error. With collection
+selection off, a resyncing account reports a failure for every commit it
+buffers. The `jetstream_verifier_failures_total` metric still counts every
+failure.
 
 Failed-repo retries also repair repositories whose `getRepo` CAR omits up to 32
 record blocks that the serving PDS confirms absent (`RecordNotFound` from
@@ -126,12 +127,233 @@ record blocks that the serving PDS confirms absent (`RecordNotFound` from
 (counted in `jetstream_ingest_dropped_events_total{source="backfill",reason="record_unserved"}`),
 reconciliation removes stale archived rows, and the DID's chain state advances to
 the fetched commit. Repos missing interior MST nodes, more than 32 record blocks,
-or records the PDS still serves remain retryable. Known base limitation:
-`atmos v0.3.6` owns the live verifier resync walk internally without a
-resync-apply hook, so a repo that loses a record block only during live ingestion
-stays bounded to one download per `--resync-interval` rather than auto-repaired;
-direct-PDS backfill jobs (`internal/hypercerts/jobs/pds.go`) likewise retain
-strict completeness checks.
+or records the PDS still serves remain retryable. Known base limitation with
+collection selection off: `atmos v0.3.6` owns the live verifier resync walk
+internally without a resync-apply hook, so a repo that loses a record block only
+during live ingestion stays bounded to one download per `--resync-interval`
+rather than auto-repaired; direct-PDS backfill jobs
+(`internal/hypercerts/jobs/pds.go`) likewise retain strict completeness checks.
+With collection selection on, live repair downloads use direct `getRepo`
+fetches; a repo missing an interior or record block fails as `resync_failed`,
+backs off, and is never abandoned by that path.
+
+### Bounded per-DID repair pipeline
+
+With collection selection on, repair is note-first: a repository that fails
+verification or sends a full-repo `#sync` books a small durable repair note
+(`hypercerts/repair/need/<did-hash>`) before the live cursor can pass the event.
+The live consumer never waits for downloads, repair jobs, stage space, or inbox
+space.
+
+- **Verification and `#sync`:** the coordinator-mode verifier runs `PolicyError`.
+  Chain/inversion failures call `RequireRepair` with the failing commit rev;
+  `#sync` is intercepted at the verifier's `getRepo` transport and books a note
+  with `afterRev` equal to the current chain rev. A failed note write sets a
+  sticky latch that stops ingestion without advancing the cursor past the event.
+  Notes hold no payloads and are not capped.
+- **Fetch pool:** a steady-state `FetchScheduler` (separate from publish
+  workers) picks due notes with never-tried notes first, then retries in
+  due-time order (creation time breaks ties), one fetch per DID, and skips
+  DIDs with an active gate. It downloads `getRepo` directly through a plain
+  sync client (not the verifier's intercepting transport), validates the
+  commit DID, rev, data root, and signature against the same identity
+  directory, and checks `requiredRev`/`afterRev` only against the note. It
+  never reads or advances live verifier chain state during the download, so
+  live commits arriving while a repo downloads cannot make the fetch stale;
+  publish keeps newer rows and ratchets chain state forward. Failed fetches
+  back off durably with exponential delay (30s doubling to 1h plus jitter,
+  floored by `--resync-interval` unless `--unlimited-resyncs` is set, so the
+  default early retries wait 10m; 6h for `repo_deactivated`,
+  `repo_suspended`, `repo_takendown`, `repo_not_found`, `account_inactive`, or
+  a bad commit signature). A gated account event reporting `deleted` drops the
+  note immediately; three consecutive `repo_not_found` fetch failures
+  (`FetchHardFailureAbandonLimit`) also abandon it. Temporary account/repo
+  states and signature failures stay on the 6h retry and are not abandoned;
+  transient failures reset the abandonment streak and never abandon a note.
+  Abandonment is logged with DID and code and counted in the in-memory
+  `jetstream_repair_abandoned_total{reason=...}`. Per-DID `ResyncInterval` is
+  enforced here across note deletion/recreation by a durable last-attempt
+  record (pruned after the interval), survives restart, and is bypassed by
+  `--unlimited-resyncs`. `--resync-workers` (default `4`, max `32`) sizes this
+  pool.
+- **Stage and publish:** selected operations from the fetched repo are staged
+  under `<DataDir>/repair/stage/` in SHA-256-checked blobs whose temp file and
+  parent directory are fsynced before metadata commits. Staging re-projects the
+  retained ops under the current policy, so unselected payloads (including
+  deletes) never enter the job, inbox, stage files, logs, status, or metrics.
+  Publish workers write replacement/delete rows in bounded chunks, then commit
+  final rows, per-collection boundaries, promoted chain state, and (for repair
+  fetches) one scoped `KindSync` marker in one durable batch. No-op cuts write
+  nothing. A note is cleared only when a note-driven job reaches `PhaseComplete`
+  with a snapshot rev satisfying `requiredRev`/`afterRev` and the note token is
+  unchanged; otherwise the note stays and is rescheduled.
+- **Gated live events:** while a DID has an active repair job, its validated
+  live events are captured in an ordered durable inbox instead of the main
+  archive; unrelated DIDs continue normally. A gated commit that does not fit
+  its per-DID inbox budget is not archived: the live consumer books a note at
+  that commit's rev and skips later commits for that gate until it closes.
+  Account and identity events are always captured, even over the inbox limits.
+  A skipped commit's chain state is not promoted past the skipped rev. Drain
+  applies newer commits and chain state atomically with inbox deletion, applies
+  account/identity rows atomically with their replay ratchets and hosting state
+  (a failed append leaves no applied state ahead of the archive), reconciles
+  gated syncs, and revalidates policy under the admission token.
+- **Failure semantics:** every non-complete job leaves or creates a note
+  covering its failed snapshot/discarded revs. Publish and drain worker errors
+  retry durably with bounded backoff (5 attempts at 30s/1m/2m/4m, surviving
+  restart). If retries are exhausted, account and identity inbox records are
+  applied in order first; the job stays active with capped backoff until they
+  are applied and never terminalizes or lets orphan cleanup delete them. Only
+  commit/sync records are discarded, the note is raised to the highest
+  discarded rev, and the job then ends `incomplete`
+  (`publish_failed` or `worker_error`) with the note left. A `publish_failed`
+  job keeps its checksummed stage blob for operator recovery until a newer job
+  replaces that DID's job record or the terminal job is pruned (either removes
+  the blob). `stage_oversize` and
+  other deterministic terminal failures leave the note due after 6h
+  (`FetchHardDelay`) and log DID + code at a bounded rate. Failed-repo retries
+  and direct-PDS jobs share the per-DID gate; external jobs that fail without
+  skipped or discarded events rely on their own retry path instead of creating
+  a note.
+- **Startup and roll-forward:** startup verifies referenced blob checksums,
+  cleans temp/orphan blobs and empty inbox directories, restores active jobs and
+  gates, resumes staged jobs, creates missing notes for terminal non-complete
+  jobs, and drains leftover inbox records under terminal jobs. Leftover
+  account/identity inbox records at or below the applied-seq ratchet are
+  dropped; leftover commit/sync records older than the newest archived row for
+  the DID are discarded with a due `roll_forward` note at the archived rev so
+  newer archived state is never overwritten.
+
+Durable repair publication and gated live capture are bounded:
+
+| Flag | Environment | Default | Meaning |
+| --- | --- | --- | --- |
+| `--resync-workers` | `JETSTREAM_RESYNC_WORKERS` | `4` (max `32`) | Repair fetch worker pool size when collection selection is on. Lower values use less memory; selection-off ingestion keeps atmos's fixed 32 async resync workers. |
+| `--resync-timeout` | `JETSTREAM_RESYNC_TIMEOUT` | `2m` (range `1s`..`10m`) | Wall-clock ceiling for one coordinator-mode full-repo repair fetch (selection-off keeps atmos's 5m default). |
+| `--repair-max-active-jobs` | `JETSTREAM_REPAIR_MAX_ACTIVE_JOBS` | `64` | Maximum non-terminal durable repair jobs across DIDs, including draining jobs. |
+| `--repair-max-stage-bytes` | `JETSTREAM_REPAIR_MAX_STAGE_BYTES` | `32 MiB` | Global staged selected-byte budget (and per-job cap). |
+| `--repair-max-inbox-rows` | `JETSTREAM_REPAIR_MAX_INBOX_ROWS` | `4096` | Per-DID gated inbox row budget; an event with no selected rows counts as one row. |
+| `--repair-max-inbox-bytes` | `JETSTREAM_REPAIR_MAX_INBOX_BYTES` | `16 MiB` | Per-DID gated inbox payload-byte budget. |
+| `--repair-chunk-rows` | `JETSTREAM_REPAIR_CHUNK_ROWS` | `128` | Replacement rows published per short writer-lock chunk. |
+
+Zero uses the default; invalid negative/out-of-range values are rejected at
+startup. Publish workers default to two globally and one per known host;
+fetch workers run in their own pool so downloads or budget waits do not starve
+publication. Repair admission waits on the job or stage-byte budget log a
+bounded warning and increment `jetstream_repair_backpressure_total`; live
+ingestion never waits. Oversize selected replacements end the job as explicit
+`incomplete` (`stage_oversize`) with no boundary or rows published.
+
+Each repair job prepares a coherent archive cut, computes missing selected
+deletes, and publishes replacement/delete rows in bounded chunks while
+releasing writer locks between chunks so unrelated live writes proceed. A
+retry after a failed final metadata commit observes any prior marker row and
+persisted boundary, so it does not emit the marker or rows twice and re-stages
+the final chain-state advance in the retried durable batch. Policy revision
+changes before any chunk writes and with the same collection set are
+reprepared under the new revision; a different collection set, or a policy
+change after any chunk is durable, ends the job `incomplete`
+(`policy_changed`) and requests repository recovery under the new policy.
+Promotion-blocked DIDs without chain data or unblock authorization end
+`incomplete` (`chain_blocked`) before publishing rows; a gated valid sync lifts
+a promotion block only when its durable chain-state advance commits in the same
+final batch.
+
+After publication the worker drains the per-DID inbox in order. Commit records
+at or below the snapshot revision are dropped only when that snapshot is
+durable (a failed or interrupted external job applies them instead); newer commits append their
+selected rows and advance durable chain state in the same atomic durable batch
+as inbox-record deletion. Account and identity records preserve replay-ratchet
+ordering and hosting state; a gated sync record is reconciled as a scoped
+snapshot replacement. Drain revalidates the current policy through the
+admission token: commit rows are reprojected to the current collection set and
+a gated sync whose captured collection set no longer matches ends the job
+explicitly (`policy_changed`). A crash during drain resumes without duplicate
+rows or lost records: record deletion, rows, chain state, and attribution share
+one synced Pebble batch, and a retry after a segment flush whose Pebble commit
+failed checks the archive cut for already-durable rows before re-appending.
+A drain pass scans the DID's archive cut once and reuses that view across
+records (refreshing it after writes), and batches consecutive simple commit
+records into one writer append/final batch instead of one tiny block per
+record. Inbox drain terminates only while holding the coordinator lock with no
+remaining records or active inbox writers.
+
+Failed-repo retries and direct-PDS jobs acquire the same per-DID gate before
+reconciling. Retry jobs stage their already-projected selected rows through the
+coordinator; PDS jobs keep the existing `ApplyContext` commit check around the
+synchronous reconcile, then drain the inbox before reopening the gate. An
+interrupted external job is recovered as `incomplete` after draining its inbox.
+Operators retry incomplete/failure repairs through the existing repository
+recovery path (`POST /hypercerts/v1/jobs` with the repository's PDS and DIDs).
+Private repair metrics expose `jetstream_repair_needs`,
+`jetstream_repair_oldest_need_age_seconds`,
+`jetstream_repair_abandoned_total` (process-local counter reset on restart,
+labeled by last failure code or `account_deleted`; use Prometheus `increase()`
+or the `repair: abandoned durable repair note` log line), and
+`jetstream_repair_parked_needs{reason=...}` (notes with a recorded `lastError`,
+covering 6h parked retries and deterministic failures), plus queue depth/oldest
+age, active gates, inbox rows/bytes, stage bytes, chunk/publish progress,
+completions, bounded failure reasons, policy changes, backpressure waits, and
+recovered/stale jobs (refreshed periodically and on status reads); labels are
+bounded and payload-free.
+
+### Rollback and roll-forward
+
+Before rolling back to v0.13.0, drain repair work to zero. There is no repair
+panel on the status page; scrape `/metrics` and confirm all of these are zero:
+`jetstream_repair_needs`, `jetstream_repair_queue_depth`,
+`jetstream_repair_active_gates`, `jetstream_repair_inbox_rows`,
+`jetstream_repair_inbox_bytes`, and `jetstream_repair_stage_bytes`. Then stop
+the service and roll back the image.
+
+Some notes cannot drain to zero without operator action:
+`jetstream_repair_parked_needs{reason=...}` shows durable notes by their last
+failure code. A `stage_oversize` note stays parked until
+`--repair-max-stage-bytes` is raised enough for the selected replacement;
+temporary account/repo states (`repo_deactivated`, `repo_suspended`,
+`repo_takendown`, `account_inactive`) and bad commit signatures stay parked on
+6h retries until the source/account/key is fixed; transient failures
+(`resync_failed`, `invalid_repo`, `timeout`, `rate_limited`) retry forever;
+only repeated `repo_not_found` (three failures over about 12h) and a gated
+`deleted` account event abandon a note. If a note will not clear, fix the
+source or budget before rollback. If rollback must proceed anyway, record the
+affected DIDs and reasons from the logs first: they become explicit unrepaired
+holes, and v0.13.0 ignores the note keys and will not detect them because the
+DID's chain state may already be past the failed commit.
+
+`jetstream_repair_abandoned_total` is an in-memory counter that resets on
+restart, so check Prometheus `increase()` since the upgrade or the
+`repair: abandoned durable repair note` log lines (which include DID and code)
+for abandoned holes such as deleted accounts or repeated not-found repos.
+
+v0.13.0 ignores the `hypercerts/repair/*` keys and `<data>/repair/`. Notes and
+any leftover jobs/inbox files remain on disk. v0.13.0 does not process
+inbox-captured account, identity, or commit events, so rolling back before the
+drain leaves those events pending rather than archived by v0.13.0.
+
+Rolling forward to this version preserves newer v0.13.0 archive state: queued
+account/identity inbox records at or below the durable applied-seq ratchet are
+dropped, and queued commit/sync records older than the newest archived row for
+the DID are discarded with a `roll_forward` repair note at the archived rev so
+the next repair covers any missing state. Staged jobs still use the writer's
+snapshot merge, so newer v0.13.0 rows win over older replacement rows.
+
+Known limits: repair fetches still materialize one full repository per active
+repair fetch worker (up to `--resync-workers`; selection-off uses atmos's fixed
+32-worker async pool) in process memory before staging; the deferred upstream
+hook would remove that residual limit. Repair publishes selected current-state
+replacements; it does not reconstruct historical event gaps outside the
+selected replacement scope. With collection selection off, atmos keeps its
+legacy `PolicyResync` inline async path, fixed 32-worker pool, and default 5m
+resync timeout, and no durable notes/inbox are used. The initial bootstrap-time
+live consumer uses the same coordinator-mode `PolicyError` verifier and books
+durable notes through the repair booking dependency, but it does not run inbox
+capture or the repair fetch scheduler; bootstrap backfill owns repository
+materialization, and notes booked during bootstrap are fetched once steady
+state starts. Steady-state live ingest, failed-repo retry, and direct-PDS jobs
+use the full repair pipeline. The repair benchmark measures only the
+selected-row projection boundary, not end-to-end staging/publish/drain or
+per-worker full-repo memory/network cost.
 
 ## Hypercerts policy work
 

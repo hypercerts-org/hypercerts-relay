@@ -64,6 +64,7 @@ import (
 	"time"
 
 	"github.com/bluesky-social/jetstream/internal/hypercerts/selection"
+	"github.com/bluesky-social/jetstream/internal/ingest/repair"
 	"github.com/bluesky-social/jetstream/internal/jetstreamd"
 	"github.com/bluesky-social/jetstream/internal/version"
 	"github.com/bluesky-social/jetstream/internal/xrpcapi"
@@ -303,9 +304,52 @@ func serveCommand() *cli.Command {
 			// hypercerts: Ported from upstream 3b2e5b2 (TECH-1011).
 			&cli.DurationFlag{
 				Name:    "resync-interval",
-				Usage:   "Minimum time between full-repo resyncs of any one DID. Each resync re-archives the whole repo, so this bounds what a repo that keeps failing verification costs. 0 uses the production default.",
+				Usage:   "Minimum time between full-repo resyncs of any one DID, including across repair-note deletion/recreation (durable last-attempt record), and floors repair retry backoff unless --unlimited-resyncs is set. Each resync re-archives the whole repo. 0 uses the production default.",
 				Sources: cli.EnvVars("JETSTREAM_RESYNC_INTERVAL"),
 				Value:   jetstreamd.DefaultResyncInterval,
+			},
+			// hypercerts: Durable repair pipeline limits (TECH-1171).
+			&cli.IntFlag{
+				Name:    "repair-max-active-jobs",
+				Usage:   "Maximum durable per-DID repair jobs active at once. 0 uses the production default.",
+				Sources: cli.EnvVars("JETSTREAM_REPAIR_MAX_ACTIVE_JOBS"),
+				Value:   repair.DefaultMaxActiveJobs,
+			},
+			&cli.Int64Flag{
+				Name:    "repair-max-stage-bytes",
+				Usage:   "Global durable repair stage byte budget (and per-job cap). 0 uses the production default.",
+				Sources: cli.EnvVars("JETSTREAM_REPAIR_MAX_STAGE_BYTES"),
+				Value:   repair.DefaultMaxStageBytes,
+			},
+			&cli.IntFlag{
+				Name:    "repair-max-inbox-rows",
+				Usage:   "Per-DID durable gated inbox row budget. 0 uses the production default.",
+				Sources: cli.EnvVars("JETSTREAM_REPAIR_MAX_INBOX_ROWS"),
+				Value:   repair.DefaultMaxInboxRows,
+			},
+			&cli.Int64Flag{
+				Name:    "repair-max-inbox-bytes",
+				Usage:   "Per-DID durable gated inbox byte budget. 0 uses the production default.",
+				Sources: cli.EnvVars("JETSTREAM_REPAIR_MAX_INBOX_BYTES"),
+				Value:   repair.DefaultMaxInboxBytes,
+			},
+			&cli.IntFlag{
+				Name:    "repair-chunk-rows",
+				Usage:   "Replacement rows published per bounded chunk between live writes. 0 uses the production default.",
+				Sources: cli.EnvVars("JETSTREAM_REPAIR_CHUNK_ROWS"),
+				Value:   repair.DefaultChunkRows,
+			},
+			&cli.IntFlag{
+				Name:    "resync-workers",
+				Usage:   "Repair fetch worker pool size when collection selection is on. 0 uses the default (4); max 32. Lower values use less memory. With selection off, atmos keeps its fixed 32 async resync workers.",
+				Sources: cli.EnvVars("JETSTREAM_RESYNC_WORKERS"),
+				Value:   jetstreamd.DefaultResyncWorkers,
+			},
+			&cli.DurationFlag{
+				Name:    "resync-timeout",
+				Usage:   "Wall-clock timeout for one coordinator-mode full-repo repair fetch (selection-off keeps atmos's 5m default). 0 uses the production default (2m); range 1s..10m.",
+				Sources: cli.EnvVars("JETSTREAM_RESYNC_TIMEOUT"),
+				Value:   jetstreamd.DefaultResyncTimeout,
 			},
 			&cli.IntFlag{
 				Name:    "failed-repo-retry-workers",
@@ -553,7 +597,14 @@ func serveOptionsFromCommand(cmd *cli.Command) (jetstreamd.Options, error) {
 		BackfillRepos:                  backfillRepos,
 		SkipMergeDiscovery:             skipMergeDiscovery,
 		FailedRepoRetryInterval:        cmd.Duration("failed-repo-retry-interval"),
-		ResyncInterval:                 cmd.Duration("resync-interval"), // hypercerts: TECH-1011
+		ResyncInterval:                 cmd.Duration("resync-interval"),     // hypercerts: TECH-1011
+		ResyncWorkers:                  cmd.Int("resync-workers"),           // hypercerts: TECH-1171
+		ResyncTimeout:                  cmd.Duration("resync-timeout"),      // hypercerts: TECH-1171
+		RepairMaxActiveJobs:            cmd.Int("repair-max-active-jobs"),   // hypercerts: TECH-1171
+		RepairMaxStageBytes:            cmd.Int64("repair-max-stage-bytes"), // hypercerts: TECH-1171
+		RepairMaxInboxRows:             cmd.Int("repair-max-inbox-rows"),    // hypercerts: TECH-1171
+		RepairMaxInboxBytes:            cmd.Int64("repair-max-inbox-bytes"), // hypercerts: TECH-1171
+		RepairChunkRows:                cmd.Int("repair-chunk-rows"),        // hypercerts: TECH-1171
 		FailedRepoRetryWorkers:         cmd.Int("failed-repo-retry-workers"),
 		FailedRepoRetryHostWorkers:     cmd.Int("failed-repo-retry-host-workers"),
 		FailedRepoRetryMaxDelay:        cmd.Duration("failed-repo-retry-max-delay"),

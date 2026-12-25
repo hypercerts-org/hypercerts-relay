@@ -15,6 +15,7 @@ import (
 	"github.com/bluesky-social/jetstream/internal/hypercerts/attribution"
 	"github.com/bluesky-social/jetstream/internal/hypercerts/policygate"
 	"github.com/bluesky-social/jetstream/internal/ingest"
+	"github.com/bluesky-social/jetstream/internal/ingest/repair"
 	"github.com/bluesky-social/jetstream/internal/ingest/syncstate"
 	"github.com/bluesky-social/jetstream/internal/store"
 	"github.com/cockroachdb/pebble"
@@ -76,6 +77,11 @@ type RetryConfig struct {
 	// DownloadTimeout (observed with pds1.podping.at during the #299
 	// incident).
 	DownloadTimeout time.Duration
+
+	// hypercerts: Repair coordinator (TECH-1171). When set, managed
+	// resync retries gate the DID and publish through the durable repair
+	// pipeline instead of publishing directly.
+	Repair *repair.Coordinator
 
 	// hypercerts: SyncStateStore, when non-nil, lets a PDS-confirmed
 	// unserved-record repair advance the DID's chain state to the fetched
@@ -199,6 +205,7 @@ func newRetryRunner(cfg RetryConfig) (*retryRunner, error) {
 	handler.attribution = cfg.Attribution
 	handler.streamID = cfg.AttributionStreamID
 	handler.SetDropMetrics(cfg.DropMetrics)
+	handler.SetRepair(cfg.Repair) // hypercerts: TECH-1171
 	return &retryRunner{
 		cfg:             cfg,
 		syncClient:      atmossync.NewClient(atmossync.Options{Client: xc}),
@@ -389,7 +396,9 @@ func (r *retryRunner) tryRepo(ctx context.Context, cand retryCandidate) (string,
 	if len(unserved) > 0 && r.cfg.SyncStateStore != nil && r.cfg.SyncStateStore.IsChainPromotionBlocked(cand.DID) {
 		return host, viaFallback, syncstate.ErrChainPromotionBlocked
 	}
-	if err := r.handler.HandleRepoResync(ctx, cand.DID, rp, commit, unserved); err != nil {
+	// hypercerts: carry the retry target host/PDS into the repair coordinator (TECH-1171).
+	handlerCtx := repair.WithTarget(ctx, cand.Host, cand.PDS)
+	if err := r.handler.HandleRepoResync(handlerCtx, cand.DID, rp, commit, unserved); err != nil {
 		if isLocalHandlerError(err) {
 			return host, viaFallback, localRetryError{err: err}
 		}

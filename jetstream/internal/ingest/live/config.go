@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/bluesky-social/jetstream/internal/ingest"
+	"github.com/bluesky-social/jetstream/internal/ingest/repair"
 	"github.com/bluesky-social/jetstream/internal/ingest/syncstate"
 	"github.com/bluesky-social/jetstream/internal/store"
 	"github.com/bluesky-social/jetstream/internal/tombstone"
@@ -40,6 +41,28 @@ const (
 	// resumes from it, and the merge step will not rewrite it.
 	CursorKey = "relay/cursor"
 )
+
+// hypercerts: RepairBooking is the narrow repair dependency the live consumer needs in
+// both bootstrap and steady state: latch inspection and exact-rev booking.
+type RepairBooking interface {
+	BookingFailed() error
+	RequireRepair(did, reason, requiredRev string) error
+}
+
+// hypercerts: RepairInbox is the steady-state repair dependency available to the live
+// consumer: gate inspection and non-blocking inbox capture. It deliberately
+// excludes resync admission and any waiting/budget operations.
+type RepairInbox interface {
+	IsGated(did string) bool
+	TryEnqueueInbox(ctx context.Context, in repair.InboxInput) (repair.InboxEnqueueOutcome, error)
+}
+
+// hypercerts: RepairCoordinator is the complete repair dependency the live consumer may
+// hold in steady state.
+type RepairCoordinator interface {
+	RepairBooking
+	RepairInbox
+}
 
 // Config controls Consumer behavior.
 type Config struct {
@@ -128,6 +151,15 @@ type Config struct {
 	// durability. If set, Consumer commits its staged chain/hosting writes in
 	// the same pebble batch as the relay cursor after a segment block fsyncs.
 	SyncStateStore *syncstate.PebbleStateStore
+
+	// hypercerts: Repair owns durable per-DID repair jobs, gates, and inbox
+	// capture for live events during a repair. Steady-state only; bootstrap
+	// passes RepairBooking instead.
+	Repair RepairCoordinator
+	// hypercerts: RepairBooking is the narrow booking dependency used in both
+	// bootstrap and steady state (durable need booking and its fatal latch).
+	// When Repair is set it is used automatically.
+	RepairBooking RepairBooking
 
 	// Tombstones, when set, is updated after each event is durably appended
 	// and assigned a seq. Steady-state passes use it as their live in-memory

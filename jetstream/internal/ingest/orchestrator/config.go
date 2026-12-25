@@ -16,6 +16,7 @@ import (
 	"github.com/bluesky-social/jetstream/internal/ingest"
 	"github.com/bluesky-social/jetstream/internal/ingest/backfill"
 	"github.com/bluesky-social/jetstream/internal/ingest/live"
+	"github.com/bluesky-social/jetstream/internal/ingest/repair"
 	"github.com/bluesky-social/jetstream/internal/ingest/syncstate"
 	"github.com/bluesky-social/jetstream/internal/store"
 	"github.com/bluesky-social/jetstream/internal/timestamp"
@@ -52,6 +53,8 @@ type Config struct {
 
 	// hypercerts: Filter record materialization with the shared durable policy.
 	CollectionPolicy *selection.Manager
+	// hypercerts: Durable per-DID repair coordinator (TECH-1171). Optional.
+	Repair *repair.Coordinator
 	// Optional managed attribution is deliberately off unless a manager is supplied.
 	BackfillJobs               *jobs.Manager
 	Attribution                *attribution.Manager

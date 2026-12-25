@@ -40,6 +40,14 @@ const (
 	// hypercerts: Live ingestion verify sizing and read pacing (TECH-883).
 	DefaultLiveVerifyParallelism = live.DefaultVerifyParallelism
 	DefaultLiveUpstreamReadRate  = live.DefaultUpstreamReadRate
+	// hypercerts: Bounded repair fetch pool size when collection selection is
+	// on (TECH-1171). With selection off, atmos keeps its fixed 32-worker
+	// async resync pool regardless of this option.
+	DefaultResyncWorkers = 4
+	MaxResyncWorkers     = 32
+	DefaultResyncTimeout = 2 * time.Minute
+	MinResyncTimeout     = time.Second
+	MaxResyncTimeout     = 10 * time.Minute
 	// hypercerts: Repositories one direct-PDS backfill job acquires at once (TECH-901).
 	DefaultPDSJobRepoWorkers = 2
 	MaxPDSJobRepoWorkers     = 32
@@ -113,9 +121,11 @@ type Options struct {
 	FailedRepoRetryHostWorkers     int
 	FailedRepoRetryMaxDelay        time.Duration
 	// hypercerts: Ported from upstream 3b2e5b2 (TECH-1011).
-	// ResyncInterval is how often the verifier may full-repo resync any
-	// one DID. Zero is DefaultResyncInterval; negative is rejected at
-	// Build.
+	// ResyncInterval is the minimum interval between full-repo resyncs of
+	// any one DID. With collection selection on the repair scheduler enforces
+	// it across note deletion/recreation via a durable last-attempt record
+	// and floors retry backoff; selection-off enforces it in the verifier.
+	// Zero is DefaultResyncInterval; negative is rejected at Build.
 	ResyncInterval time.Duration
 
 	// hypercerts: UnlimitedResyncs lifts the verifier's per-DID resync
@@ -123,6 +133,24 @@ type Options struct {
 	// resyncs one DID many times within seconds and expects every resync
 	// to run. Matches upstream 3f562de (TECH-1011).
 	UnlimitedResyncs bool
+
+	// hypercerts: ResyncWorkers bounds the durable repair fetch pool when
+	// collection selection is on (TECH-1171). Zero uses DefaultResyncWorkers
+	// (4); negative or above MaxResyncWorkers is rejected. With selection off
+	// atmos keeps its fixed 32-worker async resync pool.
+	ResyncWorkers int
+	// hypercerts: ResyncTimeout bounds one coordinator-mode repair fetch
+	// (TECH-1171). Selection-off ingestion keeps atmos's 5m default. Zero uses
+	// DefaultResyncTimeout; out-of-range values are rejected.
+	ResyncTimeout time.Duration
+
+	// hypercerts: Durable repair pipeline budgets (TECH-1171). Zero uses the
+	// conservative defaults in internal/ingest/repair.
+	RepairMaxActiveJobs int
+	RepairMaxStageBytes int64
+	RepairMaxInboxRows  int
+	RepairMaxInboxBytes int64
+	RepairChunkRows     int
 
 	// DisableRepoActionRateLimits disables the per-source-IP limiter for
 	// expensive operator-triggered repo actions on the status UI.
@@ -227,6 +255,22 @@ func (o Options) effectiveResyncInterval() time.Duration {
 		return o.ResyncInterval
 	}
 	return DefaultResyncInterval
+}
+
+// hypercerts: effective repair fetch pool size (TECH-1171).
+func (o Options) effectiveResyncWorkers() int {
+	if o.ResyncWorkers > 0 {
+		return o.ResyncWorkers
+	}
+	return DefaultResyncWorkers
+}
+
+// hypercerts: effective repair fetch timeout (TECH-1171).
+func (o Options) effectiveResyncTimeout() time.Duration {
+	if o.ResyncTimeout > 0 {
+		return o.ResyncTimeout
+	}
+	return DefaultResyncTimeout
 }
 
 func (o Options) effectiveBackfillGlobalDownloads() int {

@@ -129,9 +129,15 @@ func (o *Orchestrator) openBootstrapLive(liveSegmentsDir string) (*live.Consumer
 			return gate, nil
 		}
 	}
+	// hypercerts: bootstrap books repair needs without steady-state inbox capture (TECH-1171).
+	var repairBooking live.RepairBooking
+	if o.cfg.Repair != nil {
+		repairBooking = o.cfg.Repair
+	}
 	return live.Open(live.Config{
 		// hypercerts: Bootstrap and restart share the same persisted collection policy.
 		CollectionPolicy:     o.cfg.CollectionPolicy,
+		RepairBooking:        repairBooking, // hypercerts: TECH-1171
 		Attribution:          o.cfg.BootstrapAttribution,
 		AttributionDomain:    o.cfg.BootstrapAttributionDomain,
 		AttributionStreamID:  o.cfg.AttributionStreamID,

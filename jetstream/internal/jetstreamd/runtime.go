@@ -30,6 +30,7 @@ import (
 	"github.com/bluesky-social/jetstream/internal/ingest/backfill"
 	"github.com/bluesky-social/jetstream/internal/ingest/live"
 	"github.com/bluesky-social/jetstream/internal/ingest/orchestrator"
+	"github.com/bluesky-social/jetstream/internal/ingest/repair"
 	"github.com/bluesky-social/jetstream/internal/ingest/syncstate"
 	"github.com/bluesky-social/jetstream/internal/lifecycle"
 	"github.com/bluesky-social/jetstream/internal/manifest"
@@ -52,7 +53,6 @@ import (
 	"github.com/jcalabro/gt"
 	"github.com/jcalabro/jttp"
 	"golang.org/x/sync/errgroup"
-	"golang.org/x/time/rate"
 )
 
 const selectedAttributionDomain = "selected-stream"
@@ -81,14 +81,18 @@ type Runtime struct {
 	// hypercerts: verifierMetrics exposes verifier failure and throttled-resync counters (TECH-1011).
 	verifierMetrics *obs.VerifierMetrics
 	// recovery books durable jobs for events shed by the verify queue.
-	recovery        *recoveryCoalescer
-	orchestrator    *orchestrator.Orchestrator
-	importer        *importer.Manager
-	importRunCtx    context.Context
-	cancelImport    context.CancelFunc
-	steadyReady     chan struct{}
-	steadyReadyOnce sync.Once
-	server          *server.Server
+	recovery *recoveryCoalescer
+	// hypercerts: Durable bounded per-DID repair pipeline (TECH-1171).
+	repair           *repair.Coordinator
+	directory        *identity.Directory
+	repairSyncClient *atmossync.Client
+	orchestrator     *orchestrator.Orchestrator
+	importer         *importer.Manager
+	importRunCtx     context.Context
+	cancelImport     context.CancelFunc
+	steadyReady      chan struct{}
+	steadyReadyOnce  sync.Once
+	server           *server.Server
 
 	runMu     sync.Mutex
 	runCancel context.CancelFunc
@@ -164,6 +168,24 @@ func Build(ctx context.Context, opts Options) (*Runtime, error) {
 	// hypercerts: reject negative ResyncInterval at Build (TECH-1011, upstream 3b2e5b2).
 	if opts.ResyncInterval < 0 {
 		return nil, fmt.Errorf("serve: --resync-interval must be >= 0 (ResyncInterval must be >= 0), got %s", opts.ResyncInterval)
+	}
+	// hypercerts: validate repair fetch pool workers and timeout (TECH-1171).
+	if opts.ResyncWorkers < 0 || opts.ResyncWorkers > MaxResyncWorkers {
+		return nil, fmt.Errorf("serve: --resync-workers must be in 0..%d (ResyncWorkers), got %d", MaxResyncWorkers, opts.ResyncWorkers)
+	}
+	if opts.ResyncTimeout < 0 || (opts.ResyncTimeout > 0 && (opts.ResyncTimeout < MinResyncTimeout || opts.ResyncTimeout > MaxResyncTimeout)) {
+		return nil, fmt.Errorf("serve: --resync-timeout must be 0 or in %s..%s (ResyncTimeout), got %s", MinResyncTimeout, MaxResyncTimeout, opts.ResyncTimeout)
+	}
+	for name, value := range map[string]int64{
+		"repair-max-active-jobs": int64(opts.RepairMaxActiveJobs),
+		"repair-max-stage-bytes": opts.RepairMaxStageBytes,
+		"repair-max-inbox-rows":  int64(opts.RepairMaxInboxRows),
+		"repair-max-inbox-bytes": opts.RepairMaxInboxBytes,
+		"repair-chunk-rows":      int64(opts.RepairChunkRows),
+	} {
+		if value < 0 {
+			return nil, fmt.Errorf("serve: --%s must be >= 0, got %d", name, value)
+		}
 	}
 	if opts.CompactionRewriteWorkers < 0 {
 		return nil, fmt.Errorf("serve: --compaction-rewrite-workers must be >= 0 (CompactionRewriteWorkers must be >= 0), got %d", opts.CompactionRewriteWorkers)
@@ -383,10 +405,56 @@ func Build(ctx context.Context, opts Options) (*Runtime, error) {
 		Cache:                  identcache.New(metaStore, identcache.DefaultTTL),
 		SkipHandleVerification: true,
 	}
+	rt.directory = directory // hypercerts: repair fetch and policy recovery share the identity directory (TECH-1171).
 
 	stateStore := syncstate.New(metaStore)
 	tombstones := tombstone.New()
-	syncClient := atmossync.NewClient(atmossync.Options{Client: xrpcClient})
+
+	// hypercerts: Durable per-DID repair pipeline shared by steady live ingest,
+	// failed-repo retries, and direct-PDS jobs (TECH-1171). It requires the
+	// durable collection policy/attribution opened only under selection. Opened
+	// before the verifier so coordinator mode can wire PolicyError and durable
+	// booking into the verifier options.
+	if opts.CollectionSelection {
+		repairCoordinator, err := repair.Open(repair.Config{
+			Store:          metaStore,
+			DataDir:        opts.DataDir,
+			FS:             opts.StorageFS,
+			Policy:         rt.CollectionPolicy,
+			Writer:         func() *ingest.Writer { return writerPtr.Load() },
+			Attribution:    eventAttribution,
+			StreamID:       selectedStreamID,
+			SyncStateStore: stateStore,
+			Logger:         processLogger,
+			Metrics:        repair.NewMetrics(metrics.Registry),
+			MaxActiveJobs:  opts.RepairMaxActiveJobs,
+			MaxStageBytes:  opts.RepairMaxStageBytes,
+			MaxInboxRows:   opts.RepairMaxInboxRows,
+			MaxInboxBytes:  opts.RepairMaxInboxBytes,
+			ChunkRows:      opts.RepairChunkRows,
+			OnPolicyChanged: func(ctx context.Context, did string) error {
+				if rt.BackfillJobs == nil {
+					return errors.New("repair policy-changed recovery requires backfill jobs")
+				}
+				ident, err := directory.LookupDID(ctx, atmos.DID(did))
+				if err != nil {
+					return err
+				}
+				if ident == nil || ident.PDSEndpoint() == "" {
+					return errors.New("repair policy-changed DID has no PDS endpoint")
+				}
+				_, err = rt.BackfillJobs.RequestRepositoryRecovery(ident.PDSEndpoint(), []string{did}, "")
+				return err
+			},
+		})
+		if err != nil {
+			return fail(fmt.Errorf("serve: open repair coordinator: %w", err))
+		}
+		rt.repair = repairCoordinator
+		// Repair fetches use their own plain sync client so they never pass
+		// through the verifier's #sync intercepting transport.
+		rt.repairSyncClient = atmossync.NewClient(atmossync.Options{Client: xrpcClient})
+	}
 
 	coldRd := subscribe.NewColdReader(subscribe.ColdReaderConfig{
 		Manifest:        mft,
@@ -417,26 +485,15 @@ func Build(ctx context.Context, opts Options) (*Runtime, error) {
 	verifyFailures := newVerifyFailureLog(verifierLogger)
 	rt.verifyFailures = verifyFailures
 	rt.verifierMetrics = verifierMetrics
-	verifier, err := atmossync.NewVerifier(atmossync.VerifierOptions{
-		Directory:  directory,
-		StateStore: stateStore,
-		SyncClient: gt.Some(syncClient),
-		// hypercerts: One full-repo resync per DID per ResyncInterval
-		// (upstream 3f562de + 3b2e5b2, TECH-1011). atmos's default budget
-		// (burst 5, refilling 5 a minute) let one broken repo drive
-		// continuous getRepo downloads of its whole size.
-		ResyncLimit: gt.Some(func() rate.Limit {
-			if opts.UnlimitedResyncs {
-				return rate.Inf
-			}
-			return rate.Every(opts.effectiveResyncInterval())
-		}()),
-		ResyncBurst: gt.Some(1),
-		OnVerificationFailure: gt.Some(func(did atmos.DID, vErr error) {
-			class := obs.Classify(vErr)
-			verifierMetrics.IncFailure(class)
-			verifyFailures.observe(string(did), class, vErr)
-		}),
+	// hypercerts: coordinator-mode verifier wiring lives in verifier.go (TECH-1171).
+	verifier, err := newRuntimeVerifier(verifierBuildConfig{
+		opts:            opts,
+		directory:       directory,
+		stateStore:      stateStore,
+		relayClient:     xrpcClient,
+		repair:          rt.repair,
+		verifierMetrics: verifierMetrics,
+		verifyFailures:  verifyFailures,
 	})
 	if err != nil {
 		return fail(fmt.Errorf("serve: build verifier: %w", err))
@@ -540,6 +597,7 @@ func Build(ctx context.Context, opts Options) (*Runtime, error) {
 	orch, err := orchestrator.New(orchestrator.Config{
 		// hypercerts: A single policy owner spans bootstrap, live, retries and restart.
 		CollectionPolicy:           rt.CollectionPolicy,
+		Repair:                     rt.repair, // hypercerts: TECH-1171
 		DroppedEvents:              recoverySink(recovery),
 		BackfillJobs:               rt.BackfillJobs,
 		Attribution:                eventAttribution,
@@ -961,6 +1019,36 @@ func (r *Runtime) WaitSteadyState(ctx context.Context) error {
 	}
 }
 
+// hypercerts: newRepairFetchScheduler builds the steady-state repair fetch pool. Fetching
+// passes nil Collections so the fetcher resolves the coordinator's active
+// collection policy at fetch time; staging re-projects retained ops under the
+// policy current at staging.
+func (r *Runtime) newRepairFetchScheduler() (*repair.FetchScheduler, error) {
+	if r.repair == nil || r.directory == nil || r.repairSyncClient == nil {
+		return nil, errors.New("runtime: repair fetch scheduler requires repair, identity directory, and sync client")
+	}
+	fetcher, err := repair.NewResyncNoteFetcher(repair.ResyncNoteFetcherConfig{
+		Directory:   r.directory,
+		SyncClient:  r.repairSyncClient,
+		Coordinator: r.repair,
+		Collections: nil,
+		Timeout:     r.opts.effectiveResyncTimeout(),
+	})
+	if err != nil {
+		return nil, err
+	}
+	return repair.NewFetchScheduler(repair.FetchSchedulerConfig{
+		Needs:            r.repair.Needs(),
+		Fetcher:          fetcher,
+		Workers:          r.opts.effectiveResyncWorkers(),
+		ResyncInterval:   r.opts.effectiveResyncInterval(),
+		UnlimitedResyncs: r.opts.UnlimitedResyncs,
+		Skip:             r.repair.FetchSkipped,
+		GateChanges:      r.repair.FetchGateChanges(),
+		Logger:           r.processLogger,
+	})
+}
+
 // Run starts the constructed service graph and blocks until shutdown or a
 // fatal subsystem error.
 func (r *Runtime) Run(ctx context.Context) (runErr error) {
@@ -1027,6 +1115,26 @@ func (r *Runtime) Run(ctx context.Context) (runErr error) {
 	g.Go(r.goroutineRoot("orchestrator", func() error {
 		return r.orchestrator.Run(gctx)
 	}))
+
+	// hypercerts: run the durable repair coordinator and fetch scheduler after steady state (TECH-1171).
+	if r.repair != nil {
+		g.Go(r.goroutineRoot("repair", func() error {
+			if err := r.WaitSteadyState(gctx); err != nil {
+				return err
+			}
+			return r.repair.Run(gctx)
+		}))
+		g.Go(r.goroutineRoot("repair_fetch", func() error {
+			if err := r.WaitSteadyState(gctx); err != nil {
+				return err
+			}
+			scheduler, err := r.newRepairFetchScheduler()
+			if err != nil {
+				return err
+			}
+			return scheduler.Run(gctx)
+		}))
+	}
 
 	// hypercerts: Resume durable scoped jobs only after the steady-state writer is ready.
 	if r.BackfillJobs != nil {

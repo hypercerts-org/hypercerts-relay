@@ -106,6 +106,16 @@ func (p *SnapshotPlan) Close() error {
 	return nil
 }
 
+// HasSyncMarker reports whether the prepared archive cut already contains a
+// scoped KindSync marker at rev (for example one written by a failed final
+// repair batch whose segment bytes preceded the Pebble commit).
+func (p *SnapshotPlan) HasSyncMarker(rev string) bool {
+	if p == nil || p.base == nil || rev == "" {
+		return false
+	}
+	return p.base.syncMarkers[rev]
+}
+
 type snapshotWatchRow struct{ event segment.Event }
 
 type snapshotWatch struct {
@@ -230,8 +240,12 @@ func (s *snapshotArchiveState) clone() *snapshotArchiveState {
 	out := &snapshotArchiveState{
 		latest:             make(map[string]segment.Event, len(s.latest)),
 		syncRev:            s.syncRev,
+		syncMarkers:        map[string]bool{},
 		accountSeq:         s.accountSeq,
 		accountUnavailable: s.accountUnavailable,
+	}
+	for rev := range s.syncMarkers {
+		out.syncMarkers[rev] = true
 	}
 	for key, row := range s.latest {
 		out.latest[key] = row
@@ -282,7 +296,7 @@ func (w *Writer) PrepareSnapshot(ctx context.Context, snapshot Snapshot) (*Snaps
 			w.releaseSnapshotWatch(watchID)
 		}
 	}
-	state := &snapshotArchiveState{latest: map[string]segment.Event{}}
+	state := &snapshotArchiveState{latest: map[string]segment.Event{}, syncMarkers: map[string]bool{}}
 	if err := w.scanPreparedSnapshot(ctx, snapshot, cut, state); err != nil {
 		release()
 		return nil, err
