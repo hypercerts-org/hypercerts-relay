@@ -41,6 +41,26 @@ func boundContinuityNotice(message string) string {
 	return message[:cut] + ellipsis
 }
 
+// continuityLossRecord is one bounded upstream continuity-loss observation.
+type continuityLossRecord struct {
+	host            *models.Host
+	pds             string
+	requestedCursor int64
+	notice          string
+	now             time.Time
+	logger          *slog.Logger
+}
+
+// continuityEvidence is the durable evidence attached to one observation.
+type continuityEvidence struct {
+	sourceRevision   uint64
+	policyRevision   uint64
+	requestedCursor  int64
+	notice           string
+	now              time.Time
+	followupRequired bool
+}
+
 // recordContinuityLoss durably records an OutdatedCursor notice and arms at
 // most one source recovery. It is called by the Slurper before later events on
 // the connection are admitted, so a persistence failure stops that connection
@@ -66,112 +86,176 @@ func (r *Relay) recordContinuityLoss(ctx context.Context, hostID uint64, request
 	r.recoveryLk.Lock()
 	defer r.recoveryLk.Unlock()
 
-	var host models.Host
-	if loadErr := r.db.WithContext(ctx).First(&host, hostID).Error; loadErr != nil {
-		if errors.Is(loadErr, gorm.ErrRecordNotFound) {
-			continuityLossNotices.WithLabelValues(hostLabel, continuityOutcomeUnknownHost).Inc()
-			logger.Error("source continuity loss for unknown host", "host", hostLabel, "hostID", hostID, "requestedCursor", requestedCursor)
-			return nil
-		}
-		return fmt.Errorf("loading continuity loss host: %w", loadErr)
+	host, found, err := r.loadContinuityLossHost(ctx, hostID)
+	if err != nil {
+		return err
+	}
+	if !found {
+		continuityLossNotices.WithLabelValues(hostLabel, continuityOutcomeUnknownHost).Inc()
+		logger.Error("source continuity loss for unknown host", "host", hostLabel, "hostID", hostID, "requestedCursor", requestedCursor)
+		return nil
 	}
 	hostLabel = host.Hostname
-	pds := sourceHostURL(&host)
-	now := time.Now().UTC()
+	record := continuityLossRecord{
+		host:            host,
+		pds:             sourceHostURL(host),
+		requestedCursor: requestedCursor,
+		notice:          notice,
+		now:             time.Now().UTC(),
+		logger:          logger,
+	}
 
 	for attempt := 0; attempt < 3; attempt++ {
-		var source models.Source
-		sourceErr := r.db.WithContext(ctx).First(&source, sourceHostIDPredicate, host.ID).Error
-		if errors.Is(sourceErr, gorm.ErrRecordNotFound) {
-			loss, err := r.persistContinuityEvidence(ctx, &host, 0, 0, requestedCursor, notice, now, false)
-			if err != nil {
-				return fmt.Errorf("recording unmanaged source continuity loss: %w", err)
-			}
-			r.activateContinuityEpisode(ctx, host.ID, &loss)
-			continuityLossNotices.WithLabelValues(hostLabel, continuityOutcomeUnmanagedSource).Inc()
-			logger.Error("source continuity loss for unmanaged source", "host", host.Hostname, "pds", pds, "requestedCursor", requestedCursor, "notice", notice)
-			return nil
-		} else if sourceErr != nil {
-			return fmt.Errorf("loading continuity loss source: %w", sourceErr)
+		retry, err := r.recordContinuityLossAttempt(ctx, record)
+		if err != nil {
+			return err
 		}
-
-		// Disabled, removed, and banned sources record evidence without changing
-		// policy state, revision, recovery requirement, or queued handoffs.
-		if source.State != models.SourceStateEnabled || host.Status == models.HostStatusBanned {
-			loss, err := r.persistContinuityEvidence(ctx, &host, source.Revision, source.RecoveryPolicyRevision, requestedCursor, notice, now, false)
-			if err != nil {
-				return fmt.Errorf("recording inactive source continuity loss: %w", err)
-			}
-			r.activateContinuityEpisode(ctx, host.ID, &loss)
-			continuityLossNotices.WithLabelValues(hostLabel, continuityOutcomeDisabledSource).Inc()
-			logger.Error("source continuity loss for inactive source", "host", host.Hostname, "pds", pds, "requestedCursor", requestedCursor, "state", source.State, "hostStatus", host.Status, "notice", notice)
+		if !retry {
 			return nil
 		}
-
-		if source.RecoveryRequired {
-			// A notice observed while recovery is pending cannot be assumed to
-			// fall before that job's durable boundary. Coalesce evidence without
-			// a storm, and remember that the next matching receipt must arm a
-			// fresh covering recovery instead of resolving this episode.
-			loss, err := r.persistContinuityEvidence(ctx, &host, source.Revision, source.RecoveryPolicyRevision, requestedCursor, notice, now, true)
-			if err != nil {
-				return fmt.Errorf("coalescing source continuity loss: %w", err)
-			}
-			r.activateContinuityEpisode(ctx, host.ID, &loss)
-			continuityLossNotices.WithLabelValues(hostLabel, continuityOutcomeCoalesced).Inc()
-			logger.Error("upstream source continuity loss", "host", host.Hostname, "pds", pds, "requestedCursor", requestedCursor, "outcome", continuityOutcomeCoalesced, "notice", notice)
-			return nil
-		}
-
-		nextRevision := source.Revision + 1
-		var loss models.ContinuityLoss
-		armErr := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-			result := tx.Model(&models.Source{}).
-				Where("host_id = ? AND revision = ? AND state = ? AND recovery_required = ?", host.ID, source.Revision, models.SourceStateEnabled, false).
-				Updates(map[string]any{
-					"recovery_required": true,
-					"revision":          nextRevision,
-					"last_operation":    "continuity_loss",
-				})
-			if result.Error != nil {
-				return result.Error
-			}
-			if result.RowsAffected != 1 {
-				return ErrSourceRevisionConflict
-			}
-			loss = models.ContinuityLoss{
-				HostID:          host.ID,
-				PDS:             pds,
-				SourceRevision:  nextRevision,
-				PolicyRevision:  source.RecoveryPolicyRevision,
-				RequestedCursor: requestedCursor,
-				ObservedAt:      now,
-				LastObservedAt:  now,
-				Notice:          notice,
-				NoticeCount:     1,
-			}
-			if err := tx.Create(&loss).Error; err != nil {
-				return err
-			}
-			return enqueueSourceHandoff(tx, &host, nextRevision, source.State)
-		})
-		if errors.Is(armErr, ErrSourceRevisionConflict) {
-			// A concurrent lifecycle transition changed the source; reload it
-			// and either coalesce under its newer requirement or leave it inactive.
-			continue
-		}
-		if armErr != nil {
-			return fmt.Errorf("arming source recovery for continuity loss: %w", armErr)
-		}
-		r.activateContinuityEpisode(ctx, host.ID, &loss)
-		continuityLossNotices.WithLabelValues(hostLabel, continuityOutcomeRecoveryArmed).Inc()
-		logger.Error("upstream source continuity loss", "host", host.Hostname, "pds", pds, "requestedCursor", requestedCursor, "outcome", continuityOutcomeRecoveryArmed, "notice", notice)
-		return nil
 	}
 	return fmt.Errorf("arming source recovery for continuity loss: %w", ErrSourceRevisionConflict)
 }
 
-func (r *Relay) persistContinuityEvidence(ctx context.Context, host *models.Host, sourceRevision, policyRevision uint64, requestedCursor int64, notice string, now time.Time, followupRequired bool) (models.ContinuityLoss, error) {
+func (r *Relay) loadContinuityLossHost(ctx context.Context, hostID uint64) (*models.Host, bool, error) {
+	var host models.Host
+	if err := r.db.WithContext(ctx).First(&host, hostID).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, false, nil
+		}
+		return nil, false, fmt.Errorf("loading continuity loss host: %w", err)
+	}
+	return &host, true, nil
+}
+
+func (r *Relay) recordContinuityLossAttempt(ctx context.Context, record continuityLossRecord) (bool, error) {
+	var source models.Source
+	sourceErr := r.db.WithContext(ctx).First(&source, sourceHostIDPredicate, record.host.ID).Error
+	if errors.Is(sourceErr, gorm.ErrRecordNotFound) {
+		return false, r.recordUnmanagedContinuityLoss(ctx, record)
+	}
+	if sourceErr != nil {
+		return false, fmt.Errorf("loading continuity loss source: %w", sourceErr)
+	}
+	if source.State != models.SourceStateEnabled || record.host.Status == models.HostStatusBanned {
+		return false, r.recordInactiveContinuityLoss(ctx, record, &source)
+	}
+	if source.RecoveryRequired {
+		return false, r.coalesceContinuityLoss(ctx, record, &source)
+	}
+	return r.armContinuityRecoveryAttempt(ctx, record, &source)
+}
+
+func (r *Relay) recordUnmanagedContinuityLoss(ctx context.Context, record continuityLossRecord) error {
+	loss, err := r.persistContinuityEvidence(ctx, record.host, continuityEvidence{
+		requestedCursor: record.requestedCursor,
+		notice:          record.notice,
+		now:             record.now,
+	})
+	if err != nil {
+		return fmt.Errorf("recording unmanaged source continuity loss: %w", err)
+	}
+	r.activateContinuityEpisode(ctx, record.host.ID, &loss)
+	continuityLossNotices.WithLabelValues(record.host.Hostname, continuityOutcomeUnmanagedSource).Inc()
+	record.logger.Error("source continuity loss for unmanaged source", "host", record.host.Hostname, "pds", record.pds, "requestedCursor", record.requestedCursor, "notice", record.notice)
+	return nil
+}
+
+func (r *Relay) recordInactiveContinuityLoss(ctx context.Context, record continuityLossRecord, source *models.Source) error {
+	loss, err := r.persistContinuityEvidence(ctx, record.host, continuityEvidence{
+		sourceRevision:  source.Revision,
+		policyRevision:  source.RecoveryPolicyRevision,
+		requestedCursor: record.requestedCursor,
+		notice:          record.notice,
+		now:             record.now,
+	})
+	if err != nil {
+		return fmt.Errorf("recording inactive source continuity loss: %w", err)
+	}
+	r.activateContinuityEpisode(ctx, record.host.ID, &loss)
+	continuityLossNotices.WithLabelValues(record.host.Hostname, continuityOutcomeDisabledSource).Inc()
+	record.logger.Error("source continuity loss for inactive source", "host", record.host.Hostname, "pds", record.pds, "requestedCursor", record.requestedCursor, "state", source.State, "hostStatus", record.host.Status, "notice", record.notice)
+	return nil
+}
+
+func (r *Relay) coalesceContinuityLoss(ctx context.Context, record continuityLossRecord, source *models.Source) error {
+	// A notice observed while recovery is pending cannot be assumed to fall
+	// before that job's durable boundary. Coalesce evidence without a storm,
+	// and remember that the next matching receipt must arm a fresh covering
+	// recovery instead of resolving this episode.
+	loss, err := r.persistContinuityEvidence(ctx, record.host, continuityEvidence{
+		sourceRevision:   source.Revision,
+		policyRevision:   source.RecoveryPolicyRevision,
+		requestedCursor:  record.requestedCursor,
+		notice:           record.notice,
+		now:              record.now,
+		followupRequired: true,
+	})
+	if err != nil {
+		return fmt.Errorf("coalescing source continuity loss: %w", err)
+	}
+	r.activateContinuityEpisode(ctx, record.host.ID, &loss)
+	continuityLossNotices.WithLabelValues(record.host.Hostname, continuityOutcomeCoalesced).Inc()
+	record.logger.Error("upstream source continuity loss", "host", record.host.Hostname, "pds", record.pds, "requestedCursor", record.requestedCursor, "outcome", continuityOutcomeCoalesced, "notice", record.notice)
+	return nil
+}
+
+func (r *Relay) armContinuityRecoveryAttempt(ctx context.Context, record continuityLossRecord, source *models.Source) (bool, error) {
+	loss, err := r.armContinuityRecovery(ctx, record, source)
+	if errors.Is(err, ErrSourceRevisionConflict) {
+		// A concurrent lifecycle transition changed the source; reload it
+		// and either coalesce under its newer requirement or leave it inactive.
+		return true, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("arming source recovery for continuity loss: %w", err)
+	}
+	r.activateContinuityEpisode(ctx, record.host.ID, &loss)
+	continuityLossNotices.WithLabelValues(record.host.Hostname, continuityOutcomeRecoveryArmed).Inc()
+	record.logger.Error("upstream source continuity loss", "host", record.host.Hostname, "pds", record.pds, "requestedCursor", record.requestedCursor, "outcome", continuityOutcomeRecoveryArmed, "notice", record.notice)
+	return false, nil
+}
+
+func (r *Relay) armContinuityRecovery(ctx context.Context, record continuityLossRecord, source *models.Source) (models.ContinuityLoss, error) {
+	nextRevision := source.Revision + 1
+	var loss models.ContinuityLoss
+	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		result := tx.Model(&models.Source{}).
+			Where("host_id = ? AND revision = ? AND state = ? AND recovery_required = ?", record.host.ID, source.Revision, models.SourceStateEnabled, false).
+			Updates(map[string]any{
+				"recovery_required": true,
+				"revision":          nextRevision,
+				"last_operation":    "continuity_loss",
+			})
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected != 1 {
+			return ErrSourceRevisionConflict
+		}
+		loss = models.ContinuityLoss{
+			HostID:          record.host.ID,
+			PDS:             record.pds,
+			SourceRevision:  nextRevision,
+			PolicyRevision:  source.RecoveryPolicyRevision,
+			RequestedCursor: record.requestedCursor,
+			ObservedAt:      record.now,
+			LastObservedAt:  record.now,
+			Notice:          record.notice,
+			NoticeCount:     1,
+		}
+		if err := tx.Create(&loss).Error; err != nil {
+			return err
+		}
+		return enqueueSourceHandoff(tx, record.host, nextRevision, source.State)
+	})
+	if err != nil {
+		return models.ContinuityLoss{}, err
+	}
+	return loss, nil
+}
+
+func (r *Relay) persistContinuityEvidence(ctx context.Context, host *models.Host, evidence continuityEvidence) (models.ContinuityLoss, error) {
 	var loss models.ContinuityLoss
 	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		// Lock the source row (a no-op update acquires a row lock on Postgres
@@ -186,13 +270,13 @@ func (r *Relay) persistContinuityEvidence(ctx context.Context, host *models.Host
 		}
 		var current models.Source
 		if err := tx.Where(sourceHostIDPredicate, host.ID).First(&current).Error; err == nil {
-			sourceRevision = current.Revision
-			policyRevision = current.RecoveryPolicyRevision
+			evidence.sourceRevision = current.Revision
+			evidence.policyRevision = current.RecoveryPolicyRevision
 		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
 			return err
 		}
 		var txErr error
-		loss, _, txErr = coalesceOrCreateContinuityLoss(tx, host, sourceRevision, policyRevision, requestedCursor, notice, now, followupRequired)
+		loss, _, txErr = coalesceOrCreateContinuityLoss(tx, host, evidence)
 		return txErr
 	})
 	return loss, err
@@ -203,21 +287,21 @@ func (r *Relay) handleContinuityLoss(ctx context.Context, notice ContinuityLossN
 	return r.recordContinuityLoss(ctx, notice.HostID, notice.RequestedCursor, notice.Notice)
 }
 
-func coalesceOrCreateContinuityLoss(tx *gorm.DB, host *models.Host, sourceRevision, policyRevision uint64, requestedCursor int64, notice string, now time.Time, followupRequired bool) (models.ContinuityLoss, bool, error) {
+func coalesceOrCreateContinuityLoss(tx *gorm.DB, host *models.Host, evidence continuityEvidence) (models.ContinuityLoss, bool, error) {
 	var open models.ContinuityLoss
 	err := tx.Where("host_id = ? AND resolved_at IS NULL", host.ID).Order("id DESC").First(&open).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		loss := models.ContinuityLoss{
 			HostID:           host.ID,
 			PDS:              sourceHostURL(host),
-			SourceRevision:   sourceRevision,
-			PolicyRevision:   policyRevision,
-			RequestedCursor:  requestedCursor,
-			ObservedAt:       now,
-			LastObservedAt:   now,
-			Notice:           notice,
+			SourceRevision:   evidence.sourceRevision,
+			PolicyRevision:   evidence.policyRevision,
+			RequestedCursor:  evidence.requestedCursor,
+			ObservedAt:       evidence.now,
+			LastObservedAt:   evidence.now,
+			Notice:           evidence.notice,
 			NoticeCount:      1,
-			FollowupRequired: followupRequired,
+			FollowupRequired: evidence.followupRequired,
 		}
 		if err := tx.Create(&loss).Error; err != nil {
 			return models.ContinuityLoss{}, false, err
@@ -228,31 +312,31 @@ func coalesceOrCreateContinuityLoss(tx *gorm.DB, host *models.Host, sourceRevisi
 		return models.ContinuityLoss{}, false, err
 	}
 	updates := map[string]any{
-		"last_observed_at": now,
-		"notice":           notice,
+		"last_observed_at": evidence.now,
+		"notice":           evidence.notice,
 		"notice_count":     gorm.Expr("notice_count + 1"),
-		"source_revision":  gorm.Expr("CASE WHEN source_revision <= ? THEN ? ELSE source_revision END", sourceRevision, sourceRevision),
-		"policy_revision":  gorm.Expr("CASE WHEN policy_revision <= ? THEN ? ELSE policy_revision END", policyRevision, policyRevision),
+		"source_revision":  gorm.Expr("CASE WHEN source_revision <= ? THEN ? ELSE source_revision END", evidence.sourceRevision, evidence.sourceRevision),
+		"policy_revision":  gorm.Expr("CASE WHEN policy_revision <= ? THEN ? ELSE policy_revision END", evidence.policyRevision, evidence.policyRevision),
 	}
-	if open.SourceRevision < sourceRevision {
-		open.SourceRevision = sourceRevision
+	if open.SourceRevision < evidence.sourceRevision {
+		open.SourceRevision = evidence.sourceRevision
 	}
-	if open.PolicyRevision < policyRevision {
-		open.PolicyRevision = policyRevision
+	if open.PolicyRevision < evidence.policyRevision {
+		open.PolicyRevision = evidence.policyRevision
 	}
-	if followupRequired {
+	if evidence.followupRequired {
 		updates["followup_required"] = true
 		open.FollowupRequired = true
 	}
-	if open.RequestedCursor < 0 && requestedCursor >= 0 {
-		updates["requested_cursor"] = requestedCursor
-		open.RequestedCursor = requestedCursor
+	if open.RequestedCursor < 0 && evidence.requestedCursor >= 0 {
+		updates["requested_cursor"] = evidence.requestedCursor
+		open.RequestedCursor = evidence.requestedCursor
 	}
 	if err := tx.Model(&models.ContinuityLoss{}).Where("id = ?", open.ID).Updates(updates).Error; err != nil {
 		return models.ContinuityLoss{}, false, err
 	}
-	open.LastObservedAt = now
-	open.Notice = notice
+	open.LastObservedAt = evidence.now
+	open.Notice = evidence.notice
 	open.NoticeCount++
 	return open, true, nil
 }

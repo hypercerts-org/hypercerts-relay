@@ -1168,7 +1168,7 @@ func TestContinuityCoalesceAndCarryNeverRegressRevision(t *testing.T) {
 		ObservedAt: now, LastObservedAt: now, Notice: "current", NoticeCount: 1,
 	}))
 	require.NoError(t, db.Transaction(func(tx *gorm.DB) error {
-		_, _, err := coalesceOrCreateContinuityLoss(tx, host, 4, 2, 9, "stale coalesce", now.Add(time.Second), false)
+		_, _, err := coalesceOrCreateContinuityLoss(tx, host, continuityEvidence{sourceRevision: 4, policyRevision: 2, requestedCursor: 9, notice: "stale coalesce", now: now.Add(time.Second)})
 		return err
 	}))
 	rows := requireContinuityLossRows(t, r, host.ID)
