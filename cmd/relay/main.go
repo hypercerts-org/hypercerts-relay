@@ -118,7 +118,7 @@ func monitorRateAdmission(ctx context.Context, renew func(context.Context) error
 }
 
 func logShutdownErrors(errs []error, logger *slog.Logger) {
-	for err := range errs {
+	for _, err := range errs {
 		logger.Error(shutdownErrorMessage, "err", err)
 	}
 }
@@ -634,6 +634,10 @@ func runRelay(ctx context.Context, cmd *cli.Command) error {
 	stopErr := awaitRelayStop(signals, svcErr, admissionErr, logger)
 	if stopErr != nil {
 		forceExitAfterTimeout(stopErr)
+	} else {
+		// An operator stop owns the exit status: a loss during this cleanup must
+		// not force a failure exit. Renewal continues so the lease stays held.
+		forceExitOnce.Do(func() {})
 	}
 
 	logger.Info("shutting down")
