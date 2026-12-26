@@ -66,6 +66,10 @@ private 6060 listener to make a platform probe pass. Relay and Rainbow expose
 `/xrpc/_health`; administration exposes `/health`. These responses establish
 availability, not ingestion success or complete historical coverage.
 
+Run Relay with a restart policy that restarts it on a non-zero exit. It exits
+non-zero when it loses its rate admission lease or its API server fails, and
+stays down until something restarts it. SIGINT and SIGTERM exit 0.
+
 Private networking requires compatible listener bindings; the Go services accept
 `[::]:PORT`, and administration accepts `ADMIN_BIND=::`. Configure real hostnames,
 ports and public domains in the private infrastructure repository. The administration

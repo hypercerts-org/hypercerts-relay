@@ -44,9 +44,47 @@ func main() {
 
 const shutdownErrorMessage = "error during shutdown"
 
-func monitorRateAdmission(ctx context.Context, r *relay.Relay, holder string, ttl time.Duration, admissionErr chan<- error, logger *slog.Logger) {
+// hypercerts: bounds shutdown after a failure, so a hung cleanup cannot keep a
+// dead relay alive and unrestarted.
+const failureExitTimeout = 30 * time.Second
+
+// awaitRelayStop blocks until the relay has to stop. It returns nil for an
+// operator signal and an error for a failure, so that the process exits non-zero
+// and a restart-on-failure supervisor starts it again.
+func awaitRelayStop(signals <-chan os.Signal, svcErr, admissionErr <-chan error, logger *slog.Logger) error {
+	select {
+	case <-signals:
+		logger.Info("received shutdown signal")
+	case err := <-svcErr:
+		// hypercerts: upstream logs this and exits 0. svc.Shutdown does not close
+		// the HTTP server, so anything received here is an unplanned stop.
+		if err != nil {
+			logger.Error("error during startup", "err", err)
+			return fmt.Errorf("relay API server stopped unexpectedly (it could not listen or serve); shutting down and exiting non-zero so the supervisor can restart the relay: %w", err)
+		}
+	case err := <-admissionErr:
+		logger.Error("lost single-process rate admission; stopping source reads", "err", err)
+		// hypercerts: ErrRateAdmissionHeld also covers our own expired lease.
+		return fmt.Errorf("lost single-process rate admission (the lease expired, is held by another relay process, or could not be renewed); shutting down and exiting non-zero so the supervisor can restart the relay, which must reacquire the lease: %w", err)
+	}
+	return nil
+}
+
+func monitorRateAdmission(ctx context.Context, renew func(context.Context) error, ttl time.Duration, lost func(error), logger *slog.Logger) {
 	ticker := time.NewTicker(ttl / 3)
 	defer ticker.Stop()
+
+	// hypercerts: a renewal can hang in the pool or driver despite ctx, so loss
+	// is also reported from a timer that does not depend on renew returning.
+	// lost must not block and may be called more than once.
+	expiry := time.AfterFunc(ttl, func() {
+		if ctx.Err() == nil {
+			lost(fmt.Errorf("no successful rate admission renewal within %s (the database call may be hung; check database health): %w", ttl, context.DeadlineExceeded))
+		}
+	})
+	defer expiry.Stop()
+	// The defer above cannot run while renew is blocked.
+	defer context.AfterFunc(ctx, func() { expiry.Stop() })()
 
 	failures := 0
 	for {
@@ -54,19 +92,25 @@ func monitorRateAdmission(ctx context.Context, r *relay.Relay, holder string, tt
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			err := r.RenewRateAdmission(ctx, holder, ttl)
+			// hypercerts: the lease deadline counts from when renewal started.
+			start := time.Now()
+			err := renew(ctx)
+			if ctx.Err() != nil {
+				return
+			}
 			if err == nil {
 				failures = 0
+				expiry.Reset(time.Until(start.Add(ttl)))
 				continue
 			}
 			if errors.Is(err, relay.ErrRateAdmissionHeld) {
-				admissionErr <- err
+				lost(err)
 				return
 			}
 			failures++
 			logger.Warn("renewing rate admission failed", "err", err, "failures", failures)
 			if failures >= 2 {
-				admissionErr <- err
+				lost(err)
 				return
 			}
 		}
@@ -74,7 +118,7 @@ func monitorRateAdmission(ctx context.Context, r *relay.Relay, holder string, tt
 }
 
 func logShutdownErrors(errs []error, logger *slog.Logger) {
-	for err := range errs {
+	for _, err := range errs {
 		logger.Error(shutdownErrorMessage, "err", err)
 	}
 }
@@ -517,7 +561,32 @@ func runRelay(ctx context.Context, cmd *cli.Command) error {
 	admissionCtx, cancelAdmission := context.WithCancel(ctx)
 	defer cancelAdmission()
 	admissionErr := make(chan error, 1)
-	go monitorRateAdmission(admissionCtx, r, rateAdmissionHolder, rateAdmissionTTL, admissionErr, logger)
+	// hypercerts: one forced-exit timer for every failure, never stopped, so it
+	// also covers hung startup work and the deferred cleanup.
+	var forceExitOnce sync.Once
+	forceExitAfterTimeout := func(cause error) {
+		forceExitOnce.Do(func() {
+			// A forced exit skips the release, so stop extending the lease or
+			// the replacement process cannot acquire it.
+			cancelAdmission()
+			time.AfterFunc(failureExitTimeout, func() {
+				logger.Error("relay did not stop after a failure; forcing exit so the supervisor can restart it", "timeout", failureExitTimeout, "err", cause)
+				os.Exit(1)
+			})
+		})
+	}
+	// Armed here and not after awaitRelayStop, which hung startup never reaches.
+	admissionLost := func(err error) {
+		forceExitAfterTimeout(err)
+		select {
+		case admissionErr <- err:
+		default: // a loss is already reported
+		}
+	}
+	renewAdmission := func(ctx context.Context) error {
+		return r.RenewRateAdmission(ctx, rateAdmissionHolder, rateAdmissionTTL)
+	}
+	go monitorRateAdmission(admissionCtx, renewAdmission, rateAdmissionTTL, admissionLost, logger)
 
 	// start metrics endpoint
 	go func() {
@@ -562,25 +631,19 @@ func runRelay(ctx context.Context, cmd *cli.Command) error {
 	}()
 
 	logger.Info("startup complete")
-	select {
-	case <-signals:
-		logger.Info("received shutdown signal")
-		stopAlerts()
-		logShutdownErrors(svc.Shutdown(), logger)
-	case err := <-svcErr:
-		if err != nil {
-			logger.Error("error during startup", "err", err)
-		}
-		logger.Info("shutting down")
-		stopAlerts()
-		logShutdownErrors(svc.Shutdown(), logger)
-	case err := <-admissionErr:
-		logger.Error("lost single-process rate admission; stopping source reads", "err", err)
-		stopAlerts()
-		logShutdownErrors(svc.Shutdown(), logger)
+	stopErr := awaitRelayStop(signals, svcErr, admissionErr, logger)
+	if stopErr != nil {
+		forceExitAfterTimeout(stopErr)
+	} else {
+		// An operator stop owns the exit status: a loss during this cleanup must
+		// not force a failure exit. Renewal continues so the lease stays held.
+		forceExitOnce.Do(func() {})
 	}
 
+	logger.Info("shutting down")
+	stopAlerts()
+	logShutdownErrors(svc.Shutdown(), logger)
 	logger.Info("shutdown complete")
 
-	return nil
+	return stopErr
 }

@@ -291,11 +291,15 @@ func (r *Relay) RenewRateAdmission(ctx context.Context, holder string, ttl time.
 		return ErrRateAdmissionHeld
 	}
 	r.admission.mu.Lock()
-	if r.admission.holder == holder {
-		r.admission.deadline = deadlineBase.Add(ttl)
-		r.admission.generation++
+	defer r.admission.mu.Unlock()
+	// hypercerts: an expired local deadline may have cleared the holder while
+	// this renewal was in flight. The sources are already cancelled, so success
+	// here would leave the process running without admission.
+	if r.admission.holder != holder {
+		return ErrRateAdmissionHeld
 	}
-	r.admission.mu.Unlock()
+	r.admission.deadline = deadlineBase.Add(ttl)
+	r.admission.generation++
 	return nil
 }
 
