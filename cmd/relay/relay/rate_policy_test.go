@@ -167,6 +167,24 @@ func TestT11RateAdmissionUsesConservativeDatabaseDerivedDeadline(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, second.ReleaseRateAdmission(context.Background(), "database-clock-holder")) })
 }
 
+// hypercerts: the database row can outlive the local lease, and a renewal must
+// not report success once the process has dropped admission.
+func TestT11RenewRateAdmissionFailsAfterLocalClear(t *testing.T) {
+	_, testDB := newSourceRelay(t)
+	config := DefaultRelayConfig()
+	config.RequireRateAdmission = true
+	r, err := NewRelay(testDB.DB, nil, nil, config)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, r.Slurper.Shutdown()) })
+	require.NoError(t, r.AcquireRateAdmission(t.Context(), "cleared", time.Minute))
+	t.Cleanup(func() { require.NoError(t, r.ReleaseRateAdmission(context.Background(), "cleared")) })
+
+	r.clearRateAdmission("cleared")
+
+	require.ErrorIs(t, r.RenewRateAdmission(t.Context(), "cleared", time.Minute), ErrRateAdmissionHeld)
+	require.ErrorIs(t, r.requireRateAdmission(t.Context()), ErrRateAdmissionHeld)
+}
+
 func TestT11FrameAdmissionDoesNotWriteLease(t *testing.T) {
 	_, testDB := newSourceRelay(t)
 	config := DefaultRelayConfig()
